@@ -234,9 +234,10 @@ pub enum Instruction {
         args: Vec<Value>,
         result: Value,
     },
-    PropertyCall {
+    /// 内建方法调用：方法名在语义分析阶段已解析成 id，IR 里不再带名字。
+    MethodCall {
         object: Value,
-        property: Value,
+        method: crate::runtime::vm::builtin::BuiltinMethod,
         args: Vec<Value>,
         result: Value,
     },
@@ -342,7 +343,7 @@ impl Instruction {
             Instruction::Call { .. }
                 | Instruction::CallEx { .. }
                 | Instruction::CallNative { .. }
-                | Instruction::PropertyCall { .. }
+                | Instruction::MethodCall { .. }
         )
     }
 
@@ -403,13 +404,13 @@ impl Instruction {
                 property,
                 value,
             } => (vec![], vec![*object, *property, *value]),
-            Instruction::PropertyCall {
+            Instruction::MethodCall {
                 object,
-                property,
+                method: _,
                 args,
                 result,
             } => {
-                let mut used = vec![*object, *property];
+                let mut used = vec![*object];
                 used.extend(args.iter().cloned());
                 (vec![*result], used)
             }
@@ -541,13 +542,13 @@ impl std::fmt::Display for Instruction {
             } => {
                 write!(f, "prop_set {object}.{property} {value}")
             }
-            Instruction::PropertyCall {
+            Instruction::MethodCall {
                 object,
-                property,
+                method,
                 args,
                 result: dst,
             } => {
-                write!(f, "{dst} = prop_call {object}.{property}")?;
+                write!(f, "{dst} = method_call {object}.{}", method.name())?;
                 for arg in args {
                     write!(f, " ,{arg}")?;
                 }

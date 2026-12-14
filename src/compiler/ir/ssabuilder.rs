@@ -48,7 +48,10 @@ impl<'a> SSABuilder<'a> {
         let dominance_frontier = self.cfg.dominance_frontier(&self.dominators);
 
         // 3. 确定Phi节点位置
-        let phi_placements = self.determine_phi_nodes(&var_info, &dominance_frontier);
+        let mut phi_placements = self.determine_phi_nodes(&var_info, &dominance_frontier);
+
+        // 3.5 剪掉「变量在该块入口已经是死的」的 phi 放置点（pruned SSA）
+        self.prune_dead_phi_placements(&mut phi_placements);
 
         // 4. 添加Phi块参数
         self.add_phi_parameters(&phi_placements);
@@ -160,6 +163,97 @@ impl<'a> SSABuilder<'a> {
         }
 
         phi_placements
+    }
+
+    /// 剪掉「变量在该块入口已经是死的」的 phi 放置点（pruned SSA）。
+    ///
+    /// SSA 的 phi 实参必须由**每一条**入边各自提供。若某个前驱既没有定义
+    /// 该变量、自己也没有对应的 phi，这条边就提供不出实参；
+    /// `handle_jump_args` 里的 `filter_map` 会把这种实参悄悄丢掉，导致
+    /// 入边实参个数与目标块参数个数不一致——参数保持旧值，运行期表现为
+    /// 「值偶尔是错的」，极难定位。
+    ///
+    /// 典型触发场景：`for` 循环里嵌一个 `while`，`while` 的循环变量在
+    /// 支配边界闭包传播下被放到了 `for` 头块，但该变量在头块里是死的
+    /// （每轮都会被重新赋值），预前驱自然提供不出它。
+    ///
+    /// 判据用经典 pruned SSA：**变量在块入口必须是活的**（live-in）。
+    /// 死变量不需要 phi —— 不同前驱传进来的值本来就一样。
+    fn prune_dead_phi_placements(&self, phi_placements: &mut BTreeMap<Variable, Vec<BlockId>>) {
+        let live_in = self.compute_liveness();
+        for (var, blocks) in phi_placements.iter_mut() {
+            blocks.retain(|block| live_in.get(block).is_some_and(|live| live.contains(var)));
+        }
+        phi_placements.retain(|_, blocks| !blocks.is_empty());
+    }
+
+    /// 活跃变量分析：计算每个块的 live-in 集合。
+    ///
+    /// 在**未插入 phi** 的原始 CFG 上计算（pruned SSA 的标准做法）：
+    /// `live_in[B] = use[B] ∪ (live_out[B] - def[B])`，
+    /// `live_out[B] = ∪_{S ∈ succ(B)} (live_in[S] - def[S])`。
+    fn compute_liveness(&self) -> BTreeMap<BlockId, BTreeSet<Variable>> {
+        // 每个块的 use（先使用后定义）与 def（定义过的变量）。
+        let mut block_use: BTreeMap<BlockId, BTreeSet<Variable>> = BTreeMap::new();
+        let mut block_def: BTreeMap<BlockId, BTreeSet<Variable>> = BTreeMap::new();
+
+        for block in self.cfg.blocks() {
+            let mut used: BTreeSet<Variable> = BTreeSet::new();
+            let mut defined: BTreeSet<Variable> = BTreeSet::new();
+            for inst in block.instructions() {
+                let (defs, uses) = inst.defined_and_used_vars();
+                for var in uses {
+                    if !defined.contains(&var) {
+                        used.insert(var);
+                    }
+                }
+                for var in defs {
+                    defined.insert(var);
+                }
+            }
+            block_use.insert(block.id(), used);
+            block_def.insert(block.id(), defined);
+        }
+
+        // 迭代到不动点。
+        let mut live_in: BTreeMap<BlockId, BTreeSet<Variable>> = BTreeMap::new();
+        loop {
+            let mut changed = false;
+            for block in self.cfg.blocks() {
+                let id = block.id();
+                let defs = &block_def[&id];
+
+                let mut live_out: BTreeSet<Variable> = BTreeSet::new();
+                for succ in self.cfg.get_successors(id) {
+                    let succ_live = live_in.get(succ).cloned().unwrap_or_default();
+                    for var in succ_live {
+                        if !defs.contains(&var) {
+                            live_out.insert(var);
+                        }
+                    }
+                }
+
+                let mut new_live_in = block_use[&id].clone();
+                for var in live_out {
+                    if !defs.contains(&var) {
+                        new_live_in.insert(var);
+                    }
+                }
+
+                match live_in.get(&id) {
+                    Some(old) if *old == new_live_in => {}
+                    _ => {
+                        live_in.insert(id, new_live_in);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        live_in
     }
 
     /// 为需要Phi节点的块添加块参数
@@ -498,15 +592,14 @@ impl<'a> SSABuilder<'a> {
                 SSABuilder::rename_use(property, stacks);
                 SSABuilder::rename_use(value, stacks);
             }
-            Instruction::PropertyCall {
+            Instruction::MethodCall {
                 object,
-                property,
+                method: _,
                 args,
                 result,
             } => {
                 SSABuilder::rename_definition(result, new_versions);
                 SSABuilder::rename_use(object, stacks);
-                SSABuilder::rename_use(property, stacks);
                 for arg in args.iter_mut() {
                     SSABuilder::rename_use(arg, stacks);
                 }

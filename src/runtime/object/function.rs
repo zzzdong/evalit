@@ -38,7 +38,7 @@ impl fmt::Debug for NativeFunction {
 
 /// Function trait for external functions.
 pub trait Function: Send + 'static {
-    fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
+    fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
 }
 
 pub struct IntoFunction<F, Args> {
@@ -51,7 +51,7 @@ where
     F: Callable<Args> + Clone + Send,
     Args: 'static,
 {
-    fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+    fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
         self.func.call(args)
     }
 }
@@ -83,7 +83,7 @@ pub trait FromValue: Sized {
 }
 
 pub trait Callable<Args>: Clone + Sized + 'static {
-    fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
+    fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
 
     fn into_function(self) -> IntoFunction<Self, Args> {
         IntoFunction {
@@ -98,7 +98,7 @@ where
     F: Fn(&[Value]) -> Ret + Clone + 'static,
     Ret: IntoRet,
 {
-    fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+    fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
         (self)(args).into_ret()
     }
 }
@@ -108,7 +108,7 @@ where
     F: Fn() -> Ret + Clone + 'static,
     Ret: IntoRet,
 {
-    fn call(&mut self, _args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+    fn call(&self, _args: &[Value]) -> Result<Option<Value>, RuntimeError> {
         self().into_ret()
     }
 }
@@ -122,7 +122,13 @@ macro_rules! impl_callable {
             Ret: IntoRet,
             $( $arg: FromValue + 'static, )*
         {
-            fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+            fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+                // 实参个数先按 arity 校验：少传/多传都报「参数个数不对」，
+                // 比落到某个参数的类型错误更准确。
+                const ARITY: usize = 0 $(+ { let _ = stringify!($arg); 1 })*;
+                if args.len() != ARITY {
+                    return Err(RuntimeError::invalid_argument_count(ARITY, args.len()));
+                }
                 $(
                     let $arg = <$arg>::from_value(args.get($idx).ok_or(RuntimeError::invalid_argument::<$arg>($idx, "NoThing"))?)?;
                 )*
@@ -151,25 +157,32 @@ impl_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4, 5=>T5, 6=>T6, 7=>T7, 8=>T8, 9=
 
 impl FromValue for i64 {
     fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(value))
+        value
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(value))
     }
 }
 
 impl FromValue for f64 {
     fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value.as_float().ok_or_else(|| RuntimeError::invalid_type::<f64>(value))
+        value
+            .as_float()
+            .ok_or_else(|| RuntimeError::invalid_type::<f64>(value))
     }
 }
 
 impl FromValue for bool {
     fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value.as_bool().ok_or_else(|| RuntimeError::invalid_type::<bool>(value))
+        value
+            .as_bool()
+            .ok_or_else(|| RuntimeError::invalid_type::<bool>(value))
     }
 }
 
 impl FromValue for String {
     fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value.as_string()
+        value
+            .as_string()
             .map(|s| s.as_ref().to_string())
             .ok_or_else(|| RuntimeError::invalid_type::<String>(value))
     }

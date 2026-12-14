@@ -86,12 +86,10 @@ impl<T: ?Sized> Gc<T> {
     fn slot(&self) -> &Slot {
         let (ptr, handle_gen) = Self::untag_pointer(self.ptr);
         let slot = unsafe { &*ptr.as_ptr() };
-        debug_assert!(
-            slot.state.get() != SlotState::Free,
-            "Gc use after free"
-        );
+        debug_assert!(slot.state.get() != SlotState::Free, "Gc use after free");
         debug_assert_eq!(
-            handle_gen, slot.generation.get(),
+            handle_gen,
+            slot.generation.get(),
             "stale Gc: generation mismatch"
         );
         slot
@@ -165,11 +163,7 @@ struct NonZero(usize);
 
 impl NonZero {
     fn new(addr: usize) -> Option<Self> {
-        if addr == 0 {
-            None
-        } else {
-            Some(Self(addr))
-        }
+        if addr == 0 { None } else { Some(Self(addr)) }
     }
 }
 
@@ -360,8 +354,7 @@ impl Heap {
                     SlotState::Live => {
                         // 未被标记：释放
                         slot.state.set(SlotState::Free);
-                        slot.generation
-                            .set(slot.generation.get().wrapping_add(1));
+                        slot.generation.set(slot.generation.get().wrapping_add(1));
                         slot.cell = RefCell::new(Box::new(Object::Ordinary(Default::default())));
                         chunk.free_list.push(idx);
                         chunk.allocated -= 1;

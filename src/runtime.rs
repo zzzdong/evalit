@@ -10,11 +10,12 @@ use crate::bytecode::{Operand, OperateKind, Register};
 pub use environment::{EnvVariable, Environment};
 #[cfg(feature = "async")]
 pub use object::Promise;
-pub use object::{Callable, Enumerator, NativeFunctionObject, Null, Object, Range};
+pub use object::{Callable, Enumerator, Null, Object, Range};
 pub use value::{Value, ValueRef};
 pub use vm::VM;
-pub use vm::gc::{Gc, Heap, Trace};
 pub use vm::gc;
+pub use vm::gc::{Gc, Heap, Trace};
+pub use vm::native::NativeFunctionObject;
 
 pub(crate) use object::{Immd, UserFunction};
 

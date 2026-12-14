@@ -91,13 +91,13 @@ impl Codegen {
                     Instruction::CallNative { func, args, result } => {
                         self.gen_call_native(func, &args, result);
                     }
-                    Instruction::PropertyCall {
+                    Instruction::MethodCall {
                         object,
-                        property,
+                        method,
                         args,
                         result,
                     } => {
-                        self.gen_prop_call(object, property, &args, result);
+                        self.gen_method_call(object, method, &args, result);
                     }
 
                     // Load and Move Instructions
@@ -507,19 +507,26 @@ impl Codegen {
         ));
     }
 
-    fn gen_prop_call(&mut self, object: Value, property: Value, args: &[Value], result: Value) {
+    fn gen_method_call(
+        &mut self,
+        object: Value,
+        method: crate::runtime::vm::builtin::BuiltinMethod,
+        args: &[Value],
+        result: Value,
+    ) {
         let callable = self.gen_operand(object);
 
         // 1. Push arguments onto the stack
         self.store_args(args);
 
-        let prop = self.gen_operand(property);
         self.spill_return_register();
-        // 2. Call method on the object：实参按 rsp 相对读取
+        // 2. Call method on the object：实参按 rsp 相对读取。
+        //    操作数携带的是**内建方法 id**（编译期解析好的），不是方法名：
+        //    运行期直接按 id 取静态 spec，零名字分派。
         self.codes.push(Bytecode::triple(
             Opcode::CallMethod,
             callable,
-            prop,
+            Operand::new_immd(method.as_usize() as isize),
             Operand::new_immd(args.len() as isize),
         ));
 

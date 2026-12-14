@@ -166,9 +166,40 @@ pub fn verify(module: &Module) -> Result<(), VerifyError> {
 **集成点**：`src/compiler.rs::compile_inner` 末尾 `verifier::verify(&module)?`，CLI 增加 `verify` 子命令。
 
 #### 2.2.4 验收标准
-- [ ] 所有内建函数迁移到 `NativeSpec`，无字符串匹配残留
-- [ ] `verifier` 捕获故意构造的坏字节码（栈不平衡、跳转越界、phi 参数错位）
-- [ ] 全量测试通过，字节码 golden 无回退
+- [x] 所有内建函数迁移到 `NativeSpec`，无字符串匹配残留
+- [x] `verifier` 捕获故意构造的坏字节码（栈不平衡、跳转越界、phi 参数错位）
+- [x] 全量测试通过，字节码 golden 无回退
+
+#### 2.2.5 实施记录（2026-12-15）
+
+**零名字分派的落地方式**：方法名在**语义分析**阶段就解析成 `BuiltinMethod` id，
+解析不到直接是编译错误（`ErrKind::UnknownMethod`）；IR 指令由
+`Instruction::PropertyCall` 改为 `Instruction::MethodCall`（方法名不再进入 IR，
+也不必进常量池）；字节码 `call_method` 的操作数携带**方法 id**，VM 按 id 取静态
+`NativeSpec` 直接调用，运行期没有任何名字比较。
+
+内建方法的 spec 表在 `src/runtime/vm/builtin.rs`；宿主注册的 native 函数此前是
+占位实现（调用必然报 `Internal`），现在真正可用——`NativeFunctionObject::Host`
+承载闭包，`Callable` 的 `&mut self` 改为 `&self` 以便用 `Rc` 共享。
+
+**验证器的位置与范围**：`src/compiler/verifier.rs`。`verify(&Module)` 做字节码层
+的四类检查（栈模拟、寄存器活跃、跳转目标、函数边界）；第 5 类「phi 参数」需要
+CFG 里的块参数个数（字节码里没有记录），因此由 IR 层的 `verify_phi_arguments`
+单独检查，两者在 `compile_inner` 里都接上了。CLI 为 `examples/verify.rs`
+（`cargo run --example verify -- <脚本文件> [--dump]`）。
+
+**验证器抓出并修复的两个真实缺陷**：
+
+1. **幽灵 CFG 边**——`Block::emit` 会丢弃已 seal 块里的指令（`break`/`continue`
+   之后的自然回边就属于这种情况），但 `ControlFlowGraph::emit` 仍然记录了前驱边。
+   同一个前驱因此在表里出现两次，SSA 阶段给同一条跳转边追加了两份 phi 实参，
+   而 codegen 的 `zip` 会静默截断——运行期表现为「值偶尔是错的」。
+2. **多余的 phi**——`for` 循环里嵌 `while` 时，`while` 的循环变量在支配边界闭包
+   传播下被放到了 `for` 头块，但该变量在头块里是死的（每轮都会重新赋值），
+   预前驱提供不出实参。改用经典 pruned SSA（按 live-in 剪枝）后消失。
+
+另外顺带修好了字符串方法：旧实现只处理 `Object::String`，而字符串字面量实际是
+`Value::String` 直存，因此字符串方法此前根本调不到。
 
 ---
 
@@ -358,9 +389,9 @@ impl Trace for VM {
 - [ ] 无 `unsafe` 内存问题 (MIRI/valgrind 可选)
 
 ### M2：架构洁癖完成 (Phase 2 结束)
-- [ ] 零名字分派：全仓 `grep -r "call_native_by_name\|StringOp::from_name\|set_like_method"` = 0
-- [ ] 字节码验证器拦截 5 类坏字节码
-- [ ] CLI `evalit verify <file>` 可用
+- [x] 零名字分派：全仓 `grep -r "call_native_by_name\|StringOp::from_name\|set_like_method"` = 0
+- [x] 字节码验证器拦截 5 类坏字节码
+- [x] CLI `evalit verify <file>` 可用（`examples/verify.rs`）
 
 ### M3：工程质量达标 (Phase 3 结束)
 - [ ] 三档护栏在 `cargo test` 默认开启

@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use super::Value;
-use crate::runtime::Object;
-use crate::runtime::object::{Function, NativeFunctionObject};
-use crate::runtime::vm::native::NativeSpec;
+use crate::runtime::object::Function;
+use crate::runtime::vm::native::{NativeFunctionObject, NativeSpec};
 
 #[derive(Debug, Clone)]
 pub enum EnvVariable {
@@ -13,8 +13,11 @@ pub enum EnvVariable {
 
 pub struct Environment {
     pub(crate) symbols: BTreeMap<String, EnvVariable>,
-    /// 用户自定义的 native 函数，按名称存储
-    pub(crate) native_functions: BTreeMap<String, Box<dyn Function>>,
+    /// 用户自定义的 native 函数，按名称索引。
+    ///
+    /// 内建原生函数不需要这张表：它们是 `NativeFunctionObject::Builtin`，
+    /// 直接持有 `&'static NativeSpec`，调用点是纯函数指针调用。
+    pub(crate) native_functions: BTreeMap<String, Rc<dyn Function>>,
 }
 
 impl Default for Environment {
@@ -62,24 +65,38 @@ impl Environment {
             .insert(name.to_string(), EnvVariable::Value(value.into()));
     }
 
+    /// 注册宿主原生函数。
+    ///
+    /// 闭包可能带捕获状态，无法表示成 `&'static NativeSpec`（fn 指针不能带捕获），
+    /// 因此这里用 `NativeFunctionObject::Host` 承载它；内建原生函数走
+    /// `NativeFunctionObject::Builtin`，那条路径是零名字分派的纯函数指针调用。
     pub fn define_function<Args: 'static>(
         &mut self,
         name: impl ToString,
         callable: impl super::Callable<Args> + Send + Sync + 'static,
     ) {
         let name_str = name.to_string();
-        let spec_obj = NativeFunctionObject::new(&NATIVE_PLACEHOLDER_SPEC);
-        self.symbols.insert(name_str.clone(), EnvVariable::Function(spec_obj));
-        // 存储实际的 callable
-        let boxed: Box<dyn Function> = Box::new(callable.into_function());
+        let boxed: Rc<dyn Function> = Rc::new(callable.into_function());
+        self.symbols.insert(
+            name_str.clone(),
+            EnvVariable::Function(NativeFunctionObject::host(&name_str, boxed.clone())),
+        );
         self.native_functions.insert(name_str, boxed);
+    }
+
+    /// 注册一个持有静态 spec 的内建原生函数（零名字分派）。
+    pub fn define_builtin_function(&mut self, name: impl ToString, spec: &'static NativeSpec) {
+        self.symbols.insert(
+            name.to_string(),
+            EnvVariable::Function(NativeFunctionObject::builtin(spec)),
+        );
     }
 
     pub fn get(&self, name: impl AsRef<str>) -> Option<&EnvVariable> {
         self.symbols.get(name.as_ref())
     }
 
-    pub fn get_native_function(&self, name: &str) -> Option<&Box<dyn Function>> {
+    pub fn get_native_function(&self, name: &str) -> Option<&Rc<dyn Function>> {
         self.native_functions.get(name)
     }
 
@@ -88,9 +105,7 @@ impl Environment {
             Some(EnvVariable::Value(value)) => {
                 if let Value::Object(gc) = value {
                     let obj = gc.borrow();
-                    (&*obj as &dyn std::any::Any)
-                        .downcast_ref::<T>()
-                        .cloned()
+                    (&*obj as &dyn std::any::Any).downcast_ref::<T>().cloned()
                 } else {
                     None
                 }
@@ -104,7 +119,8 @@ impl Clone for Environment {
     fn clone(&self) -> Self {
         Environment {
             symbols: self.symbols.clone(),
-            native_functions: BTreeMap::new(), // Box<dyn Function> 不可 Clone
+            // Rc<dyn Function> 是 Clone 的（共享同一份闭包）。
+            native_functions: self.native_functions.clone(),
         }
     }
 }
@@ -113,16 +129,10 @@ impl std::fmt::Debug for Environment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Environment")
             .field("symbols", &self.symbols)
-            .field("native_functions", &format!("<{} functions>", self.native_functions.len()))
+            .field(
+                "native_functions",
+                &format!("<{} functions>", self.native_functions.len()),
+            )
             .finish()
     }
 }
-
-/// 占位 spec，用于用户定义的 native 函数（实际调用通过 Object::NativeFn 变体处理）
-static NATIVE_PLACEHOLDER_SPEC: NativeSpec = NativeSpec {
-    name: "<user_fn>",
-    call: |_vm, _args, _module| Err(crate::RuntimeError::internal("user native function uses NativeFn variant")),
-    construct: |_vm, _args, _module| Err(crate::RuntimeError::internal("user native construct uses NativeFn variant")),
-    length: 0,
-    display_name: "<user_fn>",
-};

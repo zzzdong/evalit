@@ -202,9 +202,9 @@ mod ir_instruction {
                 args: vec![],
                 result: var(1),
             },
-            Instruction::PropertyCall {
+            Instruction::MethodCall {
                 object: var(0),
-                property: var(1),
+                method: crate::runtime::vm::builtin::BuiltinMethod::Len,
                 args: vec![],
                 result: var(2),
             },
@@ -578,7 +578,8 @@ mod values {
         let value = Value::from(9i64);
         assert_eq!(value.as_int(), Some(9));
         assert_eq!(
-            Value::from_constant(&Constant::from("hi"), &mut Heap::new()).as_string()
+            Value::from_constant(&Constant::from("hi"), &mut Heap::new())
+                .as_string()
                 .map(|s| s.as_ref()),
             Some("hi")
         );

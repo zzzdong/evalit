@@ -5,8 +5,8 @@ use std::{
     sync::Arc,
 };
 
-use crate::runtime::gc::Gc;
 use crate::runtime::Object;
+use crate::runtime::gc::Gc;
 
 pub const MIN_REQUIRED_REGISTER: usize = 3;
 
@@ -225,7 +225,10 @@ pub enum Opcode {
     PropGet,
     /// prop_set obj, prop, value
     PropSet,
-    /// call_method dst, obj, method
+    /// call_method dst, obj, method_id, argc
+    ///
+    /// `method_id` 是编译期解析好的内建方法 id（见 `runtime::vm::builtin`），
+    /// 不是方法名：运行期按 id 取静态 `NativeSpec`，不做任何字符串匹配。
     CallMethod,
     /// await dst, promise
     Await,
@@ -343,7 +346,7 @@ impl From<Register> for Operand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Register {
     R0 = 0,
     R1,

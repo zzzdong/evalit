@@ -104,21 +104,14 @@ fn host_variable_is_visible_to_the_script() {
     assert_eq!(value, 42i64);
 }
 
-/// 宿主可以注册 native 函数。
-///
-/// 注意：native 函数的**调用分派尚未接通**——`Environment::define_function`
-/// 写入的是占位 `NativeFunctionObject`，VM 的 `CallNative` 只对
-/// `Object::NativeFn` 变体走 trait 分派。因此这里断言的是当前的已知行为：
-/// 脚本侧调用会得到一个明确的 `Internal` 错误，而不是静默返回错值。
-/// 等分派接通后，这条用例会失败并提醒改成「宿主函数能正常参与计算」。
+/// 宿主可以注册 native 函数，脚本可以调用并拿到返回值。
 #[test]
-fn host_native_function_registration_is_visible_to_the_script() {
+fn host_native_function_is_callable_from_the_script() {
     let env = Environment::new().with_function("triple", |x: i64| x * 3);
-    let err = Interpreter::eval("return triple(14);", env).unwrap_err();
-    assert!(
-        matches!(err, Error::Runtime(evalit::RuntimeError::Internal { .. })),
-        "unexpected error: {err:?}"
-    );
+    let value = Interpreter::eval("return triple(14);", env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, 42i64);
 }
 
 /// 宿主值可以在求值后取回（`remove_as` 往返）。

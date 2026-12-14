@@ -1,6 +1,6 @@
-use crate::{RuntimeError, Value};
-use crate::runtime::gc::{Gc, Trace};
 use crate::runtime::Object;
+use crate::runtime::gc::{Gc, Trace};
+use crate::{RuntimeError, Value};
 
 /// Range
 #[derive(Debug)]
@@ -15,14 +15,22 @@ pub enum Range {
 
 impl Range {
     pub fn new(begin: Value, end: Value) -> Result<Self, RuntimeError> {
-        let begin = begin.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
-        let end = end.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
+        let begin = begin
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
+        let end = end
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
         Ok(Range::Normal { begin, end })
     }
 
     pub fn inclusive(begin: Value, end: Value) -> Result<Self, RuntimeError> {
-        let begin = begin.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
-        let end = end.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
+        let begin = begin
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
+        let end = end
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
         Ok(Range::Inclusive { begin, end })
     }
 
@@ -31,17 +39,23 @@ impl Range {
     }
 
     pub fn range_from(begin: Value) -> Result<Self, RuntimeError> {
-        let begin = begin.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
+        let begin = begin
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&begin))?;
         Ok(Range::From { begin })
     }
 
     pub fn range_to(end: Value) -> Result<Self, RuntimeError> {
-        let end = end.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
+        let end = end
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
         Ok(Range::To { end })
     }
 
     pub fn range_to_inclusive(end: Value) -> Result<Self, RuntimeError> {
-        let end = end.as_int().ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
+        let end = end
+            .as_int()
+            .ok_or_else(|| RuntimeError::invalid_type::<i64>(&end))?;
         Ok(Range::ToInclusive { end })
     }
 

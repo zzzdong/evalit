@@ -7,16 +7,11 @@
 //! - GC 安全点在指令边界：`gc_safepoint()` + 三档护栏（step/timeout/memory）
 //! - `VM` 实现 `Trace`，枚举 `data_stack[0..rsp]`/`registers`/全局对象
 
+pub mod builtin;
 pub mod gc;
 pub mod native;
 
-use std::{
-    collections::HashMap,
-    fmt,
-    rc::Rc,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, fmt, rc::Rc, sync::Arc, time::Instant};
 
 #[cfg(feature = "async")]
 use super::Promise;
@@ -195,7 +190,9 @@ impl VM {
                 }
 
                 Opcode::Await => {
-                    return Err(RuntimeError::internal("await not supported without async feature"));
+                    return Err(RuntimeError::internal(
+                        "await not supported without async feature",
+                    ));
                 }
 
                 _ => {
@@ -493,7 +490,9 @@ impl VM {
 
             // Collection / Structural Operations
             Opcode::MakeArray => {
-                let array = self.heap.alloc(Object::Array(super::object::ArrayObject::new()));
+                let array = self
+                    .heap
+                    .alloc(Object::Array(super::object::ArrayObject::new()));
                 self.set_value(operands[0], Value::Object(array))?;
             }
 
@@ -504,7 +503,9 @@ impl VM {
                     if let Object::Array(arr) = &mut *array_obj.borrow_mut() {
                         arr.push(value);
                     } else {
-                        return Err(RuntimeError::invalid_type::<super::object::ArrayObject>(&array_val));
+                        return Err(RuntimeError::invalid_type::<super::object::ArrayObject>(
+                            &array_val,
+                        ));
                     }
                 } else {
                     return Err(RuntimeError::invalid_operand(operands[0]));
@@ -512,7 +513,9 @@ impl VM {
             }
 
             Opcode::MakeMap => {
-                let map = self.heap.alloc(Object::Map(super::object::MapObject::new()));
+                let map = self
+                    .heap
+                    .alloc(Object::Map(super::object::MapObject::new()));
                 self.set_value(operands[0], Value::Object(map))?;
             }
 
@@ -524,7 +527,9 @@ impl VM {
             }
 
             Opcode::MakeStruct => {
-                let struct_obj = self.heap.alloc(Object::Struct(super::object::StructObject::new()));
+                let struct_obj = self
+                    .heap
+                    .alloc(Object::Struct(super::object::StructObject::new()));
                 self.set_value(operands[0], Value::Object(struct_obj))?;
             }
 
@@ -536,7 +541,9 @@ impl VM {
                     if let Object::Struct(st) = &mut *struct_obj.borrow_mut() {
                         st.make_field(field_name.to_string(), field_value);
                     } else {
-                        return Err(RuntimeError::invalid_type::<super::object::StructObject>(&struct_val));
+                        return Err(RuntimeError::invalid_type::<super::object::StructObject>(
+                            &struct_val,
+                        ));
                     }
                 } else {
                     return Err(RuntimeError::invalid_operand(operands[0]));
@@ -637,8 +644,15 @@ impl VM {
 
             // Object Method Call
             Opcode::CallMethod => {
-                let mut object = self.get_value(operands[0])?;
-                let prop = self.load_string(operands[1])?;
+                let object = self.get_value(operands[0])?;
+                // 方法名在编译期已经解析成 id：这里只做数组下标，不再有字符串匹配。
+                let method_index = operands[1].as_immd();
+                if method_index < 0 || method_index as usize >= builtin::BUILTIN_METHODS.len() {
+                    return Err(RuntimeError::internal(format!(
+                        "invalid builtin method id {method_index}"
+                    )));
+                }
+                let spec = builtin::BUILTIN_METHODS[method_index as usize].spec;
                 let arg_count = operands[2].as_immd() as usize;
                 // load args from stack
                 let mut args = Vec::with_capacity(arg_count);
@@ -646,8 +660,9 @@ impl VM {
                     let arg = self.state.call_arg(i, arg_count)?;
                     args.push(arg);
                 }
-                let ret = object.call_method(&prop, &args)?;
-                let ret = ret.unwrap_or(Value::Null);
+                // NativeSpec 零名字分派：直接取静态入口。
+                let program = self.program.clone();
+                let ret = (spec.call)(self, object, &args, &program)?;
                 self.state.set_register(RETURN_REGISTER, ret)?;
             }
 
@@ -666,18 +681,10 @@ impl VM {
                         let obj = native_obj.borrow();
                         if let Object::NativeFunction(nf) = &*obj {
                             // NativeSpec 零名字分派：直接调用 spec.call
-                            // Arc::clone 避免对 self 的同时可变/不可变借用
                             let program = self.program.clone();
-                            nf.call(self, &args, &program)?
+                            nf.call(self, Value::Null, &args, &program)?
                         } else {
-                            drop(obj);
-                            let mut obj = native_obj.borrow_mut();
-                            if let Object::NativeFn(nf) = &mut *obj {
-                                // 用户自定义 native 函数：通过 trait 分派调用（适配旧签名）
-                                nf.call(&args)?.unwrap_or(Value::Null)
-                            } else {
-                                return Err(RuntimeError::invalid_operand(operands[0]));
-                            }
+                            return Err(RuntimeError::invalid_operand(operands[0]));
                         }
                     };
                     self.state.set_register(RETURN_REGISTER, ret)?;
@@ -703,19 +710,13 @@ impl VM {
             Operand::Register(reg) => self.state.get_register(reg),
             Operand::Stack(offset) => self.state.get_value_from_stack(offset),
             Operand::Immd(immd) => Ok(Value::Int(immd as i64)),
-            Operand::Symbol(symbol) => Ok(Value::Object(
-                self.heap.alloc(Object::Function(super::object::FunctionObject::new(
-                    FunctionId::new(symbol),
-                ))),
-            )),
+            Operand::Symbol(symbol) => Ok(Value::Object(self.heap.alloc(Object::Function(
+                super::object::FunctionObject::new(FunctionId::new(symbol)),
+            )))),
         }
     }
 
-    fn set_value(
-        &mut self,
-        operand: Operand,
-        value: Value,
-    ) -> Result<(), RuntimeError> {
+    fn set_value(&mut self, operand: Operand, value: Value) -> Result<(), RuntimeError> {
         match operand {
             Operand::Register(reg) => self.state.set_register(reg, value),
             Operand::Stack(offset) => self.state.set_value_to_stack(offset, value),
@@ -739,15 +740,9 @@ impl VM {
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
-            (Value::String(a), Value::String(b)) => {
-                Ok(Value::String(Rc::from(format!("{a}{b}"))))
-            }
-            (Value::String(a), Value::Int(b)) => {
-                Ok(Value::String(Rc::from(format!("{a}{b}"))))
-            }
-            (Value::String(a), Value::Float(b)) => {
-                Ok(Value::String(Rc::from(format!("{a}{b}"))))
-            }
+            (Value::String(a), Value::String(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
+            (Value::String(a), Value::Int(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
+            (Value::String(a), Value::Float(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
             (Value::Object(obj), _) => obj.borrow().add(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Add,
@@ -838,24 +833,27 @@ impl VM {
     fn compare_values(&self, lhs: Value, rhs: Value) -> Result<std::cmp::Ordering, RuntimeError> {
         match (&lhs, &rhs) {
             (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
-            (Value::Float(a), Value::Float(b)) => a
-                .partial_cmp(b)
-                .ok_or(RuntimeError::invalid_operation(
+            (Value::Float(a), Value::Float(b)) => {
+                a.partial_cmp(b).ok_or(RuntimeError::invalid_operation(
                     crate::bytecode::OperateKind::Compare,
                     format!("cannot compare NaN"),
-                )),
-            (Value::Int(a), Value::Float(b)) => (*a as f64)
-                .partial_cmp(b)
-                .ok_or(RuntimeError::invalid_operation(
-                    crate::bytecode::OperateKind::Compare,
-                    format!("cannot compare NaN"),
-                )),
-            (Value::Float(a), Value::Int(b)) => a
-                .partial_cmp(&(*b as f64))
-                .ok_or(RuntimeError::invalid_operation(
-                    crate::bytecode::OperateKind::Compare,
-                    format!("cannot compare NaN"),
-                )),
+                ))
+            }
+            (Value::Int(a), Value::Float(b)) => {
+                (*a as f64)
+                    .partial_cmp(b)
+                    .ok_or(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Compare,
+                        format!("cannot compare NaN"),
+                    ))
+            }
+            (Value::Float(a), Value::Int(b)) => {
+                a.partial_cmp(&(*b as f64))
+                    .ok_or(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Compare,
+                        format!("cannot compare NaN"),
+                    ))
+            }
             (Value::String(a), Value::String(b)) => Ok(a.as_ref().cmp(b.as_ref())),
             (Value::Object(obj), _) => obj.borrow().compare(&rhs),
             _ => Err(RuntimeError::invalid_operation(
@@ -874,7 +872,10 @@ impl VM {
             (Value::Char(a), Value::Char(b)) => Ok(a == b),
             (Value::String(a), Value::String(b)) => Ok(a == b),
             (Value::Object(a), Value::Object(b)) => Ok(Gc::ptr_eq(a, b)),
-            (Value::Object(obj), _) => obj.borrow().equal(&rhs).map(|v| v.as_bool().unwrap_or(false)),
+            (Value::Object(obj), _) => obj
+                .borrow()
+                .equal(&rhs)
+                .map(|v| v.as_bool().unwrap_or(false)),
             _ => Ok(false),
         }
     }
@@ -1068,11 +1069,7 @@ impl State {
         Ok(self.data_stack[index as usize].clone())
     }
 
-    pub fn set_value_to_stack(
-        &mut self,
-        offset: isize,
-        value: Value,
-    ) -> Result<(), RuntimeError> {
+    pub fn set_value_to_stack(&mut self, offset: isize, value: Value) -> Result<(), RuntimeError> {
         let index = self.rbp as isize + offset;
         if index < 0 || index as usize >= STACK_MAX {
             return Err(RuntimeError::StackOverflow);

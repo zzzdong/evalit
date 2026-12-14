@@ -70,21 +70,39 @@ fn a_failing_run_does_not_poison_the_compiled_module() {
     assert_eq!(run_module(module, ok_env).unwrap(), Value::from(25i64));
 }
 
-/// 宿主注册的 native 函数目前尚未接通调用分派。
-///
-/// `Environment::define_function` 会写入一个占位的 `NativeFunctionObject`，
-/// 而 VM 的 `CallNative` 只对 `Object::NativeFn` 变体走 trait 分派，
-/// 因此调用宿主 native 函数目前会得到一个 `Internal` 错误，而不是静默出错。
-///
-/// 这条用例把当前行为钉住：等 native 函数分派接通后，它会失败并提醒
-/// 更新成「宿主函数能正常参与计算」的断言。
+/// 宿主注册的 native 函数可以正常参与计算。
 #[test]
-fn host_native_functions_are_not_yet_dispatchable() {
+fn host_native_functions_participate_in_the_pipeline() {
     let env = Environment::new().with_function("add", |a: i64, b: i64| a + b);
     let module = compile("return add(20, 22);", &env).unwrap();
+    assert_eq!(
+        run_module(module, env).unwrap(),
+        Value::from(42i64)
+    );
+}
+
+/// 宿主 native 函数返回的错误必须原样传回脚本。
+#[test]
+fn host_native_function_errors_propagate_to_the_caller() {
+    let env = Environment::new().with_function("boom", || -> Result<i64, RuntimeError> {
+        Err(RuntimeError::RangeError("host said no".to_string()))
+    });
+    let module = compile("return boom();", &env).unwrap();
     let err = run_module(module, env).unwrap_err();
     assert!(
-        matches!(err, RuntimeError::Internal { .. }),
+        matches!(err, RuntimeError::RangeError(ref msg) if msg == "host said no"),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// 宿主 native 函数的参数个数不匹配时必须报参数错误，而不是静默出错。
+#[test]
+fn host_native_function_arity_is_checked() {
+    let env = Environment::new().with_function("add", |a: i64, b: i64| a + b);
+    let module = compile("return add(1);", &env).unwrap();
+    let err = run_module(module, env).unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::InvalidArgumentCount { .. }),
         "unexpected error: {err:?}"
     );
 }

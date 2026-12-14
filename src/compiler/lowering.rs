@@ -505,7 +505,13 @@ impl<'a> ASTLower<'a> {
 
         let object = self.lower_expression(*object);
 
-        self.builder.call_property(object, &method, args)
+        // 方法名在语义分析阶段已经校验过（未知方法名是编译错误），
+        // 这里解析成内建方法 id，IR 与字节码里都不再携带名字。
+        let method = crate::runtime::vm::builtin::builtin_method(&method).unwrap_or_else(|| {
+            unreachable!("method `{method}` should have been rejected by semantic analysis")
+        });
+
+        self.builder.call_method(object, method, args)
     }
 
     fn lower_call(&mut self, expr: CallExpression) -> Value {

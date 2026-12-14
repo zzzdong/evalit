@@ -23,8 +23,9 @@
 | `EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden` | 重新生成 `tests/golden/bytecode/` 下的 8 份字节码快照；普通运行前取消该环境变量。 |
 | `./tools/run-tests.sh`（或 `tools/run-tests.ps1`） | 按「先快后慢」顺序跑全部组件，任一组件失败立刻停下；`--list` 只列组件。 |
 | `cargo fmt` / `cargo fmt -- --check` | 格式化 / 校验格式。 |
-| `cargo clippy --lib --tests` | 静态检查。`--all-targets` 目前会被 `tests/feature/basic_types.rs` 里既有的 `approx_constant` 告警拦住。 |
+| `cargo clippy --lib --tests` | 静态检查。`--all-targets` 目前会被 `src/runtime/value.rs` 里既有的 `approx_constant` 告警拦住。 |
 | `cargo bench --bench vm_benchmark` | criterion 基准，Cargo.toml 里声明为 `harness = false`。 |
+| `cargo run --example verify -- <脚本> [--dump]` | 字节码验证 CLI：编译脚本并做静态验证，失败时退出码非零。 |
 
 ### 重构专用命令 (Phase 1-3)
 
@@ -91,6 +92,32 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
 - `Trace` 精确根协议：`VM` 实现 `Trace` 枚举 `data_stack[0..rsp]`/`registers`/全局对象
 
+### 零名字分派与字节码验证器 (Phase 2)
+
+**方法调用**：方法名在**语义分析**阶段就解析成 `runtime::vm::builtin::BuiltinMethod` id，
+解析不到是编译错误（`ErrKind::UnknownMethod`）。IR 指令是 `Instruction::MethodCall`
+（方法名不进 IR、不进常量池），字节码 `call_method` 的操作数携带**方法 id**，VM 按 id
+取静态 `NativeSpec` 直接调用——运行期没有任何名字匹配。新增内建方法要同时改
+`builtin.rs` 的 `BuiltinMethod` 枚举、`BUILTIN_METHODS` 静态表与对应的 spec 实现。
+
+**原生函数**：`NativeFunctionObject` 分两种——`Builtin(&'static NativeSpec)`（内建，零名字
+分派）与 `Host { callable }`（宿主注册的闭包）。闭包带捕获状态，无法表示成
+`&'static NativeSpec`，因此宿主函数保留一条 trait 分派路径；`Callable`/`Function` 的
+`&mut self` 已改为 `&self`，以便用 `Rc` 共享。
+
+**字节码验证器**：`src/compiler/verifier.rs`。`verify(&Module)` 做字节码层的四类检查
+（栈模拟、寄存器活跃、跳转目标、函数边界）；第 5 类「phi 参数」需要 CFG 里的块参数
+个数（字节码里没有记录），由 IR 层的 `verify_phi_arguments` 单独检查。两者都在
+`compile_inner` 里接上了，CLI 是 `examples/verify.rs`。**改动 codegen / SSA 时要保证
+验证器不报新的错**——它抓到过两个真实缺陷（幽灵 CFG 边、多余的 phi）。
+
+**SSA 的两个坑**（Phase 2 修掉，不要改回去）：
+- `Block::emit` 会丢弃已 seal 块里的指令（`break`/`continue` 之后的自然回边），
+  `ControlFlowGraph::emit` 必须**同步不记录 CFG 边**，否则同一前驱会出现两次，
+  SSA 阶段给同一条跳转边追加两份 phi 实参。
+- phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）。多余的 phi
+  会让某条入边提供不出实参，而 `handle_jump_args` 的 `filter_map` 会把实参悄悄丢掉。
+
 ### 错误边界与未实现特性
 
 `Error` 只有 `Compile(CompileError)` 与 `Runtime(RuntimeError)` 两层；编译期错误由 `ErrorKind` 分类，语义层 `ErrKind::Unsupported` 明确拒绝 `?` 表达式和 enum 声明（避免落到 `lowering.rs` 的 `unimplemented!`），VM 未支持 opcode 返回 `RuntimeError::internal`。`try/catch/finally/throw` 在 grammar 里只是保留字，**没有语法、AST、lowering 或 VM 实现**。异常处理方案调研结论（推荐 Exception Region 静态区域表、不搬 biujs 的 `seh_stack`）已存档，用户明确「暂时不开工」；AOT 同样只预留了 `src/bytecode.rs::Module` 注释里的 `eh_regions` 侧表与 pc→native offset 重定位入口。除非用户改口，不要动手实现这两块。
@@ -102,9 +129,9 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 | 组件 | target | 目录 | 职责 |
 | --- | --- | --- | --- |
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在（秒级，改动后的第一道关卡） |
-| 特性 | `feature` | `tests/feature/` | 单个语言特性的语义：`basic_types` / `control_flow` / `functions` / `operators` / `structs` / `type_system` |
+| 特性 | `feature` | `tests/feature/` | 单个语言特性的语义：`basic_types` / `control_flow` / `functions` / `operators` / `structs` / `type_system` / `native`（内建方法） |
 | 系统 | `system` | `tests/system/` | 编译器→Module→VM→宿主全链路：`pipeline` / `embedding` / `error_boundary` |
-| 正确性 | `correctness` | `tests/correctness/` | 产物不变量与编译确定性：`invariants` / `determinism` / `reference` / `semantics` |
+| 正确性 | `correctness` | `tests/correctness/` | 产物不变量与编译确定性：`invariants` / `determinism` / `reference` / `semantics` / `verifier` |
 | 回归 | `regression` | `tests/regression/` | 架构契约护栏：`abi` / `regalloc` / `stack` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载下的结果精确性（`workloads`）与步数/超时/内存护栏（`guardrails`） |
 

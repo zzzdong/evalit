@@ -127,10 +127,7 @@ pub struct Interpreter {}
 
 impl Interpreter {
     #[cfg(feature = "async")]
-    pub fn eval<'s>(
-        script: &'s str,
-        env: Environment,
-    ) -> Result<Option<Value>, Error<'s>> {
+    pub fn eval<'s>(script: &'s str, env: Environment) -> Result<Option<Value>, Error<'s>> {
         let compiler = Compiler::new();
         let module = compiler.compile(script, &env)?;
 
@@ -142,10 +139,7 @@ impl Interpreter {
     }
 
     #[cfg(not(feature = "async"))]
-    pub fn eval<'s>(
-        script: &'s str,
-        env: Environment,
-    ) -> Result<Option<Value>, Error<'s>> {
+    pub fn eval<'s>(script: &'s str, env: Environment) -> Result<Option<Value>, Error<'s>> {
         let compiler = Compiler::new();
         let module = compiler.compile(script, &env)?;
 

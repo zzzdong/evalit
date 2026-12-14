@@ -38,23 +38,43 @@
 ## Phase 2：NativeSpec 零名字分派 + 字节码验证器
 
 ### 2.1 NativeSpec 实现
-- [ ] `src/vm/native.rs` (新建)：`NativeSpec`/`NativeFunctionObject`/注册宏
-- [ ] 内建函数迁移：`Environment::define_function` 存 `NativeFunctionObject { spec: &SPEC }`
-- [ ] `VM::run` `CallNative`/`CallMethod` 从 `spec.call`/`spec.construct` 取入口
-- [ ] 删除所有名字匹配：`StringOp::from_name`/`set_like_method`/arity 表等
-- [ ] `src/compiler/codegen.rs`：内建注册适配 `NativeSpec`
+- [x] `src/vm/native.rs` (新建)：`NativeSpec`/`NativeFunctionObject`/注册宏
+- [x] 内建函数迁移：`Environment::define_function` 存 `NativeFunctionObject { spec: &SPEC }`
+- [x] `VM::run` `CallNative`/`CallMethod` 从 `spec.call`/`spec.construct` 取入口
+- [x] 删除所有名字匹配：`StringOp::from_name`/`set_like_method`/arity 表等
+- [x] `src/compiler/codegen.rs`：内建注册适配 `NativeSpec`
 
 ### 2.2 字节码验证器
-- [ ] `src/compiler/verifier.rs` (新建)：栈模拟/寄存器活跃/跳转目标/phi 参数/函数边界
-- [ ] `src/compiler.rs::compile_inner` 末尾集成 `verifier::verify(&module)?`
-- [ ] CLI 增加 `verify` 子命令 (`examples/verify.rs` 或 `src/main.rs`)
-- [ ] 构造坏字节码单测验证拦截：栈不平衡、跳转越界、phi 参数错位、Ret 栈不平
+- [x] `src/compiler/verifier.rs` (新建)：栈模拟/寄存器活跃/跳转目标/phi 参数/函数边界
+- [x] `src/compiler.rs::compile_inner` 末尾集成 `verifier::verify(&module)?`
+- [x] CLI 增加 `verify` 子命令 (`examples/verify.rs`)
+- [x] 构造坏字节码单测验证拦截：栈不平衡、跳转越界、phi 参数错位、Ret 栈不平
 
 ### 2.3 验收测试
-- [ ] `grep -r "call_native_by_name\|StringOp::from_name\|set_like_method" src/` = 0
-- [ ] `cargo test --lib` 全绿
-- [ ] `cargo test --test test_bytecode_golden` 无回退
-- [ ] 手动验证：`evalit verify bad_bytecode.bin` 非零退出
+- [x] `grep -r "call_native_by_name\|StringOp::from_name\|set_like_method" src/` = 0
+- [x] `cargo test --lib` 全绿
+- [x] `cargo test --test test_bytecode_golden` 无回退
+- [x] 手动验证：`evalit verify bad_bytecode.bin` 非零退出
+
+### 2.4 验证器抓出并修复的真实缺陷
+- [x] **幽灵 CFG 边**：`Block::emit` 会丢弃已 seal 块里的指令，但 `ControlFlowGraph::emit`
+      仍然记录了前驱边，导致同一前驱在表里出现两次，SSA 阶段给同一条跳转边
+      追加了两份 phi 实参（`zip` 静默截断，运行期表现为「值偶尔是错的」）。
+- [x] **多余的 phi**：`for` 循环里嵌 `while` 时，`while` 的循环变量在支配边界闭包
+      传播下被放到 `for` 头块，但该变量在头块里是死的（每轮都会重新赋值），
+      预前驱提供不出实参。改用经典 pruned SSA（按 live-in 剪枝）后消失。
+
+### 2.5 零名字分派的落地方式
+- [x] 方法名在**语义分析**阶段解析成 `BuiltinMethod` id；解析不到就是编译错误
+      （`ErrKind::UnknownMethod`），运行期不再有名字匹配。
+- [x] IR 指令 `Instruction::PropertyCall` → `Instruction::MethodCall`，方法名不再
+      进入 IR（也不必进常量池）。
+- [x] 字节码 `call_method` 的操作数携带**方法 id**，VM 按 id 取静态 `NativeSpec`。
+- [x] 宿主注册的 native 函数此前是占位实现（调用必然报 `Internal`），现在真正
+      可用：`NativeFunctionObject::Host` 承载闭包，`Callable` 的 `&mut self` 改为
+      `&self` 以便用 `Rc` 共享。
+- [x] 顺带修好字符串方法：旧实现只处理 `Object::String`，而字面量实际是
+      `Value::String` 直存，因此字符串方法此前根本调不到。
 
 ---
 
@@ -97,7 +117,8 @@
 ## 进行中 / 待办 (实时更新)
 
 ### 当前焦点
-- [ ] **Phase 1.1** 开始：`value.rs` + `object.rs` + `gc.rs` 重写
+- [ ] **Phase 3.1**：把三档护栏接到环境变量（`EVALIT_STEP_LIMIT`/`EVALIT_TIMEOUT_MS`/
+      `EVALIT_MEMORY_MB`），并让 `BudgetAllocator` 真正统计分配量
 
 ### 阻塞项
 - 无
@@ -106,6 +127,9 @@
 - [x] `docs/ARCH-REFACTOR-FROM-BIUJS.md` 设计文档
 - [x] `docs/GC-DESIGN.md` GC 设计文档
 - [x] `docs/TODO.md` 本追踪文件
+- [x] **Phase 1**：值表示与 GC 重构（`Value` 枚举 / `Object` 具体枚举 / `Gc<T>` 精确 GC /
+      单数据栈 + 显式帧）
+- [x] **Phase 2**：NativeSpec 零名字分派 + 字节码验证器
 
 ---
 

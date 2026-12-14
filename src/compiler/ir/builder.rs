@@ -126,14 +126,18 @@ pub trait InstBuilder {
         });
     }
 
-    fn call_property(&mut self, object: Value, property: &str, args: Vec<Value>) -> Value {
+    /// 内建方法调用：方法 id 已经在语义分析阶段解析好，这里直接带进 IR。
+    fn call_method(
+        &mut self,
+        object: Value,
+        method: crate::runtime::vm::builtin::BuiltinMethod,
+        args: Vec<Value>,
+    ) -> Value {
         let dst = self.alloc();
 
-        let property = self.make_constant(property.into());
-
-        self.emit(Instruction::PropertyCall {
+        self.emit(Instruction::MethodCall {
             object,
-            property,
+            method,
             args,
             result: dst,
         });

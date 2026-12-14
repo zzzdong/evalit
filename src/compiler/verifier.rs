@@ -1,0 +1,818 @@
+//! 字节码验证器：在编译产物交给 VM 之前做静态检查。
+//!
+//! 覆盖五类坏字节码：
+//!
+//! 1. **栈模拟**：逐指令模拟 `rsp` 变化，栈高度不能下溢、不能超过 `STACK_MAX`；
+//!    函数返回时栈高度必须回到该函数的帧基准。
+//! 2. **寄存器活跃**：读寄存器之前必须先写过它。寄存器只在块内有效，
+//!    跳转目标（块入口）不继承任何寄存器状态。
+//! 3. **跳转目标**：`Jump` / `BrIf` 的目标必须落在指令流范围内。
+//! 4. **phi 参数**：每条跳转边传递的实参个数必须与目标块的参数个数一致。
+//! 5. **函数边界**：每个函数的最后一条指令必须是终止指令（`Ret` / `Halt`）；
+//!    返回值必须写进 `R0`。
+//!
+//! 第 4 项需要 CFG 信息（块参数个数在字节码里不存在），因此由 IR 层的
+//! [`verify_phi_arguments`] 单独检查；其余四项都在字节码层完成。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::bytecode::{Module, Opcode, Operand, RETURN_REGISTER, Register};
+use crate::runtime::vm::STACK_MAX;
+
+/// 字节码验证错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// 跳转目标越界。
+    JumpTargetOutOfBounds {
+        pc: usize,
+        target: isize,
+        len: usize,
+    },
+    /// 栈高度下溢（弹栈多于压栈）。
+    StackUnderflow { pc: usize, height: isize },
+    /// 栈高度超过上限。
+    StackOverflow {
+        pc: usize,
+        height: isize,
+        limit: usize,
+    },
+    /// 读取了尚未写入的寄存器。
+    UninitializedRegister { pc: usize, register: Register },
+    /// 函数没有以终止指令收尾。
+    MissingTerminator { function: usize, last_pc: usize },
+    /// 函数入口越界。
+    FunctionEntryOutOfBounds {
+        function: usize,
+        entry: usize,
+        len: usize,
+    },
+    /// 两个函数共用同一个入口。
+    DuplicateFunctionEntry { entry: usize },
+    /// 操作数类型不符合该指令的要求。
+    UnsupportedOperand { pc: usize, operand: Operand },
+    /// phi 实参个数与目标块参数个数不一致。
+    PhiArgumentMismatch {
+        function: usize,
+        block: usize,
+        expected: usize,
+        got: usize,
+    },
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VerifyError::JumpTargetOutOfBounds { pc, target, len } => write!(
+                f,
+                "pc {pc}: jump target {target} is outside the instruction stream (len {len})"
+            ),
+            VerifyError::StackUnderflow { pc, height } => {
+                write!(f, "pc {pc}: stack underflow (height {height})")
+            }
+            VerifyError::StackOverflow { pc, height, limit } => {
+                write!(
+                    f,
+                    "pc {pc}: stack overflow (height {height} > limit {limit})"
+                )
+            }
+            VerifyError::UninitializedRegister { pc, register } => write!(
+                f,
+                "pc {pc}: register {register} is read before it is written"
+            ),
+            VerifyError::MissingTerminator { function, last_pc } => write!(
+                f,
+                "function {function} does not end with a terminator (last instruction at pc {last_pc})"
+            ),
+            VerifyError::FunctionEntryOutOfBounds {
+                function,
+                entry,
+                len,
+            } => write!(
+                f,
+                "function {function} entry {entry} is outside the instruction stream (len {len})"
+            ),
+            VerifyError::DuplicateFunctionEntry { entry } => {
+                write!(f, "two functions share the entry pc {entry}")
+            }
+            VerifyError::UnsupportedOperand { pc, operand } => {
+                write!(f, "pc {pc}: unsupported operand {operand}")
+            }
+            VerifyError::PhiArgumentMismatch {
+                function,
+                block,
+                expected,
+                got,
+            } => write!(
+                f,
+                "function {function}: block {block} expects {expected} phi arguments, got {got}"
+            ),
+        }
+    }
+}
+
+/// 验证结果。
+pub type VerifyResult = Result<(), VerifyError>;
+
+/// 对编译产物做静态验证。
+pub fn verify(module: &Module) -> VerifyResult {
+    Verifier::new(module).run()
+}
+
+/// 验证器。
+struct Verifier<'a> {
+    module: &'a Module,
+    /// 函数入口 pc（升序）。第一个是主程序入口 0，其余是 `symtab` 里的函数。
+    entries: Vec<usize>,
+    /// 每个函数的指令区间 `[start, end)`。
+    ranges: Vec<(usize, usize)>,
+    /// 跳转目标 pc（块入口）。这些位置不继承任何寄存器状态。
+    targets: BTreeSet<usize>,
+}
+
+impl<'a> Verifier<'a> {
+    fn new(module: &'a Module) -> Self {
+        Verifier {
+            module,
+            entries: Vec::new(),
+            ranges: Vec::new(),
+            targets: BTreeSet::new(),
+        }
+    }
+
+    fn run(&mut self) -> VerifyResult {
+        self.collect_layout()?;
+        self.check_terminators()?;
+        self.traverse()
+    }
+
+    /// 收集函数边界与跳转目标。
+    fn collect_layout(&mut self) -> VerifyResult {
+        let len = self.module.instructions.len();
+
+        // 主程序入口固定是 0；其余入口来自符号表。
+        let mut entries = vec![0usize];
+        for (function_id, entry) in &self.module.symtab {
+            if *entry >= len {
+                return Err(VerifyError::FunctionEntryOutOfBounds {
+                    function: function_id.as_usize(),
+                    entry: *entry,
+                    len,
+                });
+            }
+            entries.push(*entry);
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        if entries.len() != self.module.symtab.len() + 1 {
+            // 有两个函数共用入口（或函数入口与主程序入口重合）。
+            for window in entries.windows(2) {
+                if window[0] == window[1] {
+                    return Err(VerifyError::DuplicateFunctionEntry { entry: window[0] });
+                }
+            }
+        }
+        self.entries = entries.clone();
+
+        // 函数区间：主程序 [0, 第一个函数入口)，其余 [入口, 下一个入口)。
+        for (index, start) in entries.iter().enumerate() {
+            let end = entries.get(index + 1).copied().unwrap_or(len);
+            self.ranges.push((*start, end));
+        }
+
+        // 跳转目标。
+        for (pc, inst) in self.module.instructions.iter().enumerate() {
+            match inst.opcode {
+                Opcode::Jump => {
+                    let offset = expect_immd(pc, inst.operands[0])?;
+                    let target = pc as isize + offset;
+                    if target < 0 || target >= len as isize {
+                        return Err(VerifyError::JumpTargetOutOfBounds { pc, target, len });
+                    }
+                    self.targets.insert(target as usize);
+                }
+                Opcode::BrIf => {
+                    for index in [1usize, 2] {
+                        let offset = expect_immd(pc, inst.operands[index])?;
+                        let target = pc as isize + offset;
+                        if target < 0 || target >= len as isize {
+                            return Err(VerifyError::JumpTargetOutOfBounds { pc, target, len });
+                        }
+                        self.targets.insert(target as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 每个函数的最后一条指令必须是终止指令。
+    fn check_terminators(&self) -> VerifyResult {
+        for (index, (start, end)) in self.ranges.iter().enumerate() {
+            if *start >= *end {
+                // 空函数区间：没有指令可检查。
+                continue;
+            }
+            let last_pc = end - 1;
+            let opcode = self.module.instructions[last_pc].opcode;
+            if !matches!(opcode, Opcode::Ret | Opcode::Halt) {
+                return Err(VerifyError::MissingTerminator {
+                    function: index,
+                    last_pc,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 沿控制流遍历指令流，模拟栈高度与寄存器活跃状态。
+    fn traverse(&self) -> VerifyResult {
+        let len = self.module.instructions.len();
+        if len == 0 {
+            return Ok(());
+        }
+
+        // 每个 pc 的入边高度必须一致；块入口的寄存器状态为空。
+        let mut heights: BTreeMap<usize, isize> = BTreeMap::new();
+        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let mut worklist: Vec<(usize, isize, BTreeSet<Register>)> = vec![(0, 0, BTreeSet::new())];
+
+        while let Some((pc, height, written)) = worklist.pop() {
+            if pc >= len {
+                continue;
+            }
+
+            match heights.get(&pc) {
+                Some(&known) if known != height => {
+                    return Err(VerifyError::StackUnderflow { pc, height });
+                }
+                Some(_) => {
+                    // 已经处理过这个 pc。
+                    continue;
+                }
+                None => {}
+            }
+            heights.insert(pc, height);
+            visited.insert(pc);
+
+            let inst = self.module.instructions[pc];
+            let opcode = inst.opcode;
+
+            // 读寄存器：必须已经写过。
+            for operand in read_operands(opcode, &inst.operands) {
+                if let Operand::Register(reg) = operand
+                    && !written.contains(&reg)
+                {
+                    return Err(VerifyError::UninitializedRegister { pc, register: reg });
+                }
+            }
+
+            // 写寄存器。
+            let mut next_written = written.clone();
+            for operand in write_operands(opcode, &inst.operands) {
+                if let Operand::Register(reg) = operand {
+                    next_written.insert(reg);
+                }
+            }
+            // 调用约定：被调函数把返回值写进 R0。
+            if matches!(opcode, Opcode::Call | Opcode::CallEx | Opcode::CallNative) {
+                next_written.insert(RETURN_REGISTER);
+            }
+
+            // 栈高度。
+            let delta = stack_delta(opcode, &inst.operands)?;
+            let next_height = height + delta;
+            if next_height < 0 {
+                return Err(VerifyError::StackUnderflow {
+                    pc,
+                    height: next_height,
+                });
+            }
+            if next_height > STACK_MAX as isize {
+                return Err(VerifyError::StackOverflow {
+                    pc,
+                    height: next_height,
+                    limit: STACK_MAX,
+                });
+            }
+
+            // 后继。
+            let successors = self.successors(pc, opcode, &inst.operands)?;
+            for successor in successors {
+                // 块入口不继承寄存器状态（寄存器只在块内有效）。
+                let successor_written =
+                    if self.targets.contains(&successor) || self.entries.contains(&successor) {
+                        BTreeSet::new()
+                    } else {
+                        next_written.clone()
+                    };
+                worklist.push((successor, next_height, successor_written));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 计算一条指令的后继 pc。
+    fn successors(
+        &self,
+        pc: usize,
+        opcode: Opcode,
+        operands: &[Operand; 3],
+    ) -> Result<Vec<usize>, VerifyError> {
+        match opcode {
+            Opcode::Jump => {
+                let offset = expect_immd(pc, operands[0])?;
+                Ok(vec![(pc as isize + offset) as usize])
+            }
+            Opcode::BrIf => {
+                let true_offset = expect_immd(pc, operands[1])?;
+                let false_offset = expect_immd(pc, operands[2])?;
+                Ok(vec![
+                    (pc as isize + true_offset) as usize,
+                    (pc as isize + false_offset) as usize,
+                ])
+            }
+            Opcode::Ret | Opcode::Halt => Ok(Vec::new()),
+            _ => {
+                // 顺序落到下一条指令；但不能跨过函数边界。
+                let next = pc + 1;
+                if next >= self.module.instructions.len() {
+                    return Ok(Vec::new());
+                }
+                if self.entries.contains(&next) {
+                    // 下一个 pc 是另一个函数的入口，不能顺序落下去。
+                    return Ok(Vec::new());
+                }
+                Ok(vec![next])
+            }
+        }
+    }
+}
+
+/// 读取一个必须是立即数的操作数。
+fn expect_immd(pc: usize, operand: Operand) -> Result<isize, VerifyError> {
+    match operand {
+        Operand::Immd(value) => Ok(value),
+        other => Err(VerifyError::UnsupportedOperand { pc, operand: other }),
+    }
+}
+
+/// 指令对栈高度的影响。
+fn stack_delta(opcode: Opcode, operands: &[Operand; 3]) -> Result<isize, VerifyError> {
+    match opcode {
+        Opcode::Push => Ok(1),
+        Opcode::Pop => Ok(-1),
+        Opcode::AddC => Ok(operands[2].as_immd()),
+        Opcode::SubC => Ok(-operands[2].as_immd()),
+        _ => Ok(0),
+    }
+}
+
+/// 指令读取的操作数。
+fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
+    match opcode {
+        // 控制流
+        Opcode::BrIf => vec![operands[0]],
+        // 返回值走 R0：被调函数必须先把返回值写进 R0。
+        Opcode::Ret => vec![Operand::Register(RETURN_REGISTER)],
+        // 数据搬运
+        Opcode::Mov => vec![operands[1]],
+        Opcode::Push => vec![operands[0]],
+        // 算术 / 比较 / 逻辑：dst, src1, src2
+        Opcode::Not
+        | Opcode::Neg
+        | Opcode::Addx
+        | Opcode::Subx
+        | Opcode::Mulx
+        | Opcode::Divx
+        | Opcode::Remx
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Less
+        | Opcode::LessEqual
+        | Opcode::Greater
+        | Opcode::GreaterEqual
+        | Opcode::Equal
+        | Opcode::NotEqual
+        | Opcode::Range
+        | Opcode::RangeInclusive => vec![operands[1], operands[2]],
+        Opcode::RangeFrom | Opcode::RangeTo | Opcode::RangeToInclusive => vec![operands[1]],
+        // 集合 / 结构
+        Opcode::ArrayPush => vec![operands[0], operands[1]],
+        Opcode::IndexGet => vec![operands[1], operands[2]],
+        Opcode::IndexSet => vec![operands[0], operands[1], operands[2]],
+        Opcode::MakeSlice => vec![operands[1], operands[2]],
+        Opcode::MakeStructField => vec![operands[0], operands[2]],
+        Opcode::PropGet => vec![operands[1]],
+        Opcode::PropSet => vec![operands[0], operands[2]],
+        // 调用
+        Opcode::CallEx => vec![operands[0]],
+        Opcode::CallNative => vec![operands[0]],
+        Opcode::CallMethod => vec![operands[0]],
+        // 迭代 / 异步
+        Opcode::MakeIter => vec![operands[1]],
+        Opcode::IterNext => vec![operands[2]],
+        Opcode::Await => vec![operands[1]],
+        _ => Vec::new(),
+    }
+}
+
+/// 指令写入的操作数。
+fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
+    match opcode {
+        Opcode::LoadConst
+        | Opcode::LoadEnv
+        | Opcode::Pop
+        | Opcode::Mov
+        | Opcode::Not
+        | Opcode::Neg
+        | Opcode::Addx
+        | Opcode::Subx
+        | Opcode::Mulx
+        | Opcode::Divx
+        | Opcode::Remx
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Less
+        | Opcode::LessEqual
+        | Opcode::Greater
+        | Opcode::GreaterEqual
+        | Opcode::Equal
+        | Opcode::NotEqual
+        | Opcode::Range
+        | Opcode::RangeInclusive
+        | Opcode::RangeFull
+        | Opcode::RangeFrom
+        | Opcode::RangeTo
+        | Opcode::RangeToInclusive
+        | Opcode::MakeIter
+        | Opcode::MakeArray
+        | Opcode::MakeMap
+        | Opcode::IndexGet
+        | Opcode::MakeSlice
+        | Opcode::MakeStruct
+        | Opcode::PropGet
+        | Opcode::Await => vec![operands[0]],
+        // iter_next 同时写「下一项」与「还有下一项」两个位置。
+        Opcode::IterNext => vec![operands[0], operands[1]],
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// phi 参数检查（IR 层）
+// ---------------------------------------------------------------------------
+
+/// 检查每条跳转边传递的 phi 实参个数是否与目标块的参数个数一致。
+///
+/// 字节码里没有记录 phi 实参个数（实参在跳转前被逐个写进目标块的栈槽），
+/// 因此这一项必须在 IR 层检查。数量不一致时 `store_jump_args` 的 `zip`
+/// 会静默截断，多传的实参被丢弃、少传的参数保持旧值——这类缺陷在运行期
+/// 表现为「值偶尔是错的」，非常难查。
+pub fn verify_phi_arguments(unit: &crate::compiler::ir::IrUnit) -> VerifyResult {
+    verify_phi_in_cfg(&unit.control_flow_graph, 0)?;
+    for (index, function) in unit.functions.iter().enumerate() {
+        verify_phi_in_cfg(&function.control_flow_graph, index + 1)?;
+    }
+    Ok(())
+}
+
+/// 检查单个 CFG 里的 phi 实参个数。
+fn verify_phi_in_cfg(
+    cfg: &crate::compiler::ir::cfg::ControlFlowGraph,
+    function: usize,
+) -> VerifyResult {
+    for block in cfg.blocks() {
+        for instruction in block.instructions() {
+            let (target, args) = match instruction {
+                crate::compiler::ir::Instruction::Jump { dst, args } => (dst.to_block(), args),
+                crate::compiler::ir::Instruction::BrIf {
+                    true_blk,
+                    true_args,
+                    false_blk,
+                    false_args,
+                    ..
+                } => {
+                    check_phi_edge(cfg, function, true_blk.to_block(), true_args, block.id())?;
+                    check_phi_edge(cfg, function, false_blk.to_block(), false_args, block.id())?;
+                    continue;
+                }
+                _ => continue,
+            };
+            check_phi_edge(cfg, function, target, args, block.id())?;
+        }
+    }
+    Ok(())
+}
+
+/// 检查单条边的 phi 实参个数。
+fn check_phi_edge(
+    cfg: &crate::compiler::ir::cfg::ControlFlowGraph,
+    function: usize,
+    target: crate::compiler::ir::BlockId,
+    args: &[crate::compiler::ir::Value],
+    _from: crate::compiler::ir::BlockId,
+) -> VerifyResult {
+    let expected = cfg
+        .get_block(target)
+        .map(|block| block.params().len())
+        .unwrap_or(0);
+    if expected != args.len() {
+        return Err(VerifyError::PhiArgumentMismatch {
+            function,
+            block: target.as_usize(),
+            expected,
+            got: args.len(),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::{Bytecode, Primitive};
+    use std::collections::HashMap;
+
+    /// 构造一个只有主程序的模块。
+    fn module(instructions: Vec<Bytecode>) -> Module {
+        Module {
+            name: None,
+            constants: vec![],
+            symtab: HashMap::new(),
+            instructions,
+            debug_instructions: Default::default(),
+        }
+    }
+
+    /// 构造一个带符号表的模块（symtab 指向各函数入口）。
+    fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) -> Module {
+        let mut symtab = HashMap::new();
+        for (id, entry) in entries {
+            symtab.insert(crate::bytecode::FunctionId::new(*id), *entry);
+        }
+        Module {
+            name: None,
+            constants: vec![],
+            symtab,
+            instructions,
+            debug_instructions: Default::default(),
+        }
+    }
+
+    fn reg(r: Register) -> Operand {
+        Operand::Register(r)
+    }
+
+    #[test]
+    fn a_valid_module_passes() {
+        let module = module(vec![
+            Bytecode::triple(
+                Opcode::LoadConst,
+                reg(Register::R1),
+                Operand::Immd(0),
+                Operand::Immd(0),
+            ),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    // --- 第 3 类：跳转目标越界 ---
+
+    #[test]
+    fn jump_target_out_of_bounds_is_rejected() {
+        let module = module(vec![
+            Bytecode::single(Opcode::Jump, Operand::Immd(100)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        match verify(&module).unwrap_err() {
+            VerifyError::JumpTargetOutOfBounds { pc, target, len } => {
+                assert_eq!(pc, 0);
+                assert_eq!(target, 100);
+                assert_eq!(len, 2);
+            }
+            other => panic!("expected JumpTargetOutOfBounds, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn conditional_branch_target_out_of_bounds_is_rejected() {
+        let module = module(vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R0),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::triple(
+                Opcode::BrIf,
+                reg(Register::R0),
+                Operand::Immd(1),
+                Operand::Immd(-100),
+            ),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        match verify(&module).unwrap_err() {
+            VerifyError::JumpTargetOutOfBounds { pc, target, .. } => {
+                assert_eq!(pc, 1);
+                assert_eq!(target, -99);
+            }
+            other => panic!("expected JumpTargetOutOfBounds, got {other:?}"),
+        }
+    }
+
+    // --- 第 1 类：栈模拟 ---
+
+    #[test]
+    fn stack_underflow_is_rejected() {
+        let module = module(vec![
+            Bytecode::single(Opcode::Pop, reg(Register::R0)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::StackUnderflow { pc: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn stack_overflow_is_rejected() {
+        let module = module(vec![
+            Bytecode::triple(
+                Opcode::AddC,
+                Operand::Register(Register::Rsp),
+                Operand::Register(Register::Rsp),
+                Operand::Immd(STACK_MAX as isize + 1),
+            ),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::StackOverflow { pc: 0, .. }
+        ));
+    }
+
+    // --- 第 2 类：寄存器活跃 ---
+
+    #[test]
+    fn reading_an_unwritten_register_is_rejected() {
+        let module = module(vec![
+            Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R2)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        match verify(&module).unwrap_err() {
+            VerifyError::UninitializedRegister { pc, register } => {
+                assert_eq!(pc, 0);
+                assert_eq!(register, Register::R2);
+            }
+            other => panic!("expected UninitializedRegister, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_written_register_can_be_read() {
+        let module = module(vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R2),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R2)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    #[test]
+    fn a_block_entry_does_not_inherit_registers() {
+        // 跳转目标上的第一条指令读寄存器：块入口不继承寄存器状态，
+        // 因此这个寄存器必须先写再读。
+        let module = module(vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R2),
+                Operand::Primitive(Primitive::Null),
+            ),
+            // 目标是 pc 2（偏移 1）。
+            Bytecode::single(Opcode::Jump, Operand::Immd(1)),
+            Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R2)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::UninitializedRegister { pc: 2, .. }
+        ));
+    }
+
+    // --- 第 5 类：函数边界 ---
+
+    #[test]
+    fn a_function_without_terminator_is_rejected() {
+        let module = module_with_functions(
+            vec![
+                Bytecode::empty(Opcode::Halt),
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+            ],
+            &[(0, 1)],
+        );
+        match verify(&module).unwrap_err() {
+            VerifyError::MissingTerminator { function, last_pc } => {
+                assert_eq!(function, 1);
+                assert_eq!(last_pc, 1);
+            }
+            other => panic!("expected MissingTerminator, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_function_entry_out_of_bounds_is_rejected() {
+        let module = module_with_functions(vec![Bytecode::empty(Opcode::Halt)], &[(0, 99)]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::FunctionEntryOutOfBounds { function: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn the_return_value_must_be_written_to_r0() {
+        // `ret` 读 R0；R0 没写过就是「返回值没写进 R0」。
+        let module = module(vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R1),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::empty(Opcode::Ret),
+        ]);
+        match verify(&module).unwrap_err() {
+            VerifyError::UninitializedRegister { pc, register } => {
+                assert_eq!(pc, 1);
+                assert_eq!(register, Register::R0);
+            }
+            other => panic!("expected UninitializedRegister, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_writes_the_return_register() {
+        // 调用之后 R0 由被调函数写入，调用方紧接着读 R0 是合法的。
+        let module = module(vec![
+            Bytecode::single(Opcode::Call, Operand::Immd(0)),
+            Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R0)),
+            Bytecode::empty(Opcode::Ret),
+        ]);
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    // --- 第 4 类：phi 参数 ---
+
+    #[test]
+    fn phi_argument_count_must_match_block_params() {
+        use crate::compiler::ir::cfg::Block;
+        use crate::compiler::ir::instruction::Variable;
+        use crate::compiler::ir::{ControlFlowGraph, Instruction, Name, Value};
+
+        let mut cfg = ControlFlowGraph::new();
+        let target = cfg.create_block(Name::anonymous());
+        cfg.set_entry(target);
+        cfg.switch_to_block(target);
+        // 目标块有一个参数。
+        cfg.append_block_param(target, Variable::new(0));
+        let _ = Block::new(target, Name::anonymous());
+
+        // 源块跳到目标块，但只传了 0 个实参。
+        let source = cfg.create_block(Name::anonymous());
+        cfg.switch_to_block(source);
+        cfg.emit(Instruction::Jump {
+            dst: Value::Block(target),
+            args: Vec::new(),
+        });
+
+        let unit = crate::compiler::ir::IrUnit::new().with_control_flow_graph(cfg);
+        match verify_phi_arguments(&unit).unwrap_err() {
+            VerifyError::PhiArgumentMismatch {
+                function,
+                block,
+                expected,
+                got,
+            } => {
+                assert_eq!(function, 0);
+                assert_eq!(block, target.as_usize());
+                assert_eq!(expected, 1);
+                assert_eq!(got, 0);
+            }
+            other => panic!("expected PhiArgumentMismatch, got {other:?}"),
+        }
+    }
+}

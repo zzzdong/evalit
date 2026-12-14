@@ -33,6 +33,11 @@ impl From<ErrKind> for SemanticError {
 pub enum ErrKind {
     UndefinedVariable(String),
     UndefinedType(String),
+    /// 调用了不存在的内建方法。
+    ///
+    /// 方法名在编译期解析成内建方法 id，解析不到就是编译错误，
+    /// 而不是等到运行期才报「方法不存在」。
+    UnknownMethod(String),
     BreakOutsideLoop,
     ContinueOutsideLoop,
     /// 语法可解析、但 lowering/VM 尚未实现的特性：编译期明确拒绝，不让它
@@ -471,6 +476,23 @@ impl<'a> SemanticAnalyzer<'a> {
         // 分析方法参数
         for arg in &expr.args {
             self.analyze_expression(arg)?;
+        }
+
+        // 方法名必须在编译期就解析成内建方法 id：运行期只按 id 取函数指针，
+        // 名字匹配完全消失，所以这里解析不到就直接报编译错误。
+        if crate::runtime::vm::builtin::builtin_method(&expr.method).is_none() {
+            let span = expr
+                .args
+                .last()
+                .map(|arg| arg.span())
+                .unwrap_or_else(|| expr.object.span());
+            let available = crate::runtime::vm::builtin::builtin_method_names()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(
+                ErrKind::UnknownMethod(format!("{} (available: {available})", expr.method))
+                    .with_span(span),
+            );
         }
 
         Ok(())

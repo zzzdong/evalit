@@ -15,10 +15,10 @@ use std::{
 };
 
 use crate::{
+    RuntimeError, Value,
     bytecode::{FunctionId, Opcode, OperateKind, Primitive},
     runtime::gc::{Gc, Trace},
-    runtime::vm::native::NativeSpec,
-    RuntimeError, Value,
+    runtime::vm::native::NativeFunctionObject,
 };
 
 mod function;
@@ -55,8 +55,6 @@ pub enum Object {
     Function(FunctionObject),
     /// 原生函数：NativeSpec 入口（零名字分派）
     NativeFunction(NativeFunctionObject),
-    /// 原生函数：trait 分派（兼容旧 API，用于用户自定义 native 函数）
-    NativeFn(Box<dyn Function>),
     /// 区间
     Range(Range),
     /// 结构体实例
@@ -87,7 +85,6 @@ impl Trace for Object {
             Object::Array(obj) => obj.trace(worklist),
             Object::Function(obj) => obj.trace(worklist),
             Object::NativeFunction(obj) => obj.trace(worklist),
-            Object::NativeFn(_) => {}
             Object::Range(obj) => obj.trace(worklist),
             Object::Struct(obj) => obj.trace(worklist),
             Object::Tuple(obj) => obj.trace(worklist),
@@ -110,7 +107,6 @@ impl fmt::Display for Object {
             Object::Array(obj) => write!(f, "{obj:?}"),
             Object::Function(obj) => write!(f, "{obj:?}"),
             Object::NativeFunction(obj) => write!(f, "{obj:?}"),
-            Object::NativeFn(_) => write!(f, "<native_fn>"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
@@ -133,7 +129,6 @@ impl fmt::Debug for Object {
             Object::Array(obj) => write!(f, "{obj:?}"),
             Object::Function(obj) => write!(f, "{obj:?}"),
             Object::NativeFunction(obj) => write!(f, "{obj:?}"),
-            Object::NativeFn(_) => write!(f, "<native_fn>"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
@@ -298,46 +293,6 @@ impl Trace for FunctionObject {
     }
 }
 
-/// 原生函数对象：持有 NativeSpec 静态入口。
-///
-/// 对于内建函数，spec 指向真实的 NativeSpec。
-/// 对于用户自定义函数，spec 指向 NATIVE_PLACEHOLDER_SPEC，实际逻辑存储在 Object::NativeFn 变体中。
-#[derive(Debug, Clone, Copy)]
-pub struct NativeFunctionObject {
-    pub spec: &'static NativeSpec,
-}
-
-impl NativeFunctionObject {
-    pub fn new(spec: &'static NativeSpec) -> Self {
-        Self { spec }
-    }
-
-    /// 调用原生函数：直接通过 spec.call 入口，无需名字匹配
-    pub fn call(&self, vm: &mut crate::runtime::VM, args: &[Value], module: &crate::bytecode::Module) -> Result<Value, RuntimeError> {
-        (self.spec.call)(vm, args, module)
-    }
-
-    /// 构造原生函数（用于 new 操作符）
-    pub fn construct(&self, vm: &mut crate::runtime::VM, args: &[Value], module: &crate::bytecode::Module) -> Result<Value, RuntimeError> {
-        (self.spec.construct)(vm, args, module)
-    }
-}
-
-impl Trace for NativeFunctionObject {
-    fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {
-        // NativeSpec 是静态的，无需追踪
-    }
-}
-
-/// 占位 spec，用于用户定义的 native 函数（实际调用通过 Object::NativeFn 变体处理）
-static NATIVE_PLACEHOLDER_SPEC: NativeSpec = NativeSpec {
-    name: "<user_fn>",
-    call: |vm, args, module| Err(crate::RuntimeError::internal("user native function uses NativeFn variant")),
-    construct: |vm, args, module| Err(crate::RuntimeError::internal("user native construct uses NativeFn variant")),
-    length: 0,
-    display_name: "<user_fn>",
-};
-
 #[derive(Debug)]
 pub struct TupleObject {
     elements: Vec<Value>,
@@ -398,6 +353,11 @@ impl MapObject {
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.entries.contains_key(key)
+    }
+
+    /// 清空所有键值（内建 `clear` 方法）。
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -497,7 +457,6 @@ impl Object {
             Object::Array(_) => "array",
             Object::Function(_) => "function",
             Object::NativeFunction(_) => "native_function",
-            Object::NativeFn(_) => "native_fn",
             Object::Range(_) => "range",
             Object::Struct(_) => "struct",
             Object::Tuple(_) => "tuple",
@@ -528,7 +487,6 @@ impl Object {
                     "native function call requires VM context",
                 ))
             }
-            Object::NativeFn(nf) => nf.call(args),
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::Call,
                 "not callable",
@@ -672,199 +630,6 @@ impl Object {
             _ => Err(RuntimeError::MissingPropertySetter {
                 object: "Object".to_string(),
                 property: property.to_string(),
-            }),
-        }
-    }
-
-    pub fn call_method(
-        &mut self,
-        method: &str,
-        args: &[Value],
-    ) -> Result<Option<Value>, RuntimeError> {
-        match self {
-            Object::Array(arr) => match method {
-                "len" => Ok(Some(Value::Int(arr.len() as i64))),
-                "clear" => {
-                    arr.clear();
-                    Ok(None)
-                }
-                "push" => {
-                    if args.len() == 1 {
-                        arr.push(args[0].clone());
-                        Ok(None)
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(1, args.len()))
-                    }
-                }
-                "pop" => {
-                    if args.is_empty() {
-                        Ok(arr.pop())
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(0, args.len()))
-                    }
-                }
-                "remove" => {
-                    if args.len() == 1 {
-                        if let Some(idx) = args[0].as_int() {
-                            if idx >= 0 && (idx as usize) < arr.len() {
-                                Ok(arr.remove(idx as usize))
-                            } else {
-                                Err(RuntimeError::IndexOutOfBounds {
-                                    index: idx,
-                                    length: arr.len() as i64,
-                                })
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument::<i64>(
-                                0,
-                                format!("cannot remove with {:?}", args[0]),
-                            ))
-                        }
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(1, args.len()))
-                    }
-                }
-                _ => Err(RuntimeError::MissingMethod {
-                    object: "Array".to_string(),
-                    method: method.to_string(),
-                }),
-            },
-            Object::String(s) => {
-                // 字符串方法：创建新字符串返回
-                match method {
-                    "len" => Ok(Some(Value::Int(s.as_str().len() as i64))),
-                    "to_uppercase" => Ok(Some(Value::String(Rc::from(s.as_str().to_uppercase())))),
-                    "to_lowercase" => Ok(Some(Value::String(Rc::from(s.as_str().to_lowercase())))),
-                    "starts_with" => {
-                        if args.len() == 1 {
-                            if let Some(prefix) = args[0].as_string() {
-                                Ok(Some(Value::Bool(s.as_str().starts_with(prefix.as_ref()))))
-                            } else {
-                                Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument_count(1, args.len()))
-                        }
-                    }
-                    "ends_with" => {
-                        if args.len() == 1 {
-                            if let Some(suffix) = args[0].as_string() {
-                                Ok(Some(Value::Bool(s.as_str().ends_with(suffix.as_ref()))))
-                            } else {
-                                Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument_count(1, args.len()))
-                        }
-                    }
-                    "contains" => {
-                        if args.len() == 1 {
-                            if let Some(substr) = args[0].as_string() {
-                                Ok(Some(Value::Bool(s.as_str().contains(substr.as_ref()))))
-                            } else {
-                                Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument_count(1, args.len()))
-                        }
-                    }
-                    "replace" => {
-                        if args.len() == 2 {
-                            if let (Some(old), Some(new)) = (args[0].as_string(), args[1].as_string()) {
-                                Ok(Some(Value::String(Rc::from(
-                                    s.as_str().replace(old.as_ref(), new.as_ref()),
-                                ))))
-                            } else {
-                                Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument_count(2, args.len()))
-                        }
-                    }
-                    "split" => {
-                        if args.len() == 1 {
-                            if let Some(delim) = args[0].as_string() {
-                                // TODO: 需要 Heap 分配，暂时返回 null
-                                Ok(Some(Value::Null))
-                            } else {
-                                Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                            }
-                        } else {
-                            Err(RuntimeError::invalid_argument_count(1, args.len()))
-                        }
-                    }
-                    "trim" => Ok(Some(Value::String(Rc::from(s.as_str().trim())))),
-                    "trim_start" => Ok(Some(Value::String(Rc::from(s.as_str().trim_start())))),
-                    "trim_end" => Ok(Some(Value::String(Rc::from(s.as_str().trim_end())))),
-                    "chars" => {
-                        // TODO: 需要 Heap 分配，暂时返回 null
-                        Ok(Some(Value::Null))
-                    }
-                    _ => Err(RuntimeError::MissingMethod {
-                        object: "String".to_string(),
-                        method: method.to_string(),
-                    }),
-                }
-            }
-            Object::Map(map) => match method {
-                "len" => Ok(Some(Value::Int(map.len() as i64))),
-                "clear" => {
-                    map.entries.clear();
-                    Ok(None)
-                }
-                "get" => {
-                    if args.len() == 1 {
-                        if let Some(key) = args[0].as_string() {
-                            Ok(map.get(key.as_ref()))
-                        } else {
-                            Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                        }
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(1, args.len()))
-                    }
-                }
-                "set" | "insert" => {
-                    if args.len() == 2 {
-                        if let Some(key) = args[0].as_string() {
-                            map.set(key.to_string(), args[1].clone());
-                            Ok(None)
-                        } else {
-                            Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                        }
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(2, args.len()))
-                    }
-                }
-                "remove" => {
-                    if args.len() == 1 {
-                        if let Some(key) = args[0].as_string() {
-                            Ok(map.remove(key.as_ref()))
-                        } else {
-                            Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                        }
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(1, args.len()))
-                    }
-                }
-                "has" => {
-                    if args.len() == 1 {
-                        if let Some(key) = args[0].as_string() {
-                            Ok(Some(Value::Bool(map.contains_key(key.as_ref()))))
-                        } else {
-                            Err(RuntimeError::invalid_argument::<String>(0, &args[0]))
-                        }
-                    } else {
-                        Err(RuntimeError::invalid_argument_count(1, args.len()))
-                    }
-                }
-                _ => Err(RuntimeError::MissingMethod {
-                    object: "Map".to_string(),
-                    method: method.to_string(),
-                }),
-            },
-            _ => Err(RuntimeError::MissingMethod {
-                object: "Object".to_string(),
-                method: method.to_string(),
             }),
         }
     }
@@ -1089,6 +854,10 @@ mod tests {
         // 再次 trace，现在应该有 2 个 Gc（外层和内层数组）
         let mut worklist = Vec::new();
         gc.trace(&mut worklist);
-        assert!(worklist.len() >= 2, "expected at least 2, got {}", worklist.len());
+        assert!(
+            worklist.len() >= 2,
+            "expected at least 2, got {}",
+            worklist.len()
+        );
     }
 }

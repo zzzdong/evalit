@@ -7,6 +7,7 @@ mod regalloc;
 mod semantic;
 mod symbol;
 mod typing;
+mod verifier;
 
 // 挂在 compiler 下，才能访问 ir / ast / symbol 这些私有子模块里的纯函数。
 #[cfg(test)]
@@ -32,6 +33,8 @@ use lowering::ASTLower;
 use semantic::{SemanticAnalyzer, SemanticError};
 
 pub(crate) use ir::Instruction;
+
+pub use verifier::{VerifyError, verify, verify_phi_arguments};
 
 pub fn compile<'i>(
     script: &'i str,
@@ -214,6 +217,10 @@ impl Compiler {
         let mut ssa_builder = ir::SSABuilder::new(&mut unit.control_flow_graph);
         ssa_builder.convert_to_ssa();
 
+        // phi 参数个数检查必须在 codegen 之前：字节码里没有记录实参个数，
+        // 数量不一致时 `store_jump_args` 的 zip 会静默截断。
+        verifier::verify_phi_arguments(&unit).map_err(|e| ErrorKind::Verify(format!("{e}")))?;
+
         // println!("after SSA:\n{}", unit.control_flow_graph);
 
         // panic!("debug");
@@ -257,115 +264,8 @@ impl Compiler {
         };
 
         // 字节码验证：在编译产出后对 Module 进行静态检查
-        verifier::verify(&module)
-            .map_err(|e| ErrorKind::Verify(format!("{e:?}")))?;
+        verifier::verify(&module).map_err(|e| ErrorKind::Verify(format!("{e}")))?;
 
         Ok(Arc::new(module))
-    }
-}
-
-// ============================================================================
-// 字节码验证器（内联模块，避免 src/compiler.rs 与 src/compiler/ 目录冲突）
-// ============================================================================
-mod verifier {
-    use crate::bytecode::{Bytecode, Module, Opcode, Operand};
-
-    /// 验证错误类型
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum VerifyError {
-        /// 跳转目标越界
-        JumpTargetOutOfBounds { pc: usize, target: isize },
-        /// 不支持的操作数类型
-        UnsupportedOperand { pc: usize, operand: Operand },
-    }
-
-    /// 验证结果
-    pub type VerifyResult = Result<(), VerifyError>;
-
-    /// 对外公开的验证入口
-    /// 检查所有跳转目标是否在指令范围内
-    pub fn verify(module: &Module) -> VerifyResult {
-        for (pc, inst) in module.instructions.iter().enumerate() {
-            match inst.opcode {
-                Opcode::Jump => {
-                    let offset = match inst.operands[0] {
-                        Operand::Immd(off) => off,
-                        _ => return Err(VerifyError::UnsupportedOperand { pc, operand: inst.operands[0] }),
-                    };
-                    let target = pc as isize + offset;
-                    if target < 0 || target >= module.instructions.len() as isize {
-                        return Err(VerifyError::JumpTargetOutOfBounds { pc, target });
-                    }
-                }
-                Opcode::BrIf => {
-                    let true_offset = match inst.operands[1] {
-                        Operand::Immd(off) => off,
-                        _ => return Err(VerifyError::UnsupportedOperand { pc, operand: inst.operands[1] }),
-                    };
-                    let false_offset = match inst.operands[2] {
-                        Operand::Immd(off) => off,
-                        _ => return Err(VerifyError::UnsupportedOperand { pc, operand: inst.operands[2] }),
-                    };
-                    let true_target = pc as isize + true_offset;
-                    let false_target = pc as isize + false_offset;
-                    if true_target < 0 || true_target >= module.instructions.len() as isize {
-                        return Err(VerifyError::JumpTargetOutOfBounds { pc, target: true_target });
-                    }
-                    if false_target < 0 || false_target >= module.instructions.len() as isize {
-                        return Err(VerifyError::JumpTargetOutOfBounds { pc, target: false_target });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::bytecode::Register;
-
-        #[test]
-        fn verify_jump_target_out_of_bounds() {
-            let module = Module {
-                name: None,
-                constants: vec![],
-                symtab: std::collections::HashMap::new(),
-                instructions: vec![
-                    Bytecode::triple(Opcode::Jump, Operand::Immd(100), Operand::Immd(0), Operand::Immd(0)),
-                    Bytecode::empty(Opcode::Halt),
-                ],
-                debug_instructions: Default::default(),
-            };
-
-            let result = verify(&module);
-            assert!(result.is_err());
-            match result.unwrap_err() {
-                VerifyError::JumpTargetOutOfBounds { pc, target } => {
-                    assert_eq!(pc, 0);
-                    assert_eq!(target, 100);
-                }
-                _ => panic!("expected JumpTargetOutOfBounds"),
-            }
-        }
-
-        #[test]
-        fn verify_valid_module() {
-            let module = Module {
-                name: None,
-                constants: vec![],
-                symtab: std::collections::HashMap::new(),
-                instructions: vec![
-                    Bytecode::triple(Opcode::LoadConst, Operand::Register(Register::R1), Operand::Immd(0), Operand::Immd(0)),
-                    Bytecode::empty(Opcode::Halt),
-                ],
-                debug_instructions: Default::default(),
-            };
-
-            let result = verify(&module);
-            assert!(result.is_ok());
-        }
     }
 }

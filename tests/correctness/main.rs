@@ -22,3 +22,4 @@ mod determinism;
 mod invariants;
 mod reference;
 mod semantics;
+mod verifier;

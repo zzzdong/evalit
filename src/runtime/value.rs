@@ -10,10 +10,10 @@
 use std::fmt;
 use std::rc::Rc;
 
-use super::object::Object;
 use super::gc::{Gc, Heap};
-use crate::bytecode::{Constant, OperateKind, Primitive};
+use super::object::Object;
 use crate::RuntimeError;
+use crate::bytecode::{Constant, OperateKind, Primitive};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -287,31 +287,12 @@ impl Value {
     }
 
     /// 委派到底层 Object 的 property_set。
-    pub fn property_set(
-        &mut self,
-        property: &str,
-        value: Value,
-    ) -> Result<(), RuntimeError> {
+    pub fn property_set(&mut self, property: &str, value: Value) -> Result<(), RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow_mut().property_set(property, value),
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::PropertySet,
                 format!("no property {property} on {self:?}"),
-            )),
-        }
-    }
-
-    /// 委派到底层 Object 的 call_method。
-    pub fn call_method(
-        &mut self,
-        method: &str,
-        args: &[Value],
-    ) -> Result<Option<Value>, RuntimeError> {
-        match self {
-            Value::Object(gc) => gc.borrow_mut().call_method(method, args),
-            _ => Err(RuntimeError::invalid_operation(
-                OperateKind::PropertyCall,
-                format!("not callable: {self:?}"),
             )),
         }
     }

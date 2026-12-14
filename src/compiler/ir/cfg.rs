@@ -58,9 +58,17 @@ impl Block {
         &mut self.instructions
     }
 
-    pub fn emit(&mut self, instruction: Instruction) {
+    /// 追加一条指令；块已 seal 时丢弃并返回 `false`。
+    ///
+    /// 返回值很重要：调用方据此决定要不要记录 CFG 边。已 seal 的块
+    /// （`break` / `continue` 之后）会丢弃后续指令，若仍然记录边，
+    /// 就会产生「有前驱、却没有对应跳转指令」的幽灵边。
+    pub fn emit(&mut self, instruction: Instruction) -> bool {
         if !self.seal {
             self.instructions.push(instruction);
+            true
+        } else {
+            false
         }
     }
 
@@ -174,9 +182,32 @@ impl ControlFlowGraph {
 
     pub fn emit(&mut self, inst: Instruction) {
         let curr = self.current_block.expect("no current block");
-        match &inst {
-            Instruction::Jump { dst, .. } => {
-                let dst = dst.to_block();
+
+        // 先算出边信息（不消耗 inst），再让块接收指令。
+        let edge = match &inst {
+            Instruction::Jump { dst, .. } => Some((dst.to_block(), None)),
+            Instruction::BrIf {
+                true_blk,
+                false_blk,
+                ..
+            } => Some((true_blk.to_block(), Some(false_blk.to_block()))),
+            _ => None,
+        };
+
+        // 已 seal 的块会丢弃新指令（`break` / `continue` 之后的自然回边
+        // 就属于这种情况）。此时不能记录 CFG 边，否则同一个前驱会在
+        // 前驱表里出现两次，SSA 阶段会给同一条跳转边追加两份 phi 实参。
+        let accepted = self
+            .blocks
+            .get_mut(curr.as_usize())
+            .expect("no current block")
+            .emit(inst);
+        if !accepted {
+            return;
+        }
+
+        match edge {
+            Some((dst, None)) => {
                 self.successors.entry(curr).or_default().push(dst);
                 self.precedences.entry(dst).or_default().push(curr);
 
@@ -184,13 +215,7 @@ impl ControlFlowGraph {
                 let dst_node = self.block_node_map[&dst];
                 self.graph.add_edge(curr_node, dst_node, ());
             }
-            Instruction::BrIf {
-                true_blk,
-                false_blk,
-                ..
-            } => {
-                let true_blk = true_blk.to_block();
-                let false_blk = false_blk.to_block();
+            Some((true_blk, Some(false_blk))) => {
                 self.successors.entry(curr).or_default().push(true_blk);
                 self.successors.entry(curr).or_default().push(false_blk);
                 self.precedences.entry(true_blk).or_default().push(curr);
@@ -202,13 +227,8 @@ impl ControlFlowGraph {
                 self.graph.add_edge(curr_node, true_node, ());
                 self.graph.add_edge(curr_node, false_node, ());
             }
-            _ => {}
+            None => {}
         }
-
-        self.current_block
-            .and_then(|curr| self.blocks.get_mut(curr.as_usize()))
-            .expect("no current block")
-            .emit(inst);
     }
 
     pub fn create_variable(&mut self) -> Value {
