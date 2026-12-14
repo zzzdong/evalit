@@ -25,6 +25,7 @@ use super::ir::{BlockId, ControlFlowGraph};
 use crate::{
     bytecode::{MIN_REQUIRED_REGISTER, RETURN_REGISTER, Register},
     compiler::ir::{cfg::BlockLayout, instruction::Variable},
+    runtime::Value,
 };
 
 #[derive(Debug, Clone, Copy)]

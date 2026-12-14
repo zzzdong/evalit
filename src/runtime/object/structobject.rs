@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use crate::ValueRef;
-
-use super::Object;
+use crate::{RuntimeError, Value};
+use crate::runtime::gc::Trace;
+use crate::runtime::Object;
 
 #[derive(Debug, Clone)]
 pub struct StructObject {
-    fields: HashMap<String, ValueRef>,
+    fields: HashMap<String, Value>,
 }
 
 impl StructObject {
@@ -16,22 +16,27 @@ impl StructObject {
         }
     }
 
-    pub fn make_field(&mut self, name: impl ToString, value: ValueRef) {
-        self.fields.insert(name.to_string(), value);
+    pub fn make_field(&mut self, name: String, value: Value) {
+        self.fields.insert(name, value);
+    }
+
+    pub fn get_field(&self, name: &str) -> Option<Value> {
+        self.fields.get(name).cloned()
     }
 }
 
-impl Object for StructObject {
-    fn debug(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StructObject")
+impl Default for StructObject {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    fn property_get(&self, property: &str) -> Result<crate::ValueRef, crate::RuntimeError> {
-        Ok(self.fields.get(property).unwrap().clone())
-    }
-
-    fn property_set(&mut self, property: &str, value: ValueRef) -> Result<(), crate::RuntimeError> {
-        self.fields.insert(property.to_string(), value);
-        Ok(())
+impl Trace for StructObject {
+    fn trace(&self, worklist: &mut Vec<crate::runtime::gc::Gc<Object>>) {
+        for value in self.fields.values() {
+            if let Value::Object(gc) = value {
+                gc.trace(worklist);
+            }
+        }
     }
 }

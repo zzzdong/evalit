@@ -1,16 +1,20 @@
 use std::collections::BTreeMap;
 
-use super::{Callable, NativeFunction, Object, ValueRef};
+use super::Value;
+use crate::runtime::Object;
+use crate::runtime::object::{Function, NativeFunctionObject};
+use crate::runtime::vm::native::NativeSpec;
 
 #[derive(Debug, Clone)]
 pub enum EnvVariable {
-    Value(ValueRef),
-    Function(ValueRef),
+    Value(Value),
+    Function(NativeFunctionObject),
 }
 
-#[derive(Debug, Clone)]
 pub struct Environment {
     pub(crate) symbols: BTreeMap<String, EnvVariable>,
+    /// 用户自定义的 native 函数，按名称存储
+    pub(crate) native_functions: BTreeMap<String, Box<dyn Function>>,
 }
 
 impl Default for Environment {
@@ -23,6 +27,7 @@ impl Environment {
     pub fn new() -> Self {
         Environment {
             symbols: BTreeMap::new(),
+            native_functions: BTreeMap::new(),
         }
     }
 
@@ -34,7 +39,11 @@ impl Environment {
         self.symbols.values()
     }
 
-    pub fn with_variable<T: Object>(mut self, name: impl ToString, value: T) -> Self {
+    pub fn native_function_names(&self) -> impl Iterator<Item = &String> {
+        self.native_functions.keys()
+    }
+
+    pub fn with_variable(mut self, name: impl ToString, value: Value) -> Self {
         self.insert(name, value);
         self
     }
@@ -42,56 +51,78 @@ impl Environment {
     pub fn with_function<Args: 'static>(
         mut self,
         name: impl ToString,
-        callable: impl Callable<Args> + Send + Sync + 'static,
+        callable: impl super::Callable<Args> + Send + Sync + 'static,
     ) -> Self {
         self.define_function(name, callable);
         self
     }
 
-    pub fn insert<T: Object>(&mut self, name: impl ToString, value: T) {
+    pub fn insert<T: Into<Value>>(&mut self, name: impl ToString, value: T) {
         self.symbols
-            .insert(name.to_string(), EnvVariable::Value(ValueRef::new(value)));
+            .insert(name.to_string(), EnvVariable::Value(value.into()));
     }
 
     pub fn define_function<Args: 'static>(
         &mut self,
         name: impl ToString,
-        callable: impl Callable<Args> + Send + Sync + 'static,
+        callable: impl super::Callable<Args> + Send + Sync + 'static,
     ) {
-        self.symbols.insert(
-            name.to_string(),
-            EnvVariable::Function(ValueRef::new(NativeFunction::new(
-                name,
-                Box::new(callable.into_function()),
-            ))),
-        );
+        let name_str = name.to_string();
+        let spec_obj = NativeFunctionObject::new(&NATIVE_PLACEHOLDER_SPEC);
+        self.symbols.insert(name_str.clone(), EnvVariable::Function(spec_obj));
+        // 存储实际的 callable
+        let boxed: Box<dyn Function> = Box::new(callable.into_function());
+        self.native_functions.insert(name_str, boxed);
     }
 
     pub fn get(&self, name: impl AsRef<str>) -> Option<&EnvVariable> {
         self.symbols.get(name.as_ref())
     }
 
-    pub fn remove_as<T: Object>(&mut self, name: impl AsRef<str>) -> Option<T> {
+    pub fn get_native_function(&self, name: &str) -> Option<&Box<dyn Function>> {
+        self.native_functions.get(name)
+    }
+
+    pub fn remove_as<T: std::any::Any + Clone>(&mut self, name: impl AsRef<str>) -> Option<T> {
         match self.symbols.remove(name.as_ref()) {
             Some(EnvVariable::Value(value)) => {
-                let object = value.take();
-                object.into_inner().ok()
+                if let Value::Object(gc) = value {
+                    let obj = gc.borrow();
+                    (&*obj as &dyn std::any::Any)
+                        .downcast_ref::<T>()
+                        .cloned()
+                } else {
+                    None
+                }
             }
             _ => None,
         }
     }
-
-    // pub fn get_var(&self, name: impl AsRef<str>) -> Option<&&'a mut dyn Object> {
-    //     self.symbols.get(name.as_ref()).and_then(|val| match val {
-    //         EnvVariable::Value(value) => Some(value),
-    //         _ => None,
-    //     })
-    // }
-
-    // pub fn get_function_mut(&self, name: impl AsRef<str>) -> Option<&NativeFunction> {
-    //     self.symbols.get(name.as_ref()).and_then(|val| match val {
-    //         EnvVariable::Function(func) => Some(func),
-    //         _ => None,
-    //     })
-    // }
 }
+
+impl Clone for Environment {
+    fn clone(&self) -> Self {
+        Environment {
+            symbols: self.symbols.clone(),
+            native_functions: BTreeMap::new(), // Box<dyn Function> 不可 Clone
+        }
+    }
+}
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Environment")
+            .field("symbols", &self.symbols)
+            .field("native_functions", &format!("<{} functions>", self.native_functions.len()))
+            .finish()
+    }
+}
+
+/// 占位 spec，用于用户定义的 native 函数（实际调用通过 Object::NativeFn 变体处理）
+static NATIVE_PLACEHOLDER_SPEC: NativeSpec = NativeSpec {
+    name: "<user_fn>",
+    call: |_vm, _args, _module| Err(crate::RuntimeError::internal("user native function uses NativeFn variant")),
+    construct: |_vm, _args, _module| Err(crate::RuntimeError::internal("user native construct uses NativeFn variant")),
+    length: 0,
+    display_name: "<user_fn>",
+};

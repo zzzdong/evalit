@@ -2,6 +2,7 @@ use std::{fmt, pin::Pin};
 
 use futures::FutureExt;
 
+use crate::runtime::gc::{Gc, Trace};
 use crate::{Object, Value};
 
 /// Promise
@@ -30,4 +31,14 @@ impl fmt::Debug for Promise {
     }
 }
 
-impl Object for Promise {}
+impl fmt::Display for Promise {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<promise>")
+    }
+}
+
+impl Trace for Promise {
+    fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {
+        // Promise 的 Future 状态不持有 Gc 引用，无需追踪
+    }
+}

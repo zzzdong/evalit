@@ -3,18 +3,18 @@ use std::any::type_name_of_val;
 mod environment;
 mod object;
 mod value;
-mod vm;
+pub mod vm;
 
-use crate::bytecode::{Operand, Register};
-
-use object::OperateKind;
+use crate::bytecode::{Operand, OperateKind, Register};
 
 pub use environment::{EnvVariable, Environment};
 #[cfg(feature = "async")]
 pub use object::Promise;
-pub use object::{Callable, Enumerator, NativeFunction, Null, Object, Range};
+pub use object::{Callable, Enumerator, NativeFunctionObject, Null, Object, Range};
 pub use value::{Value, ValueRef};
 pub use vm::VM;
+pub use vm::gc::{Gc, Heap, Trace};
+pub use vm::gc;
 
 pub(crate) use object::{Immd, UserFunction};
 
@@ -43,6 +43,7 @@ pub enum RuntimeError {
         name: String,
     },
     Overflow,
+    RangeError(String),
     IndexOutOfBounds {
         index: i64,
         length: i64,
@@ -195,6 +196,7 @@ impl std::fmt::Display for RuntimeError {
                 write!(f, "Key `{key}` not found")
             }
             RuntimeError::Overflow => write!(f, "Overflow"),
+            RuntimeError::RangeError(message) => write!(f, "Range error: {message}"),
             RuntimeError::Internal { message } => write!(f, "Internal error: {message}"),
             RuntimeError::InvalidOperand { operand } => {
                 write!(f, "Invalid operand: {operand:?}")

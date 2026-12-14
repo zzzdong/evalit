@@ -172,3 +172,8 @@ fn fib(n) {
     return fib(n-1) + fib(n-2);
 }
 ```
+
+<!-- doc-numbers -->
+**50.00%**（passed / 执行 2；跳过 0； 基线，护栏预算：步数 10000 / 墙钟 5000ms / 内存 128MB）
+<!-- /doc-numbers -->
+

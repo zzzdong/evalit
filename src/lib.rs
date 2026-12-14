@@ -13,4 +13,4 @@ pub use interpreter::{Interpreter, eval};
 
 #[cfg(feature = "async")]
 pub use runtime::Promise;
-pub use runtime::{Environment, NativeFunction, Null, Object, RuntimeError, VM, Value, ValueRef};
+pub use runtime::{Environment, NativeFunctionObject, Null, Object, RuntimeError, VM, Value};

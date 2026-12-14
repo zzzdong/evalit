@@ -24,3 +24,8 @@ Cargo.lock
 # already existing elements were commented out
 
 #/target
+
+# Phase 3 基线比较产物（由 tools/run-tests.* 生成）
+artifact.jsonl
+baseline.jsonl
+current.jsonl

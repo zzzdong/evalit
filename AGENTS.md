@@ -7,20 +7,48 @@
 | 命令 | 说明 |
 | --- | --- |
 | `cargo build` | 构建库与默认 target，也是 CI 的第一步。 |
-| `cargo test` | CI 的默认测试步骤，覆盖 lib 单测与集成测试。 |
+| `cargo test` | CI 的默认测试步骤，覆盖 lib 单测与全部测试组件。 |
 | `cargo test --no-default-features` | CI 的第二步。关闭默认 `async` feature 后，`ValueRef` 改用 `Rc<RefCell<Value>>`，`VM::run` 变成同步函数；新增的 `futures`/`tokio` 用法必须用 `#[cfg(feature = "async")]` 包住。 |
 | `cargo test --all-targets --no-fail-fast` | 本地全量回归，跨所有测试 target。 |
 | `cargo test --lib` | 分模块纯函数单测：`src/unit_tests.rs` 以及 `parser.rs`、`regalloc.rs`、`vm.rs`、`ast/interpreter.rs` 内的模块内测试。 |
-| `cargo test --test test_smoke` | 修改验证用的冒烟套件：16 个表驱动脚本加输入边界。 |
-| `cargo test --test test_system` | 多模块系统测试（编译器→Module→VM→宿主）。 |
-| `cargo test --test test_correctness` | 实现正确性套件：字节码不变量、编译确定性、与参考实现对照。 |
-| `cargo test --lib ir_cfg::block_layout_iter_rev_and_positions` | 按完整路径跑单个单测；集成测试同理，如 `cargo test --test test_smoke smoke_suite`。 |
-| `EVALIT_UPDATE_GOLDEN=1 cargo test --test test_bytecode_golden` | 重新生成 `tests/golden/bytecode/` 下的 8 份字节码快照；普通运行前取消该环境变量。 |
+| `cargo test --test smoke` | 冒烟组件：16 个表驱动脚本加输入边界，秒级，改动后的第一道关卡。 |
+| `cargo test --test feature` | 特性组件：按语言特性分模块（基础类型/控制流/函数/运算符/结构体/类型系统）。 |
+| `cargo test --test system` | 系统组件：编译器→Module→VM→宿主全链路，含嵌入与错误边界。 |
+| `cargo test --test correctness` | 正确性组件：字节码不变量、编译确定性、与参考实现对照。 |
+| `cargo test --test regression` | 回归组件：寄存器分配、栈槽、调用约定、字节码快照。 |
+| `cargo test --test performance` | 性能组件：负载下的结果精确性与步数/超时/内存护栏。 |
+| `cargo test --test feature control_flow` | 只跑某个特性模块；集成测试都支持按名字过滤。 |
+| `cargo test --lib ir_cfg::block_layout_iter_rev_and_positions` | 按完整路径跑单个单测；集成测试同理，如 `cargo test --test smoke smoke_suite`。 |
+| `cargo test --test performance -- --ignored` | 额外跑耗时预算用例（受机器速度影响，默认不运行）。 |
+| `EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden` | 重新生成 `tests/golden/bytecode/` 下的 8 份字节码快照；普通运行前取消该环境变量。 |
+| `./tools/run-tests.sh`（或 `tools/run-tests.ps1`） | 按「先快后慢」顺序跑全部组件，任一组件失败立刻停下；`--list` 只列组件。 |
 | `cargo fmt` / `cargo fmt -- --check` | 格式化 / 校验格式。 |
-| `cargo clippy --lib --tests` | 静态检查。`--all-targets` 目前会被 `tests/test_basic_types.rs` 里既有的 `approx_constant` 告警拦住。 |
+| `cargo clippy --lib --tests` | 静态检查。`--all-targets` 目前会被 `tests/feature/basic_types.rs` 里既有的 `approx_constant` 告警拦住。 |
 | `cargo bench --bench vm_benchmark` | criterion 基准，Cargo.toml 里声明为 `harness = false`。 |
 
+### 重构专用命令 (Phase 1-3)
+
+| 命令 | 说明 |
+| --- | --- |
+| `EVALIT_GC_STRESS=1 cargo test` | 每次分配触发 GC，炸 rooting bug (Phase 1 验收必跑) |
+| `EVALIT_STEP_LIMIT=10000 cargo test` | 单测步数上限 (护栏验收) |
+| `EVALIT_TIMEOUT_MS=5000 cargo test` | 单测墙钟上限 |
+| `EVALIT_MEMORY_MB=128 cargo test` | 单测增量内存上限 |
+| `cargo test --test correctness -- verify` | 运行字节码验证器相关测试 (Phase 2) |
+| `EVALIT_ARTIFACT=1 ./tools/run-tests.sh` | 跑全部组件并生成 `artifact.jsonl` (Phase 3) |
+| `./tools/compare_artifacts.py baseline.jsonl current.jsonl` | 逐 test ID 基线比较 (Phase 3) |
+| `./tools/gen_doc_numbers.sh` | 从 artifact 更新 README 通过率 (Phase 3) |
+
 ## Architecture
+
+### 核心文档（重构必读）
+
+| 文档 | 用途 |
+|---|---|
+| `docs/ARCH-REFACTOR-FROM-BIUJS.md` | **唯一现行重构计划**：从 biujs 回源的 4 阶段实施方案、验收标准、风险对策 |
+| `docs/GC-DESIGN.md` | GC 设计、不变量、契约、调试手段 (移植自 biujs 精简版) |
+| `docs/TODO.md` | 逐项追踪看板，每完成一项即时勾选 |
+| `docs/TESTING.md` | 测试组件划分、各组件职责、运行方式与推荐工作顺序 |
 
 ### 入口与编译产物
 
@@ -46,13 +74,22 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 
 预留但**不要实现**：`regalloc.rs` 头部注明 AOT 阶段把寄存器/栈槽抽象成 `Location`；异常边引入后 handler 入口复用「清空 reg_set + 从栈槽 Restore」。
 
-### 运行时：单栈 + 显式帧
+### 运行时：单栈 + 显式帧 (Phase 1 重构中)
 
-`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: [ValueRef; STACK_MAX]`（值、实参、局部槽、寄存器备份都在其中）+ `registers: [ValueRef; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
+> **注意**：Phase 1 正在将 `ValueRef` 替换为 `Value` 枚举直存，`Object` 从 `dyn Trait` 改为具体枚举，引入 `Gc<T>` 精确 GC。以下描述为**重构目标状态**，当前代码可能处于中间态。
+
+`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: [Value; STACK_MAX]`（值、实参、局部槽、寄存器备份都在其中，`Value` 为 `Copy` 枚举）+ `registers: [Value; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
 
 `open_frame(callee_pc)` 保存返回地址、令 `rbp = rsp`（参数顶）并跳到被调函数；`close_frame()` 一次回退 `rsp`/`rbp`/`pc`，返回 `false` 表示已是最外层。不变量：`rbp` 只在开帧写，退帧时由帧派生。`Operand::Stack(offset)` 是 `[rbp+offset]`：函数参数在负偏移（`LoadArg` 用 `[rbp-1-i]`），局部槽在正偏移（函数入口 `AddC rsp += stack_size`）；native/method 调用不改 rbp，实参按 `rsp-1-i` 由 `State::call_arg` 读取。`AddC/SubC` 只操作 rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `Pop` 备份寄存器、`Mov result, R0`。
 
-`VM::run` 在 async feature 下是 `async fn`（`futures::executor::block_on` 或直接用 `eval`/`Interpreter::eval` 包装），关闭 feature 时是同步 fn；`eval` 返回类型在两种 feature 下分别为 `Error<'_>` / `Error`，编写条件编译代码时注意。`ValueRef` 对应 `Arc<RwLock<Value>>` 或 `Rc<RefCell<Value>>`。
+`VM::run` 循环开头包含 **GC 安全点** (`gc_safepoint()`) 与 **三档护栏** 检查 (step/timeout/memory，间隔 `GUARD_CHECK_INTERVAL=1024`)。`ValueRef` 已移除，`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
+
+**GC 契约 (必须遵守)**：
+- `Gc` 无 `Drop`、无引用计数，释放完全由 `Heap::collect` 控制
+- `Gc` **不得活过**所属 `Heap`/`VM`，随 VM 析构整片释放
+- 分配显式接收 `&mut Heap` (`vm.heap.alloc()` 或 `vm.new_xxx()`)
+- 只有分配需要接触堆，`Gc::borrow` 直接解引用
+- `Trace` 精确根协议：`VM` 实现 `Trace` 枚举 `data_stack[0..rsp]`/`registers`/全局对象
 
 ### 错误边界与未实现特性
 
@@ -60,6 +97,19 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 
 ### 测试体系与仓库约定
 
-四层：`src/unit_tests.rs` 按模块分组测 crate 内可见的纯函数（它用 `#[path]` 挂在 `compiler` 模块下，因为 `ir`/`ast`/`symbol` 是私有子模块，不要为此放宽生产代码可见性）；`vm.rs`/`regalloc.rs` 内的模块内测试覆盖私有状态；`tests/test_system.rs`、`test_smoke.rs`、`test_correctness.rs` 分别对应系统、冒烟、正确性；`tests/test_bytecode_golden.rs` + 8 份 golden 快照防止编译产物非确定性变化，另有 `test_regalloc.rs`/`test_stack.rs`/`test_abi.rs` 等回归护栏。
+测试按**组件**划分，每个组件是一个独立的 Cargo 测试 target（`tests/<组件名>/main.rs`），共用的辅助代码放在 `tests/support/mod.rs`（放在子目录里，因此不会被 Cargo 当成独立 target；各组件用 `#[path = "../support/mod.rs"] mod support;` 引入）：
 
-仓库中的文本文件以 **LF** 行尾存储；Windows 上 git 的自动换行转换会把工作区显示为 CRLF，提交时再转回 LF，因此新写文件用 LF，不要按工作区显示去「统一」行尾（编辑已被转换的现有文件时保持其工作区行尾，可避免整文件 diff 噪声）。golden `.txt` 同为 LF，golden 测试读取时会归一化行尾。CI（`.github/workflows/rust.yml`）只有 `cargo build`、`cargo test`、`cargo test --no-default-features` 三步，没有 fmt/clippy/bench 步骤。用户偏好「修复好一处，提交一次代码」，提交无需 push。
+| 组件 | target | 目录 | 职责 |
+| --- | --- | --- | --- |
+| 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在（秒级，改动后的第一道关卡） |
+| 特性 | `feature` | `tests/feature/` | 单个语言特性的语义：`basic_types` / `control_flow` / `functions` / `operators` / `structs` / `type_system` |
+| 系统 | `system` | `tests/system/` | 编译器→Module→VM→宿主全链路：`pipeline` / `embedding` / `error_boundary` |
+| 正确性 | `correctness` | `tests/correctness/` | 产物不变量与编译确定性：`invariants` / `determinism` / `reference` / `semantics` |
+| 回归 | `regression` | `tests/regression/` | 架构契约护栏：`abi` / `regalloc` / `stack` / `bytecode_golden` |
+| 性能 | `performance` | `tests/performance/` | 负载下的结果精确性（`workloads`）与步数/超时/内存护栏（`guardrails`） |
+
+另外：`src/unit_tests.rs` 按模块分组测 crate 内可见的纯函数（它用 `#[path]` 挂在 `compiler` 模块下，因为 `ir`/`ast`/`symbol` 是私有子模块，不要为此放宽生产代码可见性）；`vm.rs`/`regalloc.rs` 内的模块内测试覆盖私有状态；`tests/golden/bytecode/` 下 8 份字节码快照防止编译产物非确定性变化。
+
+各组件的断言深度是递进的：冒烟只看「值对不对」，特性深入到类型规则与边界值，正确性/回归直接检查产物结构与架构契约，性能断言负载下的**精确数值**（不是耗时，因此不会有 CI 抖动）。完整说明见 `docs/TESTING.md`。
+
+仓库中的文本文件以 **LF** 行尾存储；Windows 上 git 的自动换行转换会把工作区显示为 CRLF，提交时再转回 LF，因此新写文件用 LF，不要按工作区显示去「统一」行尾（编辑已被转换的现有文件时保持其工作区行尾，可避免整文件 diff 噪声）。golden `.txt` 同为 LF，golden 测试读取时会归一化行尾。CI（`.github/workflows/rust.yml`）只有 `cargo build`、分层 `cargo test --test <组件>`、`cargo test --lib`、`cargo test --no-default-features`，没有 fmt/clippy/bench 步骤。用户偏好「修复好一处，提交一次代码」，提交无需 push。

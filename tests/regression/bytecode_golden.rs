@@ -3,7 +3,7 @@
 //! 快照按「不同进程」比对，能抓到 `HashMap`/`HashSet` 迭代顺序造成的
 //! 非确定性编译（同一进程内编译两次用的是同一个哈希种子，抓不到）。
 //!
-//! 更新快照：`EVALIT_UPDATE_GOLDEN=1 cargo test --test test_bytecode_golden`
+//! 更新快照：`EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden`
 use std::{env, fs, path::PathBuf};
 
 use evalit::{Compiler, Environment, Module};

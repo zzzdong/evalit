@@ -1,192 +1,400 @@
+//! 运行时值表示：直接枚举 + Gc<Object> 句柄。
+//!
+//! 设计要点：
+//! - `Value` 为 Clone 枚举，无堆分配开销（除了 Rc<str>/Gc<Object>）
+//! - 基本类型直存：Null、Bool、Int、Float、Char
+//! - 字符串使用 `Rc<str>` 共享不可变数据（后续可替换为 Wtf8Buf）
+//! - 对象通过 `Gc<Object>` 精确 GC 管理
+//! - 移除 `ValueRef` 双重包装层
+
 use std::fmt;
+use std::rc::Rc;
 
-#[cfg(not(feature = "async"))]
-use std::{
-    cell::{Ref, RefCell, RefMut},
-    rc::Rc,
-};
+use super::object::Object;
+use super::gc::{Gc, Heap};
+use crate::bytecode::{Constant, OperateKind, Primitive};
+use crate::RuntimeError;
 
-#[cfg(feature = "async")]
-use std::sync::Arc;
-
-#[cfg(feature = "async")]
-use parking_lot::{
-    MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
-
-use super::{Immd, Null, Object};
-use crate::bytecode::{Constant, Primitive};
-
-#[derive(Debug)]
-pub struct Value(Box<dyn Object>);
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Char(char),
+    String(Rc<str>),
+    Object(Gc<Object>),
+}
 
 impl Value {
-    pub fn new<T: Object>(object: T) -> Self {
-        Value(Box::new(object))
-    }
-
     pub fn null() -> Self {
-        Value(Box::new(Null))
-    }
-
-    pub fn downcast_ref<T: Object + 'static>(&self) -> Option<&T> {
-        let any = &*self.0 as &dyn std::any::Any;
-        any.downcast_ref::<T>()
-    }
-
-    pub fn downcast_mut<T: Object + 'static>(&mut self) -> Option<&mut T> {
-        let any = &mut *self.0 as &mut dyn std::any::Any;
-        any.downcast_mut::<T>()
-    }
-
-    pub fn as_object(&self) -> &dyn Object {
-        &*self.0
-    }
-
-    pub fn as_object_mut(&mut self) -> &mut dyn Object {
-        &mut *self.0
-    }
-
-    pub fn into_inner<T: Object + 'static>(self) -> Result<T, Box<dyn std::any::Any + 'static>> {
-        (self.0 as Box<dyn std::any::Any>)
-            .downcast::<T>()
-            .map(|v| *v)
-    }
-}
-
-#[cfg(feature = "async")]
-#[derive(Debug, Clone)]
-pub struct ValueRef(Arc<RwLock<Value>>);
-
-#[cfg(feature = "async")]
-impl ValueRef {
-    pub fn new<T: Object + 'static>(object: T) -> Self {
-        ValueRef(Arc::new(RwLock::new(Value::new(object))))
-    }
-
-    pub fn from_value(value: Value) -> Self {
-        ValueRef(Arc::new(RwLock::new(value)))
-    }
-
-    pub fn value(&self) -> RwLockReadGuard<'_, Value> {
-        self.0.read()
-    }
-
-    pub fn value_mut(&self) -> RwLockWriteGuard<'_, Value> {
-        self.0.write()
-    }
-
-    pub fn as_object(&self) -> MappedRwLockReadGuard<'_, dyn Object> {
-        let guard = self.0.read();
-        RwLockReadGuard::map(guard, |value: &Value| value.as_object())
-    }
-
-    pub fn as_object_mut(&self) -> MappedRwLockWriteGuard<'_, dyn Object> {
-        let guard = self.0.write();
-        RwLockWriteGuard::map(guard, |value: &mut Value| value.as_object_mut())
-    }
-
-    pub fn null() -> Self {
-        ValueRef(Arc::new(RwLock::new(Value::null())))
-    }
-
-    pub fn immd(immd: isize) -> Self {
-        Self::new(Immd(immd))
-    }
-
-    pub fn take(&self) -> Value {
-        let mut lock = self.0.write();
-        std::mem::replace(&mut *lock, Value::null())
-    }
-
-    pub fn from_constant(constant: &Constant) -> Self {
-        match constant {
-            Constant::String(s) => Self::new(s.to_string()),
-        }
+        Value::Null
     }
 
     pub fn from_primitive(primitive: Primitive) -> Self {
         match primitive {
-            Primitive::Null => Self::null(),
-            Primitive::Byte(b) => Self::new(b),
-            Primitive::Boolean(b) => Self::new(b),
-            Primitive::Integer(i) => Self::new(i),
-            Primitive::Float(f) => Self::new(f),
-            Primitive::Char(c) => Self::new(c),
+            Primitive::Null => Value::Null,
+            Primitive::Boolean(b) => Value::Bool(b),
+            Primitive::Byte(b) => Value::Int(b as i64),
+            Primitive::Integer(i) => Value::Int(i),
+            Primitive::Float(f) => Value::Float(f),
+            Primitive::Char(c) => Value::Char(c),
         }
     }
-}
 
-#[cfg(not(feature = "async"))]
-#[derive(Debug, Clone)]
-pub struct ValueRef(Rc<RefCell<Value>>);
-
-#[cfg(not(feature = "async"))]
-impl ValueRef {
-    pub fn new<T: Object + 'static>(object: T) -> Self {
-        ValueRef(Rc::new(RefCell::new(Value::new(object))))
-    }
-
-    pub fn from_value(value: Value) -> Self {
-        ValueRef(Rc::new(RefCell::new(value)))
-    }
-
-    pub fn value(&self) -> Ref<Value> {
-        self.0.borrow()
-    }
-
-    pub fn value_mut(&self) -> RefMut<Value> {
-        self.0.borrow_mut()
-    }
-
-    pub fn as_object(&self) -> Ref<dyn Object> {
-        let guard = self.0.borrow();
-        Ref::map(guard, |value| value.as_object())
-    }
-
-    pub fn as_object_mut(&self) -> RefMut<dyn Object> {
-        let guard = self.0.borrow_mut();
-        RefMut::map(guard, |value| value.as_object_mut())
-    }
-
-    pub fn null() -> Self {
-        Self::new(Null {})
-    }
-
-    pub fn immd(immd: isize) -> Self {
-        Self::new(Immd(immd))
-    }
-
-    pub fn take(&self) -> Value {
-        self.0.replace(Value::null())
-    }
-
-    pub fn from_constant(constant: &Constant) -> Self {
+    pub fn from_constant(constant: &Constant, _heap: &mut super::gc::Heap) -> Self {
         match constant {
-            Constant::String(s) => Self::new(s.to_string()),
+            Constant::String(s) => Value::String(Rc::from(s.as_str())),
+            Constant::Object(_) => Value::Null, // 未来扩展：Constant::Object(obj) => Value::Object(*obj),
         }
     }
 
-    pub fn from_primitive(primitive: Primitive) -> Self {
-        match primitive {
-            Primitive::Null => Self::null(),
-            Primitive::Byte(b) => Self::new(b),
-            Primitive::Boolean(b) => Self::new(b),
-            Primitive::Integer(i) => Self::new(i),
-            Primitive::Float(f) => Self::new(f),
-            Primitive::Char(c) => Self::new(c),
+    /// 尝试作为 bool 获取（用于条件判断）。
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// 尝试作为 i64 获取。
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// 尝试作为 f64 获取。
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// 尝试作为字符串获取。
+    pub fn as_string(&self) -> Option<&Rc<str>> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// 尝试作为 Object 获取。
+    pub fn as_object(&self) -> Option<Gc<Object>> {
+        match self {
+            Value::Object(obj) => Some(*obj),
+            _ => None,
+        }
+    }
+
+    /// 尝试作为 char 获取。
+    pub fn as_char(&self) -> Option<char> {
+        match self {
+            Value::Char(c) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// 类型名称（用于调试/错误信息）。
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Int(_) => "int",
+            Value::Float(_) => "float",
+            Value::Char(_) => "char",
+            Value::String(_) => "string",
+            Value::Object(_) => "object",
+        }
+    }
+
+    /// 是否为真值（JS 语义：null/false/0/NaN/"" 为假）。
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Int(i) => *i != 0,
+            Value::Float(f) => *f != 0.0, // NaN is truthy in JS (NaN != 0.0 is true)
+            Value::Char(c) => *c != '\0',
+            Value::String(s) => !s.is_empty(),
+            Value::Object(_) => true,
         }
     }
 }
 
-impl From<Value> for ValueRef {
-    fn from(value: Value) -> Self {
-        Self::from_value(value)
-    }
-}
-
-impl fmt::Display for ValueRef {
+impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.value().as_object().debug(f)
+        match self {
+            Value::Null => write!(f, "null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(fl) => write!(f, "{fl}"),
+            Value::Char(c) => write!(f, "{c}"),
+            Value::String(s) => write!(f, "\"{s}\""),
+            Value::Object(obj) => write!(f, "{obj}"),
+        }
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Value::Bool(b)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(i: i64) -> Self {
+        Value::Int(i)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(f: f64) -> Self {
+        Value::Float(f)
+    }
+}
+
+impl From<char> for Value {
+    fn from(c: char) -> Self {
+        Value::Char(c)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(s: &str) -> Self {
+        Value::String(Rc::from(s))
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Value::String(Rc::from(s.as_str()))
+    }
+}
+
+impl From<Gc<Object>> for Value {
+    fn from(obj: Gc<Object>) -> Self {
+        Value::Object(obj)
+    }
+}
+
+impl From<Rc<str>> for Value {
+    fn from(s: Rc<str>) -> Self {
+        Value::String(s)
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::Object(a), Value::Object(b)) => crate::runtime::gc::Gc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<bool> for Value {
+    fn eq(&self, other: &bool) -> bool {
+        match self {
+            Value::Bool(b) => b == other,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<i64> for Value {
+    fn eq(&self, other: &i64) -> bool {
+        match self {
+            Value::Int(i) => i == other,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<f64> for Value {
+    fn eq(&self, other: &f64) -> bool {
+        match self {
+            Value::Float(f) => f == other,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<String> for Value {
+    fn eq(&self, other: &String) -> bool {
+        match self {
+            Value::String(s) => s.as_ref() == other.as_str(),
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<&str> for Value {
+    fn eq(&self, other: &&str) -> bool {
+        match self {
+            Value::String(s) => s.as_ref() == *other,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<crate::runtime::object::Null> for Value {
+    fn eq(&self, other: &crate::runtime::object::Null) -> bool {
+        matches!(self, Value::Null) && matches!(other, crate::runtime::object::Null)
+    }
+}
+
+impl Value {
+    /// 委派到底层 Object 的 index_get。
+    pub fn index_get(&self, index: &Value) -> Result<Value, RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow().index_get(index),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::IndexGet,
+                format!("not indexable: {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 index_set。
+    pub fn index_set(&mut self, index: &Value, value: Value) -> Result<(), RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow_mut().index_set(index, value),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::IndexSet,
+                format!("not indexable: {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 property_get。
+    pub fn property_get(&self, property: &str) -> Result<Value, RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow().property_get(property),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::PropertyGet,
+                format!("no property {property} on {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 property_set。
+    pub fn property_set(
+        &mut self,
+        property: &str,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow_mut().property_set(property, value),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::PropertySet,
+                format!("no property {property} on {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 call_method。
+    pub fn call_method(
+        &mut self,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow_mut().call_method(method, args),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::PropertyCall,
+                format!("not callable: {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 make_iterator。
+    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value>>, RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow().make_iterator(),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::MakeIterator,
+                format!("not iterable: {self:?}"),
+            )),
+        }
+    }
+
+    /// 委派到底层 Object 的 make_slice。
+    pub fn make_slice(&self, range: Value) -> Result<Value, RuntimeError> {
+        match self {
+            Value::Object(gc) => gc.borrow().make_slice(range),
+            _ => Err(RuntimeError::invalid_operation(
+                OperateKind::MakeSlice,
+                format!("not sliceable: {self:?}"),
+            )),
+        }
+    }
+}
+
+// 为了支持在 VM 栈中存储，实现 Default
+impl Default for Value {
+    fn default() -> Self {
+        Value::Null
+    }
+}
+
+/// 类型别名：ValueRef 现在是 Value 的别名，保持与现有代码的兼容性
+pub type ValueRef = Value;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::vm::gc::Heap;
+
+    #[test]
+    fn value_basic_construction() {
+        assert_eq!(Value::null(), Value::Null);
+        assert_eq!(Value::from(true), Value::Bool(true));
+        assert_eq!(Value::from(42i64), Value::Int(42));
+        assert_eq!(Value::from(3.14f64), Value::Float(3.14));
+        assert_eq!(Value::from('a'), Value::Char('a'));
+        assert_eq!(Value::from("hello"), Value::String(Rc::from("hello")));
+    }
+
+    #[test]
+    fn value_type_name() {
+        assert_eq!(Value::Null.type_name(), "null");
+        assert_eq!(Value::Bool(true).type_name(), "bool");
+        assert_eq!(Value::Int(42).type_name(), "int");
+        assert_eq!(Value::Float(3.14).type_name(), "float");
+        assert_eq!(Value::Char('a').type_name(), "char");
+        assert_eq!(Value::String(Rc::from("x")).type_name(), "string");
+    }
+
+    #[test]
+    fn value_truthy() {
+        assert!(!Value::Null.is_truthy());
+        assert!(!Value::Bool(false).is_truthy());
+        assert!(Value::Bool(true).is_truthy());
+        assert!(!Value::Int(0).is_truthy());
+        assert!(Value::Int(1).is_truthy());
+        assert!(!Value::Float(0.0).is_truthy());
+        assert!(Value::Float(1.0).is_truthy());
+        assert!(Value::Float(f64::NAN).is_truthy()); // NaN 在 JS 中为真
+        assert!(!Value::Char('\0').is_truthy());
+        assert!(Value::Char('a').is_truthy());
+        assert!(!Value::String(Rc::from("")).is_truthy());
+        assert!(Value::String(Rc::from("x")).is_truthy());
+    }
+
+    #[test]
+    fn value_from_constant() {
+        let mut heap = Heap::new();
+        let c = Constant::from("test");
+        let v = Value::from_constant(&c, &mut heap);
+        assert_eq!(v, Value::String(Rc::from("test")));
     }
 }

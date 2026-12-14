@@ -1,8 +1,12 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
+    rc::Rc,
     sync::Arc,
 };
+
+use crate::runtime::gc::Gc;
+use crate::runtime::Object;
 
 pub const MIN_REQUIRED_REGISTER: usize = 3;
 
@@ -119,7 +123,7 @@ impl fmt::Display for Bytecode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     /// load_const dst, const_id
     LoadConst,
@@ -449,6 +453,63 @@ impl fmt::Display for Register {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperateKind {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    Compare,
+    LogicAnd,
+    LogicOr,
+    Negate,
+    Call,
+    Range,
+    IndexGet,
+    IndexSet,
+    PropertyGet,
+    PropertySet,
+    PropertyCall,
+    MakeIterator,
+    IterateNext,
+    MakeSlice,
+    Display,
+    TypeCast,
+    Await,
+}
+
+impl fmt::Display for OperateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OperateKind::Add => write!(f, "add"),
+            OperateKind::Subtract => write!(f, "subtract"),
+            OperateKind::Multiply => write!(f, "multiply"),
+            OperateKind::Divide => write!(f, "divide"),
+            OperateKind::Remainder => write!(f, "reminder"),
+            OperateKind::Equal => write!(f, "equal"),
+            OperateKind::Compare => write!(f, "compare"),
+            OperateKind::LogicAnd => write!(f, "logic_and"),
+            OperateKind::LogicOr => write!(f, "logic_or"),
+            OperateKind::Negate => write!(f, "negate"),
+            OperateKind::Call => write!(f, "call"),
+            OperateKind::Range => write!(f, "range"),
+            OperateKind::IndexGet => write!(f, "index_get"),
+            OperateKind::IndexSet => write!(f, "index_set"),
+            OperateKind::PropertyGet => write!(f, "property_get"),
+            OperateKind::PropertySet => write!(f, "property_set"),
+            OperateKind::PropertyCall => write!(f, "property_call"),
+            OperateKind::MakeIterator => write!(f, "make_iterator"),
+            OperateKind::IterateNext => write!(f, "iterate_next"),
+            OperateKind::MakeSlice => write!(f, "make_slice"),
+            OperateKind::Display => write!(f, "display"),
+            OperateKind::TypeCast => write!(f, "type_cast"),
+            OperateKind::Await => write!(f, "await"),
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub enum Primitive {
     #[default]
@@ -500,6 +561,7 @@ impl From<char> for Primitive {
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Hash)]
 pub enum Constant {
     String(Arc<String>),
+    Object(Gc<Object>),
 }
 
 impl From<&str> for Constant {
@@ -518,6 +580,7 @@ impl fmt::Display for Constant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Constant::String(s) => write!(f, "\"{s}\""),
+            Constant::Object(obj) => write!(f, "Object({obj})"),
         }
     }
 }

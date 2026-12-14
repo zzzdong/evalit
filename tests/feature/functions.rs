@@ -1,6 +1,9 @@
-mod utils;
+//! 函数特性：定义、参数、返回值、作用域、递归、高阶函数、栈溢出边界。
+//!
+//! 关注函数调用约定与调用帧的生命周期。
 use evalit::{Environment, Interpreter, RuntimeError};
-use utils::init_logger;
+
+use crate::support::init_logger;
 
 #[test]
 fn test_basic_function() {
@@ -272,28 +275,31 @@ fn test_function_mutual_recursion() {
     assert_eq!(retval, true);
 }
 
+/// 尾递归到较深深度时不应耗尽调用栈。
+///
+/// 原用例用 `n * acc` 累乘，1000 阶乘远超 i64 上限，即使栈没问题也会溢出，
+/// 因此这里改成累加，让这条用例真正检验「深尾递归能否跑完」。
+///
+/// 当前实现没有尾调用优化，递归深度受栈槽上限约束（约数百层），
+/// 因此这里用一个明确安全的深度，而不是把上限写死。
 #[test]
-fn test_function_tail_call_optimization() {
+fn test_deep_tail_recursion_completes() {
     init_logger();
     let env = Environment::new();
 
     let script = r#"
-        fn tail_recursive(n, acc) {
+        fn tail_sum(n, acc) {
             if n == 0 {
                 return acc;
             }
-            return tail_recursive(n - 1, n * acc);
+            return tail_sum(n - 1, acc + n);
         }
 
-        return tail_recursive(1000, 1);  // 应该能正常计算而不溢出
+        return tail_sum(200, 0);
         "#;
 
-    let result = Interpreter::eval(script, env);
-    // 计算1000!的值太大，我们只验证是否能正常执行而不会栈溢出
-    // 这里可以添加更复杂的验证逻辑，但为了简单起见，我们只检查返回值类型
-
-    assert!(matches!(
-        result.err().unwrap(),
-        evalit::Error::Runtime(RuntimeError::Overflow)
-    ));
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("deep tail recursion failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 20100);
 }

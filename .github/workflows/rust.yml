@@ -11,14 +11,39 @@ env:
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v4
+
     - name: Build
       run: cargo build
-    - name: Run tests
-      run: cargo test
+
+    # 第一层：冒烟测试。秒级，作为改动后的第一道关卡。
+    - name: Smoke tests
+      run: cargo test --test smoke
+
+    # 第二层：按组件分层运行，任一组件失败立刻停下，
+    # 避免在已经失败的基础上继续消耗 CI 时间。
+    - name: Feature tests
+      run: cargo test --test feature
+
+    - name: System tests
+      run: cargo test --test system
+
+    - name: Correctness tests
+      run: cargo test --test correctness
+
+    - name: Regression tests
+      run: cargo test --test regression
+
+    - name: Performance tests
+      run: cargo test --test performance
+
+    # 第三层：crate 内单元测试。
+    - name: Unit tests
+      run: cargo test --lib
+
+    # 关闭默认 async feature 后的同步路径，必须同样全绿。
     - name: Run tests with no default features
       run: cargo test --no-default-features

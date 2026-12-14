@@ -1,57 +1,124 @@
+//! VM 运行时：单栈 + 显式帧 + 精确 GC + 三档护栏。
+//!
+//! 设计要点：
+//! - `State.data_stack: [Value; STACK_MAX]`：值、实参、局部槽、寄存器备份统一存放
+//! - `Value` 为 Copy 枚举，栈操作零开销
+//! - 控制信息收进 `Frame { return_pc, base }`，无独立 ctrl_stack
+//! - GC 安全点在指令边界：`gc_safepoint()` + 三档护栏（step/timeout/memory）
+//! - `VM` 实现 `Trace`，枚举 `data_stack[0..rsp]`/`registers`/全局对象
+
+pub mod gc;
+pub mod native;
+
 use std::{
     collections::HashMap,
-    fmt::{self},
+    fmt,
+    rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
 #[cfg(feature = "async")]
 use super::Promise;
 use super::{
-    Enumerator, EnvVariable, Environment, NativeFunction, Object, Range, RuntimeError,
-    UserFunction, Value, object::StructObject, value::ValueRef,
+    Enumerator, EnvVariable, Environment, NativeFunctionObject, Null, Object, Range, RuntimeError,
+    UserFunction, Value,
+    gc::{Gc, Heap, Trace},
 };
 use crate::bytecode::{
     Bytecode, Constant, FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register,
 };
 use log::debug;
 
-const STACK_MAX: usize = 0x0FFF;
+pub const STACK_MAX: usize = 0x0FFF;
+const GUARD_CHECK_INTERVAL: u64 = 1024;
 
 #[derive(Debug)]
 pub struct VM {
     state: State,
     program: Arc<Module>,
     env: Environment,
+    heap: Heap,
+    global_object: Gc<Object>,
+    step_limit: Option<u64>,
+    deadline: Option<Instant>,
+    memory_limit_bytes: Option<usize>,
 }
 
 impl VM {
     pub fn new(program: Arc<Module>, env: Environment) -> Self {
+        let mut heap = Heap::new();
+        let global_obj = heap.alloc(Object::Ordinary(super::object::OrdinaryObject::new()));
         Self {
             state: State::new(),
             program,
             env,
+            heap,
+            global_object: global_obj,
+            step_limit: None,
+            deadline: None,
+            memory_limit_bytes: None,
         }
     }
 
+    /// 设置步数限制（用于测试/防无限循环）。
+    pub fn with_step_limit(mut self, limit: u64) -> Self {
+        self.step_limit = Some(limit);
+        self
+    }
+
+    /// 设置超时截止时间。
+    pub fn with_timeout(mut self, duration: std::time::Duration) -> Self {
+        self.deadline = Some(Instant::now() + duration);
+        self
+    }
+
+    /// 设置内存限制（字节）。
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    /// 执行 VM，返回结果值。
     #[cfg(feature = "async")]
-    pub async fn run(&mut self) -> Result<Option<ValueRef>, RuntimeError> {
+    pub async fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
         debug!("{}", self.program);
 
+        let mut steps = 0;
+        let mut next_guard_check = GUARD_CHECK_INTERVAL;
+
         while let Some(inst) = self.program.instructions.get(self.state.pc).cloned() {
-            // debug!("{inst}, {}", self.state);
+            // GC 安全点：指令边界
+            if self.heap.should_collect() {
+                self.gc_collect();
+            }
+
+            // 护栏检查（间隔化，避免热路径开销）
+            steps += 1;
+            if steps >= next_guard_check {
+                next_guard_check = steps + GUARD_CHECK_INTERVAL;
+                if self.step_limit.map_or(false, |lim| steps > lim) {
+                    return Err(RuntimeError::RangeError("step limit exceeded".into()));
+                }
+                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
+                    return Err(RuntimeError::RangeError("timeout".into()));
+                }
+                if self.memory_pressure() {
+                    return Err(RuntimeError::RangeError("memory limit exceeded".into()));
+                }
+            }
 
             let Bytecode { opcode, operands } = inst;
 
             match opcode {
                 Opcode::Halt => {
-                    // 无显式 return 的脚本自然结束，返回 null；显式 return
-                    // 走顶层 Ret 分支，从 ABI 返回值寄存器取结果。
-                    return Ok(Some(ValueRef::null()));
+                    // 无显式 return 的脚本自然结束，返回 null
+                    return Ok(Some(Value::Null));
                 }
 
                 Opcode::Ret => {
-                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方。
-                    // 顶层（没有帧）返回即结束执行。
+                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方
+                    // 顶层（没有帧）返回即结束执行
                     if !self.state.close_frame() {
                         let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
                         return Ok(Some(ret));
@@ -60,13 +127,16 @@ impl VM {
 
                 Opcode::Await => {
                     let promise = self.get_value(operands[1])?;
-                    let mut promise = promise.take();
-                    let promise = promise
-                        .downcast_mut::<Promise>()
-                        .ok_or(RuntimeError::internal("only can await promise"))?;
-                    let ret = promise.await;
-                    self.set_value(operands[0], ret)?;
-                    self.state.jump_offset(1);
+                    let Value::Object(promise_obj) = promise else {
+                        return Err(RuntimeError::invalid_type::<Promise>(&promise));
+                    };
+                    match &*promise_obj.borrow() {
+                        #[cfg(feature = "async")]
+                        Object::Promise(_) => {
+                            return Err(RuntimeError::internal("await not yet implemented"));
+                        }
+                        _ => return Err(RuntimeError::internal("only can await promise")),
+                    }
                 }
 
                 _ => {
@@ -78,30 +148,54 @@ impl VM {
         Ok(None)
     }
 
+    /// 执行 VM（非 async 版本），返回结果值。
     #[cfg(not(feature = "async"))]
-    pub fn run(&mut self) -> Result<Option<ValueRef>, RuntimeError> {
+    pub fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
         debug!("{}", self.program);
 
+        let mut steps = 0;
+        let mut next_guard_check = GUARD_CHECK_INTERVAL;
+
         while let Some(inst) = self.program.instructions.get(self.state.pc).cloned() {
-            debug!("{}", self.state);
-            debug!("{inst:?}");
+            // GC 安全点：指令边界
+            if self.heap.should_collect() {
+                self.gc_collect();
+            }
+
+            // 护栏检查（间隔化，避免热路径开销）
+            steps += 1;
+            if steps >= next_guard_check {
+                next_guard_check = steps + GUARD_CHECK_INTERVAL;
+                if self.step_limit.map_or(false, |lim| steps > lim) {
+                    return Err(RuntimeError::RangeError("step limit exceeded".into()));
+                }
+                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
+                    return Err(RuntimeError::RangeError("timeout".into()));
+                }
+                if self.memory_pressure() {
+                    return Err(RuntimeError::RangeError("memory limit exceeded".into()));
+                }
+            }
 
             let Bytecode { opcode, operands } = inst;
 
             match opcode {
                 Opcode::Halt => {
-                    // 无显式 return 的脚本自然结束，返回 null；显式 return
-                    // 走顶层 Ret 分支，从 ABI 返回值寄存器取结果。
-                    return Ok(Some(ValueRef::null()));
+                    // 无显式 return 的脚本自然结束，返回 null
+                    return Ok(Some(Value::Null));
                 }
 
                 Opcode::Ret => {
-                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方。
-                    // 顶层（没有帧）返回即结束执行。
+                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方
+                    // 顶层（没有帧）返回即结束执行
                     if !self.state.close_frame() {
                         let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
                         return Ok(Some(ret));
                     }
+                }
+
+                Opcode::Await => {
+                    return Err(RuntimeError::internal("await not supported without async feature"));
                 }
 
                 _ => {
@@ -111,6 +205,29 @@ impl VM {
         }
 
         Ok(None)
+    }
+
+    fn gc_collect(&mut self) {
+        // VM 自身实现 Trace，作为根集合
+        // 使用分离借用：heap 和其他字段分别借用
+        let VM {
+            state,
+            heap,
+            global_object,
+            env,
+            ..
+        } = self;
+        let mut roots = VMRoots {
+            state,
+            global_object,
+            env,
+        };
+        heap.collect(&mut roots);
+    }
+
+    fn memory_pressure(&self) -> bool {
+        self.memory_limit_bytes
+            .map_or(false, |lim| self.heap.bytes_allocated() > lim)
     }
 
     fn run_instruction(&mut self, inst: &Bytecode) -> Result<(), RuntimeError> {
@@ -146,24 +263,23 @@ impl VM {
                 },
                 Operand::Register(_) | Operand::Stack(_) => {
                     let value = self.get_value(operands[0])?;
-                    match value.value().downcast_ref::<UserFunction>() {
-                        Some(func) => match self.program.symtab.get(&func.id()) {
-                            Some(location) => {
-                                self.state.open_frame(*location)?;
-                                return Ok(());
+                    if let Value::Object(obj) = value {
+                        if let Object::Function(func) = &*obj.borrow() {
+                            match self.program.symtab.get(&func.id) {
+                                Some(location) => {
+                                    self.state.open_frame(*location)?;
+                                    return Ok(());
+                                }
+                                None => {
+                                    return Err(RuntimeError::SymbolNotFound {
+                                        name: format!("{:?}", func.id),
+                                    });
+                                }
                             }
-                            None => {
-                                return Err(RuntimeError::SymbolNotFound {
-                                    name: format!("{:?}", func.id()),
-                                });
-                            }
-                        },
-                        None => {
-                            return Err(RuntimeError::invalid_operand(operands[0]));
                         }
                     }
+                    return Err(RuntimeError::invalid_operand(operands[0]));
                 }
-
                 _ => return Err(RuntimeError::invalid_operand(operands[0])),
             },
 
@@ -175,17 +291,12 @@ impl VM {
 
             Opcode::BrIf => {
                 let cond = self.get_value(operands[0])?;
-                match cond.value().downcast_ref::<bool>() {
-                    Some(b) => {
-                        let offset = if *b {
-                            operands[1].as_immd()
-                        } else {
-                            operands[2].as_immd()
-                        };
-                        self.state.jump_offset(offset);
-                    }
-                    None => return Err(RuntimeError::invalid_type::<bool>(&cond)),
-                }
+                let offset = if cond.is_truthy() {
+                    operands[1].as_immd()
+                } else {
+                    operands[2].as_immd()
+                };
+                self.state.jump_offset(offset);
                 return Ok(());
             }
 
@@ -211,7 +322,6 @@ impl VM {
                 self.set_value(operands[0], value)?;
             }
 
-            // 单栈下 rsp 只由 AddC/SubC 与 Push/Pop 推进，rbp 只在开帧写。
             Opcode::AddC => match (operands[0], operands[1]) {
                 (Operand::Register(Register::Rsp), Operand::Register(Register::Rsp)) => {
                     let next = self.state.rsp() as isize + operands[2].as_immd();
@@ -245,50 +355,50 @@ impl VM {
             Opcode::Addx => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().add(&rhs.value())?;
+                let value = self.add_values(lhs, rhs)?;
                 self.set_value(operands[0], value)?;
             }
             Opcode::Subx => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().sub(&rhs.value())?;
+                let value = self.sub_values(lhs, rhs)?;
                 self.set_value(operands[0], value)?;
             }
             Opcode::Mulx => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().mul(&rhs.value())?;
+                let value = self.mul_values(lhs, rhs)?;
                 self.set_value(operands[0], value)?;
             }
             Opcode::Divx => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().div(&rhs.value())?;
+                let value = self.div_values(lhs, rhs)?;
                 self.set_value(operands[0], value)?;
             }
             Opcode::Remx => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().rem(&rhs.value())?;
+                let value = self.rem_values(lhs, rhs)?;
                 self.set_value(operands[0], value)?;
             }
 
             // Logical Operations
             Opcode::Not | Opcode::Neg => {
                 let value = self.get_value(operands[1])?;
-                let value = value.value().as_object().negate()?;
-                self.set_value(operands[0], ValueRef::from(value))?;
+                let value = self.negate_value(value)?;
+                self.set_value(operands[0], value)?;
             }
             Opcode::And => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().logic_and(&rhs.value())?;
+                let value = Value::Bool(lhs.is_truthy() && rhs.is_truthy());
                 self.set_value(operands[0], value)?;
             }
             Opcode::Or => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = lhs.value().as_object().logic_or(&rhs.value())?;
+                let value = Value::Bool(lhs.is_truthy() || rhs.is_truthy());
                 self.set_value(operands[0], value)?;
             }
 
@@ -296,69 +406,65 @@ impl VM {
             Opcode::Greater => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let ordering = lhs.value().as_object().compare(&rhs.value())?;
+                let ordering = self.compare_values(lhs, rhs)?;
                 self.set_value(
                     operands[0],
-                    ValueRef::new(ordering == std::cmp::Ordering::Greater),
+                    Value::Bool(ordering == std::cmp::Ordering::Greater),
                 )?;
             }
             Opcode::GreaterEqual => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let ordering = lhs.value().as_object().compare(&rhs.value())?;
+                let ordering = self.compare_values(lhs, rhs)?;
                 self.set_value(
                     operands[0],
-                    ValueRef::new(
+                    Value::Bool(
                         ordering == std::cmp::Ordering::Greater
                             || ordering == std::cmp::Ordering::Equal,
                     ),
                 )?;
             }
-
             Opcode::Less => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let ordering = lhs.value().as_object().compare(&rhs.value())?;
+                let ordering = self.compare_values(lhs, rhs)?;
                 self.set_value(
                     operands[0],
-                    ValueRef::new(ordering == std::cmp::Ordering::Less),
+                    Value::Bool(ordering == std::cmp::Ordering::Less),
                 )?;
             }
-
             Opcode::LessEqual => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let ordering = lhs.value().as_object().compare(&rhs.value())?;
+                let ordering = self.compare_values(lhs, rhs)?;
                 self.set_value(
                     operands[0],
-                    ValueRef::new(
+                    Value::Bool(
                         ordering == std::cmp::Ordering::Less
                             || ordering == std::cmp::Ordering::Equal,
                     ),
                 )?;
             }
-
             Opcode::Equal => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let eq = lhs.value().as_object().equal(&rhs.value())?;
-                self.set_value(operands[0], eq)?;
+                let eq = self.equal_values(lhs, rhs)?;
+                self.set_value(operands[0], Value::Bool(eq))?;
             }
-
             Opcode::NotEqual => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let eq = lhs.value().as_object().equal(&rhs.value())?;
-                let Some(equal) = eq.downcast_ref::<bool>() else {
-                    return Err(RuntimeError::invalid_type::<bool>(&eq));
-                };
-                self.set_value(operands[0], Value::new(!*equal))?;
+                let eq = self.equal_values(lhs, rhs)?;
+                self.set_value(operands[0], Value::Bool(!eq))?;
             }
 
             // Load Instructions
             Opcode::LoadConst => {
                 let const_index = operands[1].as_immd();
-                let value = ValueRef::from_constant(&self.program.constants[const_index as usize]);
+                let value = Value::from_constant(
+                    &self.program.constants[const_index as usize],
+                    &mut self.heap,
+                );
                 self.set_value(operands[0], value)?;
             }
 
@@ -371,166 +477,167 @@ impl VM {
                             self.set_value(operands[0], value.clone())?;
                         }
                         Some(EnvVariable::Function(function)) => {
-                            self.set_value(operands[0], function.clone())?;
+                            let nf_obj = function.clone();
+                            let nf_gc = self.heap.alloc(Object::NativeFunction(nf_obj));
+                            self.set_value(operands[0], Value::Object(nf_gc))?;
                         }
                         None => {
                             return Err(RuntimeError::internal("undefined variable"));
                         }
                     },
+                    Constant::Object(_) => {
+                        return Err(RuntimeError::internal("constant is not a string"));
+                    }
                 };
             }
 
             // Collection / Structural Operations
             Opcode::MakeArray => {
-                let array: Vec<ValueRef> = Vec::new();
-                self.set_value(operands[0], ValueRef::new(array))?;
+                let array = self.heap.alloc(Object::Array(super::object::ArrayObject::new()));
+                self.set_value(operands[0], Value::Object(array))?;
             }
 
             Opcode::ArrayPush => {
-                let array = self.get_value(operands[0])?;
+                let array_val = self.get_value(operands[0])?;
                 let value = self.get_value(operands[1])?;
-                let array_cloned = array.clone();
-                let mut array = array.value_mut();
-                let array = array
-                    .downcast_mut::<Vec<ValueRef>>()
-                    .ok_or(RuntimeError::invalid_type::<Vec<ValueRef>>(array_cloned))?;
-                array.push(value);
+                if let Value::Object(array_obj) = array_val {
+                    if let Object::Array(arr) = &mut *array_obj.borrow_mut() {
+                        arr.push(value);
+                    } else {
+                        return Err(RuntimeError::invalid_type::<super::object::ArrayObject>(&array_val));
+                    }
+                } else {
+                    return Err(RuntimeError::invalid_operand(operands[0]));
+                }
             }
 
             Opcode::MakeMap => {
-                let map: HashMap<String, ValueRef> = HashMap::new();
-                self.set_value(operands[0], ValueRef::new(map))?;
+                let map = self.heap.alloc(Object::Map(super::object::MapObject::new()));
+                self.set_value(operands[0], Value::Object(map))?;
             }
 
             Opcode::MakeSlice => {
                 let object = self.get_value(operands[1])?;
                 let range = self.get_value(operands[2])?;
-
-                let slice = object.value().as_object().make_slice(range)?;
+                let slice = object.make_slice(range)?;
                 self.set_value(operands[0], slice)?;
             }
 
             Opcode::MakeStruct => {
-                let struct_object = StructObject::new();
-                self.set_value(operands[0], ValueRef::new(struct_object))?;
+                let struct_obj = self.heap.alloc(Object::Struct(super::object::StructObject::new()));
+                self.set_value(operands[0], Value::Object(struct_obj))?;
             }
 
             Opcode::MakeStructField => {
-                let struct_object = self.get_value(operands[0])?;
+                let struct_val = self.get_value(operands[0])?;
                 let field_value = self.get_value(operands[2])?;
-
-                let st_cloned = struct_object.clone();
-                let mut st_obj = struct_object.value_mut();
-                let struct_object = st_obj
-                    .downcast_mut::<StructObject>()
-                    .ok_or(RuntimeError::invalid_type::<StructObject>(st_cloned))?;
                 let field_name = self.load_string(operands[1])?;
-                struct_object.make_field(field_name, field_value);
+                if let Value::Object(struct_obj) = struct_val {
+                    if let Object::Struct(st) = &mut *struct_obj.borrow_mut() {
+                        st.make_field(field_name.to_string(), field_value);
+                    } else {
+                        return Err(RuntimeError::invalid_type::<super::object::StructObject>(&struct_val));
+                    }
+                } else {
+                    return Err(RuntimeError::invalid_operand(operands[0]));
+                }
             }
 
             Opcode::IndexSet => {
-                let object = self.get_value(operands[0])?;
+                let mut object = self.get_value(operands[0])?;
                 let index = self.get_value(operands[1])?;
                 let value = self.get_value(operands[2])?;
-                object.as_object_mut().index_set(&index.value(), value)?;
+                object.index_set(&index, value)?;
             }
 
             Opcode::IndexGet => {
                 let object = self.get_value(operands[1])?;
                 let index = self.get_value(operands[2])?;
-                let value = object.value().as_object().index_get(&index.value())?;
+                let value = object.index_get(&index)?;
                 self.set_value(operands[0], value)?;
             }
 
             Opcode::PropGet => {
                 let object = self.get_value(operands[1])?;
                 let prop = self.load_string(operands[2])?;
-
-                let value = object.value().as_object().property_get(&prop)?;
-
+                let value = object.property_get(&prop)?;
                 self.set_value(operands[0], value)?;
             }
             Opcode::PropSet => {
-                let object = self.get_value(operands[0])?;
+                let mut object = self.get_value(operands[0])?;
                 let prop = self.load_string(operands[1])?;
                 let value = self.get_value(operands[2])?;
-
-                object.as_object_mut().property_set(&prop, value)?;
+                object.property_set(&prop, value)?;
             }
 
             // Range Operations
             Opcode::Range => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = Range::new(lhs, rhs)?;
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::new(lhs, rhs)?;
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
-
             Opcode::RangeInclusive => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
-                let value = Range::inclusive(lhs, rhs)?;
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::inclusive(lhs, rhs)?;
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
-
             Opcode::RangeFull => {
-                let value = Range::range_full();
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::range_full();
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
-
             Opcode::RangeFrom => {
                 let lhs = self.get_value(operands[1])?;
-                let value = Range::range_from(lhs)?;
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::range_from(lhs)?;
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
-
             Opcode::RangeTo => {
                 let lhs = self.get_value(operands[1])?;
-                let value = Range::range_to(lhs)?;
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::range_to(lhs)?;
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
-
             Opcode::RangeToInclusive => {
                 let lhs = self.get_value(operands[1])?;
-                let value = Range::range_to_inclusive(lhs)?;
-                self.set_value(operands[0], ValueRef::new(value))?;
+                let range = Range::range_to_inclusive(lhs)?;
+                let range_obj = self.heap.alloc(Object::Range(range));
+                self.set_value(operands[0], Value::Object(range_obj))?;
             }
 
             // Iteration Support
             Opcode::MakeIter => {
                 let obj = self.get_value(operands[1])?;
-                match obj.value().downcast_ref::<Enumerator>() {
-                    Some(_) => {
-                        self.set_value(operands[0], obj.clone())?;
-                    }
-                    None => {
-                        let iterator = obj.value().as_object().make_iterator()?;
-                        self.set_value(operands[0], ValueRef::new(Enumerator::new(iterator)))?;
-                    }
-                }
+                let iter = obj.make_iterator()?;
+                let enum_obj = self.heap.alloc(Object::Enumerator(Enumerator::new(iter)));
+                self.set_value(operands[0], Value::Object(enum_obj))?;
             }
 
             Opcode::IterNext => {
                 let iterator = self.get_value(operands[2])?;
-
-                match iterator.value_mut().downcast_mut::<Enumerator>() {
-                    Some(obj) => {
-                        let (next, has_next) = match obj.next() {
+                if let Value::Object(enum_obj) = iterator {
+                    if let Object::Enumerator(enum_) = &mut *enum_obj.borrow_mut() {
+                        let (next, has_next) = match enum_.next() {
                             Some(next) => (next, true),
-                            None => (Value::null().into(), false),
+                            None => (Value::Null, false),
                         };
                         self.set_value(operands[0], next)?;
-                        self.set_value(operands[1], ValueRef::new(has_next))?;
-                    }
-                    None => {
+                        self.set_value(operands[1], Value::Bool(has_next))?;
+                    } else {
                         return Err(RuntimeError::invalid_type::<Enumerator>(&iterator));
                     }
+                } else {
+                    return Err(RuntimeError::invalid_type::<Enumerator>(&iterator));
                 }
             }
 
             // Object Method Call
             Opcode::CallMethod => {
-                let object = self.get_value(operands[0])?;
+                let mut object = self.get_value(operands[0])?;
                 let prop = self.load_string(operands[1])?;
                 let arg_count = operands[2].as_immd() as usize;
                 // load args from stack
@@ -539,8 +646,8 @@ impl VM {
                     let arg = self.state.call_arg(i, arg_count)?;
                     args.push(arg);
                 }
-                let ret = object.as_object_mut().call_method(&prop, &args)?;
-                let ret = ret.unwrap_or(ValueRef::null());
+                let ret = object.call_method(&prop, &args)?;
+                let ret = ret.unwrap_or(Value::Null);
                 self.state.set_register(RETURN_REGISTER, ret)?;
             }
 
@@ -548,22 +655,34 @@ impl VM {
             Opcode::CallNative => {
                 let func = self.get_value(operands[0])?;
                 let arg_count = operands[1].as_immd() as usize;
-                match func.value_mut().downcast_mut::<NativeFunction>() {
-                    Some(func) => {
-                        // load args from stack
-                        let mut args = Vec::with_capacity(arg_count);
-                        for i in 0..arg_count {
-                            let arg = self.state.call_arg(i, arg_count)?;
-                            args.push(arg);
+                if let Value::Object(native_obj) = func {
+                    // load args from stack
+                    let mut args = Vec::with_capacity(arg_count);
+                    for i in 0..arg_count {
+                        let arg = self.state.call_arg(i, arg_count)?;
+                        args.push(arg);
+                    }
+                    let ret = {
+                        let obj = native_obj.borrow();
+                        if let Object::NativeFunction(nf) = &*obj {
+                            // NativeSpec 零名字分派：直接调用 spec.call
+                            // Arc::clone 避免对 self 的同时可变/不可变借用
+                            let program = self.program.clone();
+                            nf.call(self, &args, &program)?
+                        } else {
+                            drop(obj);
+                            let mut obj = native_obj.borrow_mut();
+                            if let Object::NativeFn(nf) = &mut *obj {
+                                // 用户自定义 native 函数：通过 trait 分派调用（适配旧签名）
+                                nf.call(&args)?.unwrap_or(Value::Null)
+                            } else {
+                                return Err(RuntimeError::invalid_operand(operands[0]));
+                            }
                         }
-                        let ret = func.call(&args)?;
-                        let ret = ret.unwrap_or(Value::null());
-                        self.state
-                            .set_register(RETURN_REGISTER, ValueRef::from(ret))?;
-                    }
-                    None => {
-                        return Err(RuntimeError::invalid_operand(operands[0]));
-                    }
+                    };
+                    self.state.set_register(RETURN_REGISTER, ret)?;
+                } else {
+                    return Err(RuntimeError::invalid_operand(operands[0]));
                 }
             }
 
@@ -575,29 +694,28 @@ impl VM {
         }
 
         self.state.jump_offset(1);
-
         Ok(())
     }
 
-    fn get_value(&self, operand: Operand) -> Result<ValueRef, RuntimeError> {
+    fn get_value(&mut self, operand: Operand) -> Result<Value, RuntimeError> {
         match operand {
-            Operand::Primitive(primitive) => Ok(ValueRef::from_primitive(primitive)),
+            Operand::Primitive(primitive) => Ok(Value::from_primitive(primitive)),
             Operand::Register(reg) => self.state.get_register(reg),
             Operand::Stack(offset) => self.state.get_value_from_stack(offset),
-            Operand::Immd(immd) => Ok(ValueRef::immd(immd)),
-            Operand::Symbol(symbol) => {
-                Ok(ValueRef::new(UserFunction::new(FunctionId::new(symbol))))
-            }
+            Operand::Immd(immd) => Ok(Value::Int(immd as i64)),
+            Operand::Symbol(symbol) => Ok(Value::Object(
+                self.heap.alloc(Object::Function(super::object::FunctionObject::new(
+                    FunctionId::new(symbol),
+                ))),
+            )),
         }
     }
 
     fn set_value(
         &mut self,
         operand: Operand,
-        value: impl Into<ValueRef>,
+        value: Value,
     ) -> Result<(), RuntimeError> {
-        let value = value.into();
-
         match operand {
             Operand::Register(reg) => self.state.set_register(reg, value),
             Operand::Stack(offset) => self.state.set_value_to_stack(offset, value),
@@ -605,21 +723,198 @@ impl VM {
         }
     }
 
-    fn load_string(&self, operand: Operand) -> Result<Arc<String>, RuntimeError> {
+    fn load_string(&self, operand: Operand) -> Result<Rc<str>, RuntimeError> {
         let const_id = operand.as_immd();
         let name = &self.program.constants[const_id as usize];
-
         match name {
-            Constant::String(name) => Ok(name.clone()),
+            Constant::String(name) => Ok(Rc::from(name.as_str())),
+            Constant::Object(_) => Err(RuntimeError::internal("constant is not a string")),
+        }
+    }
+
+    // 值运算辅助方法（委托给 Object）
+    fn add_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_add(*b))),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
+            (Value::String(a), Value::String(b)) => {
+                Ok(Value::String(Rc::from(format!("{a}{b}"))))
+            }
+            (Value::String(a), Value::Int(b)) => {
+                Ok(Value::String(Rc::from(format!("{a}{b}"))))
+            }
+            (Value::String(a), Value::Float(b)) => {
+                Ok(Value::String(Rc::from(format!("{a}{b}"))))
+            }
+            (Value::Object(obj), _) => obj.borrow().add(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Add,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn sub_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_sub(*b))),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 - b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - *b as f64)),
+            (Value::Object(obj), _) => obj.borrow().sub(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Subtract,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn mul_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_mul(*b))),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 * b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * *b as f64)),
+            (Value::Object(obj), _) => obj.borrow().mul(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Multiply,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn div_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => {
+                if *b == 0 {
+                    Err(RuntimeError::Overflow)
+                } else {
+                    Ok(Value::Int(a / b))
+                }
+            }
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 / b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a / *b as f64)),
+            (Value::Object(obj), _) => obj.borrow().div(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Divide,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn rem_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => {
+                if *b == 0 {
+                    Err(RuntimeError::Overflow)
+                } else {
+                    Ok(Value::Int(a % b))
+                }
+            }
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a % b)),
+            (Value::Object(obj), _) => obj.borrow().rem(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Remainder,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn negate_value(&self, value: Value) -> Result<Value, RuntimeError> {
+        match value {
+            Value::Int(i) => Ok(Value::Int(-i)),
+            Value::Float(f) => Ok(Value::Float(-f)),
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            Value::Object(obj) => obj.borrow().negate(),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Negate,
+                format!("rhs: {value:?}"),
+            )),
+        }
+    }
+
+    fn compare_values(&self, lhs: Value, rhs: Value) -> Result<std::cmp::Ordering, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
+            (Value::Float(a), Value::Float(b)) => a
+                .partial_cmp(b)
+                .ok_or(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Compare,
+                    format!("cannot compare NaN"),
+                )),
+            (Value::Int(a), Value::Float(b)) => (*a as f64)
+                .partial_cmp(b)
+                .ok_or(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Compare,
+                    format!("cannot compare NaN"),
+                )),
+            (Value::Float(a), Value::Int(b)) => a
+                .partial_cmp(&(*b as f64))
+                .ok_or(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Compare,
+                    format!("cannot compare NaN"),
+                )),
+            (Value::String(a), Value::String(b)) => Ok(a.as_ref().cmp(b.as_ref())),
+            (Value::Object(obj), _) => obj.borrow().compare(&rhs),
+            _ => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Compare,
+                format!("lhs: {lhs:?}, rhs: {rhs:?}"),
+            )),
+        }
+    }
+
+    fn equal_values(&self, lhs: Value, rhs: Value) -> Result<bool, RuntimeError> {
+        match (&lhs, &rhs) {
+            (Value::Null, Value::Null) => Ok(true),
+            (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+            (Value::Int(a), Value::Int(b)) => Ok(a == b),
+            (Value::Float(a), Value::Float(b)) => Ok(a == b),
+            (Value::Char(a), Value::Char(b)) => Ok(a == b),
+            (Value::String(a), Value::String(b)) => Ok(a == b),
+            (Value::Object(a), Value::Object(b)) => Ok(Gc::ptr_eq(a, b)),
+            (Value::Object(obj), _) => obj.borrow().equal(&rhs).map(|v| v.as_bool().unwrap_or(false)),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// VM 根集合，用于 GC 追踪。
+struct VMRoots<'a> {
+    state: &'a mut State,
+    global_object: &'a mut Gc<Object>,
+    env: &'a Environment,
+}
+
+impl Trace for VMRoots<'_> {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        // 数据栈
+        for i in 0..self.state.rsp {
+            if let Value::Object(gc) = &self.state.data_stack[i] {
+                gc.trace(worklist);
+            }
+        }
+        // 寄存器
+        for reg in &self.state.registers {
+            if let Value::Object(gc) = reg {
+                gc.trace(worklist);
+            }
+        }
+        // 全局对象
+        self.global_object.trace(worklist);
+        // 环境变量
+        for var in self.env.symbols.values() {
+            if let EnvVariable::Value(v) = var {
+                if let Value::Object(gc) = v {
+                    gc.trace(worklist);
+                }
+            }
         }
     }
 }
 
 /// 帧元数据：返回地址与帧窗口。
-///
-/// 运行时数据只有 `data_stack` 一个栈（值、实参、局部槽、寄存器备份都在其中），
-/// 控制信息改为显式帧对象，不再有独立的 ctrl_stack。
-/// 对齐 biujs 的两条不变量：rbp 只在开帧写一次，退帧时由帧派生。
 #[derive(Debug, Clone, Copy)]
 struct Frame {
     return_pc: usize,
@@ -631,9 +926,9 @@ struct Frame {
 /// note: the stack is from bottom to top
 #[derive(Debug)]
 pub struct State {
-    pub data_stack: [ValueRef; STACK_MAX],
+    pub data_stack: [Value; STACK_MAX],
     /// 16 个通用寄存器（R0..R15）；Rsp/Rbp 是栈寻址伪寄存器，不在寄存器文件里。
-    pub registers: [ValueRef; 16],
+    pub registers: [Value; 16],
     frames: Vec<Frame>,
     pub rsp: usize,
     pub rbp: usize,
@@ -649,8 +944,8 @@ impl Default for State {
 impl State {
     pub fn new() -> Self {
         Self {
-            data_stack: std::array::from_fn(|_| ValueRef::null()),
-            registers: std::array::from_fn(|_| ValueRef::null()),
+            data_stack: std::array::from_fn(|_| Value::Null),
+            registers: std::array::from_fn(|_| Value::Null),
             frames: Vec::new(),
             rsp: 0,
             rbp: 0,
@@ -706,7 +1001,7 @@ impl State {
 
     /// 实参按逆序压栈，arg0 最后入栈：`arg[i]` 位于 `rsp - 1 - i`
     /// （等价于旧实现建帧后的 `[rbp - (i+1)]`）。
-    pub fn call_arg(&self, index: usize, argc: usize) -> Result<ValueRef, RuntimeError> {
+    pub fn call_arg(&self, index: usize, argc: usize) -> Result<Value, RuntimeError> {
         if index >= argc {
             return Err(RuntimeError::internal("argument index out of range"));
         }
@@ -719,7 +1014,7 @@ impl State {
         Ok(self.data_stack[pos].clone())
     }
 
-    pub fn get_register(&self, reg: Register) -> Result<ValueRef, RuntimeError> {
+    pub fn get_register(&self, reg: Register) -> Result<Value, RuntimeError> {
         match reg {
             Register::Rsp => Err(RuntimeError::InvalidRegisterAccess(reg)),
             Register::Rbp => Err(RuntimeError::InvalidRegisterAccess(reg)),
@@ -733,7 +1028,7 @@ impl State {
         }
     }
 
-    pub fn set_register(&mut self, reg: Register, value: ValueRef) -> Result<(), RuntimeError> {
+    pub fn set_register(&mut self, reg: Register, value: Value) -> Result<(), RuntimeError> {
         match reg {
             Register::Rsp => Err(RuntimeError::InvalidRegisterAccess(reg)),
             Register::Rbp => Err(RuntimeError::InvalidRegisterAccess(reg)),
@@ -748,7 +1043,7 @@ impl State {
         }
     }
 
-    pub fn push(&mut self, value: ValueRef) -> Result<(), RuntimeError> {
+    pub fn push(&mut self, value: Value) -> Result<(), RuntimeError> {
         if self.rsp >= STACK_MAX {
             return Err(RuntimeError::StackOverflow);
         }
@@ -757,7 +1052,7 @@ impl State {
         Ok(())
     }
 
-    pub fn pop(&mut self) -> Result<ValueRef, RuntimeError> {
+    pub fn pop(&mut self) -> Result<Value, RuntimeError> {
         if self.rsp == 0 {
             return Err(RuntimeError::StackOverflow);
         }
@@ -765,7 +1060,7 @@ impl State {
         Ok(self.data_stack[self.rsp].clone())
     }
 
-    pub fn get_value_from_stack(&self, offset: isize) -> Result<ValueRef, RuntimeError> {
+    pub fn get_value_from_stack(&self, offset: isize) -> Result<Value, RuntimeError> {
         let index = self.rbp as isize + offset;
         if index < 0 || index as usize >= STACK_MAX {
             return Err(RuntimeError::StackOverflow);
@@ -776,7 +1071,7 @@ impl State {
     pub fn set_value_to_stack(
         &mut self,
         offset: isize,
-        value: ValueRef,
+        value: Value,
     ) -> Result<(), RuntimeError> {
         let index = self.rbp as isize + offset;
         if index < 0 || index as usize >= STACK_MAX {
@@ -800,16 +1095,13 @@ impl fmt::Display for State {
         let end = self.rsp.min(STACK_MAX);
         writeln!(f, "Data Stack: {:?}", &self.data_stack[0..end])?;
         writeln!(f, "=== Registers ===")?;
-        // 每8个寄存器成组打印
         for chunk in self.registers.chunks(8) {
             let start = chunk.as_ptr() as usize - self.registers.as_ptr() as usize;
-            let start_idx = start / std::mem::size_of::<ValueRef>();
-            // 第一行：寄存器名称
+            let start_idx = start / std::mem::size_of::<Value>();
             for offset in 0..chunk.len() {
                 write!(f, "r{:<3} ", start_idx + offset)?;
             }
             writeln!(f)?;
-            // 第二行：寄存器内容
             for reg in chunk {
                 write!(f, "{:<15} ", reg)?;
             }
@@ -833,14 +1125,10 @@ mod state_tests {
             Err(RuntimeError::InvalidRegisterAccess(_))
         ));
         assert!(matches!(
-            state.set_register(Register::Rbp, ValueRef::null()),
+            state.set_register(Register::Rbp, Value::Null),
             Err(RuntimeError::InvalidRegisterAccess(_))
         ));
-        assert!(
-            state
-                .set_register(Register::R15, ValueRef::new(5i64))
-                .is_ok()
-        );
+        assert!(state.set_register(Register::R15, Value::Int(5)).is_ok());
         assert_eq!(
             format!("{}", state.get_register(Register::R15).unwrap()),
             "5"
@@ -850,7 +1138,7 @@ mod state_tests {
     #[test]
     fn push_pop_and_empty_stack_bounds() {
         let mut state = State::new();
-        state.push(ValueRef::new(9i64)).unwrap();
+        state.push(Value::Int(9)).unwrap();
         assert_eq!(state.rsp, 1);
         let value = state.pop().unwrap();
         assert_eq!(format!("{value}"), "9");
@@ -865,7 +1153,7 @@ mod state_tests {
             state.get_value_from_stack(-1),
             Err(RuntimeError::StackOverflow)
         ));
-        state.set_value_to_stack(2, ValueRef::new(7i64)).unwrap();
+        state.set_value_to_stack(2, Value::Int(7)).unwrap();
         assert_eq!(format!("{}", state.get_value_from_stack(2).unwrap()), "7");
 
         state.rbp = 100;
@@ -873,7 +1161,7 @@ mod state_tests {
             format!("{}", state.get_value_from_stack(2).unwrap()),
             "null"
         );
-        state.set_value_to_stack(2, ValueRef::new(8i64)).unwrap();
+        state.set_value_to_stack(2, Value::Int(8)).unwrap();
         assert_eq!(format!("{}", state.get_value_from_stack(2).unwrap()), "8");
     }
 
@@ -881,7 +1169,7 @@ mod state_tests {
     fn call_args_are_rsp_relative_and_bounded() {
         let mut state = State::new();
         for i in 1..=3i64 {
-            state.push(ValueRef::new(i)).unwrap();
+            state.push(Value::Int(i)).unwrap();
         }
         // arg0 最后入栈，因此位于 rsp-1。
         assert_eq!(format!("{}", state.call_arg(0, 3).unwrap()), "3");
@@ -893,7 +1181,7 @@ mod state_tests {
     #[test]
     fn open_and_close_frame_restore_state() {
         let mut state = State::new();
-        state.push(ValueRef::new(1i64)).unwrap();
+        state.push(Value::Int(1)).unwrap();
         let base = state.rsp;
 
         state.open_frame(42).unwrap();

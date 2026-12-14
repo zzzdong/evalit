@@ -4,6 +4,7 @@ use log::{debug, trace};
 
 use super::ir::{ControlFlowGraph, Instruction, Value, instruction::Variable};
 use crate::bytecode::{Bytecode, Opcode, Operand, Primitive, RETURN_REGISTER, Register};
+use crate::runtime::gc::Gc;
 
 use super::regalloc::{Action, RegAlloc};
 
@@ -604,7 +605,7 @@ impl Codegen {
     }
 
     /// 调用前：R0 是 ABI 返回值寄存器且 caller-clobbered，先把它上面可能存在的
-    /// 活跃值写回固定栈槽并解绑，调用方之后从槽 Restore。
+    /// 活跃值写回固定栈槽并解绑，调用方之后从槽 Restore，不会丢值。
     fn spill_return_register(&mut self) {
         if let Some(action) = self.reg_alloc.spill_return_register() {
             self.emit_actions(&[action]);

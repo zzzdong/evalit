@@ -1,0 +1,122 @@
+# evalit 架构重构 TODO 追踪
+
+> 基于 `docs/ARCH-REFACTOR-FROM-BIUJS.md` 与 `docs/GC-DESIGN.md`
+> 规则：每项勾选前必须跑通过相关测试；Phase 结束需全量绿
+
+---
+
+## Phase 1：值表示与 GC 重构 (核心)
+
+### 1.1 类型系统重写
+- [ ] `src/runtime/value.rs`：`Value` 改枚举，`Object(Gc<Object>)`，移除 `ValueRef`
+- [ ] `src/runtime/object.rs`：`Object` 改具体枚举 (`Ordinary`/`Array`/`Function`/`NativeFunction`/...)，移除 `dyn Object` trait
+- [ ] `src/vm/gc.rs` (新建)：`Slot`/`SlotState`/`Gc<T>`/`Heap`/`Worklist`/`Trace` 完整实现
+- [ ] `src/runtime/vm.rs`：`State.data_stack: [Value; STACK_MAX]`，`registers: [Value; 16]`
+- [ ] `src/runtime/environment.rs`：`EnvVariable` 存 `Value` 而非 `ValueRef`
+- [ ] `src/bytecode.rs`：`Constant` 增加 `Object(Gc<Object>)` 变体
+- [ ] `src/compiler/codegen.rs`：`Operand` 适配新 `Value`，`LoadConst` 处理对象常量
+- [ ] `src/compiler/regalloc.rs`：栈槽类型 `ValueRef` → `Value`
+- [ ] `src/lib.rs`：导出调整，移除 `ValueRef`/`Object` trait 导出
+
+### 1.2 GC 集成
+- [ ] `VM::new` 初始化 `Heap`
+- [ ] `VM::run` 循环开头加入 `gc_safepoint()`
+- [ ] `VM` 实现 `Trace`：枚举 `data_stack[0..rsp]`、`registers`、全局对象、Realm
+- [ ] 工厂方法：`vm.new_object()`、`vm.new_array_object()` 等委托 `heap.alloc()`
+- [ ] `Value` 实现 `Trace` (仅 `Object` 变体递归)
+
+### 1.3 验收测试
+- [ ] `cargo test --lib` 全绿
+- [ ] `cargo test --test test_smoke` 全绿
+- [ ] `cargo test --test test_system` 全绿
+- [ ] `cargo test --test test_correctness` 全绿
+- [ ] `EVALIT_UPDATE_GOLDEN=1 cargo test --test test_bytecode_golden` 重生成无语义差异
+- [ ] `EVALIT_GC_STRESS=1 cargo test` 全绿 (可选，压测 rooting)
+
+---
+
+## Phase 2：NativeSpec 零名字分派 + 字节码验证器
+
+### 2.1 NativeSpec 实现
+- [ ] `src/vm/native.rs` (新建)：`NativeSpec`/`NativeFunctionObject`/注册宏
+- [ ] 内建函数迁移：`Environment::define_function` 存 `NativeFunctionObject { spec: &SPEC }`
+- [ ] `VM::run` `CallNative`/`CallMethod` 从 `spec.call`/`spec.construct` 取入口
+- [ ] 删除所有名字匹配：`StringOp::from_name`/`set_like_method`/arity 表等
+- [ ] `src/compiler/codegen.rs`：内建注册适配 `NativeSpec`
+
+### 2.2 字节码验证器
+- [ ] `src/compiler/verifier.rs` (新建)：栈模拟/寄存器活跃/跳转目标/phi 参数/函数边界
+- [ ] `src/compiler.rs::compile_inner` 末尾集成 `verifier::verify(&module)?`
+- [ ] CLI 增加 `verify` 子命令 (`examples/verify.rs` 或 `src/main.rs`)
+- [ ] 构造坏字节码单测验证拦截：栈不平衡、跳转越界、phi 参数错位、Ret 栈不平
+
+### 2.3 验收测试
+- [ ] `grep -r "call_native_by_name\|StringOp::from_name\|set_like_method" src/` = 0
+- [ ] `cargo test --lib` 全绿
+- [ ] `cargo test --test test_bytecode_golden` 无回退
+- [ ] 手动验证：`evalit verify bad_bytecode.bin` 非零退出
+
+---
+
+## Phase 3：验证基建与工程质量
+
+### 3.1 三档护栏
+- [ ] `VM::run` 循环：step/timeout/memory 检查 (间隔 `GUARD_CHECK_INTERVAL=1024`)
+- [ ] `BudgetAllocator` 全局分配器 (参考 biujs `test262_runner.rs`)
+- [ ] 环境变量：`EVALIT_STEP_LIMIT`/`EVALIT_TIMEOUT_MS`/`EVALIT_MEMORY_MB`
+- [ ] 单测/集成测默认开启护栏
+
+### 3.2 逐 test ID 基线 + 比较器
+- [ ] 测试框架产出 `artifact.jsonl` (test_id, status, error)
+- [ ] `tools/compare_artifacts.py`：对比 baseline/current，检测状态互换
+- [ ] CI 集成：`cargo test --test test_correctness` 运行比较器，非零退出码失败
+- [ ] `docs/test-baseline.jsonl` 作为基线快照
+
+### 3.3 文档数字自动生成
+- [ ] `tools/gen_doc_numbers.sh`：从 artifact 汇总通过率
+- [ ] `README.md` 增加 `<!-- doc-numbers -->` 标记
+- [ ] `cargo test` 后自动更新 README 通过率 (带护栏预算标注)
+
+### 3.4 确定性编译补全
+- [ ] 审计所有 `HashMap`/`HashSet` → `BTreeMap`/`BTreeSet` (迭代顺序)
+- [ ] `codegen.rs` `block_map`/`insts` 确认有序
+- [ ] 连续 3 次 `cargo build` 产出字节码完全一致 (diff 为空)
+
+---
+
+## Phase 4：按需语义模块 (后续)
+
+- [ ] `IndexedElements` 数组单一所有者 (加数组 splice/accessor 时)
+- [ ] `FrameCompletion` + `EhRegion` + `SehStack` (实现 try/catch/finally 时)
+- [ ] 生成器快照仅存帧几何 (实现生成器/async 时)
+- [ ] WTF-8 字符串 (需正确处理孤立代理位时)
+- [ ] RegExp 翻译层 (加正则支持时)
+
+---
+
+## 进行中 / 待办 (实时更新)
+
+### 当前焦点
+- [ ] **Phase 1.1** 开始：`value.rs` + `object.rs` + `gc.rs` 重写
+
+### 阻塞项
+- 无
+
+### 已完成
+- [x] `docs/ARCH-REFACTOR-FROM-BIUJS.md` 设计文档
+- [x] `docs/GC-DESIGN.md` GC 设计文档
+- [x] `docs/TODO.md` 本追踪文件
+
+---
+
+## 提交规范
+
+| 阶段 | 提交粒度 | 验收命令 |
+|------|----------|----------|
+| Phase 1 | 3-4 次 (类型定义 → GC 核心 → VM 集成 → 编译器适配) | 每次 `cargo test --lib` + 相关集成测 |
+| Phase 2 | 2 次 (NativeSpec → 验证器) | `cargo test` 全绿 + 手工验证 |
+| Phase 3 | 3 次 (护栏 → 基线 → 文档/确定性) | CI 绿、README 数字自动更新 |
+
+---
+
+*更新频率：每完成一项即时勾选；Phase 结束同步更新 `docs/ARCH-REFACTOR-FROM-BIUJS.md` 状态*

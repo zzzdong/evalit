@@ -1,0 +1,481 @@
+//! 分块非移动精确 GC：移植自 biujs 核心实现。
+//!
+//! 设计要点：
+//! - `Gc<T>` 为 Copy 句柄，生成计数编码在指针高 16 位（64 位平台），句柄保持 8 字节
+//! - `Heap` 由若干 `Chunk` 组成，每个 Chunk 包含固定大小的 `Slot` 数组
+//! - `Slot { state: Cell<SlotState>, generation: Cell<u16>, cell: RefCell<Box<Object>> }`
+//! - 分配显式接收 `&mut Heap`；释放完全由 `Heap::collect` 控制
+//! - `Gc` 无 `Drop`、无引用计数，不得活过所属 `Heap`/`VM`
+//! - 只有分配需要接触堆，`Gc::borrow` 直接解引用
+//! - `Trace` 精确根协议：`VM` 实现 `Trace`，枚举 `data_stack`/`registers`/全局对象
+
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    marker::PhantomData,
+    mem,
+    ptr::NonNull,
+};
+
+use crate::runtime::Object;
+
+/// GC 句柄：指针低 48 位存地址，高 16 位存 generation（64 位平台）。
+#[derive(Debug)]
+pub struct Gc<T: ?Sized> {
+    ptr: NonNull<Slot>,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: ?Sized> Copy for Gc<T> {}
+
+impl<T: ?Sized> Clone for Gc<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized> PartialEq for Gc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let (ptr_a, _) = Self::untag_pointer(self.ptr);
+        let (ptr_b, _) = Self::untag_pointer(other.ptr);
+        ptr_a == ptr_b
+    }
+}
+
+impl<T: ?Sized> Eq for Gc<T> {}
+
+impl<T: ?Sized> std::hash::Hash for Gc<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (ptr, _) = Self::untag_pointer(self.ptr);
+        ptr.hash(state);
+    }
+}
+
+impl<T: ?Sized> PartialOrd for Gc<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: ?Sized> Ord for Gc<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (ptr_a, _) = Self::untag_pointer(self.ptr);
+        let (ptr_b, _) = Self::untag_pointer(other.ptr);
+        ptr_a.cmp(&ptr_b)
+    }
+}
+
+impl<T: ?Sized> Gc<T> {
+    /// 仅用于测试/调试：从原始指针构造（生成计数为 0）。
+    #[cfg(test)]
+    pub fn from_raw(ptr: NonNull<Slot>) -> Self {
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    /// 比较两个 Gc 是否指向同一个槽位（用于 Value::PartialEq）。
+    pub fn ptr_eq(a: &Gc<T>, b: &Gc<T>) -> bool {
+        let (ptr_a, _) = Self::untag_pointer(a.ptr);
+        let (ptr_b, _) = Self::untag_pointer(b.ptr);
+        ptr_a == ptr_b
+    }
+
+    /// 获取底层 Slot 引用（包含 generation 校验）。
+    fn slot(&self) -> &Slot {
+        let (ptr, handle_gen) = Self::untag_pointer(self.ptr);
+        let slot = unsafe { &*ptr.as_ptr() };
+        debug_assert!(
+            slot.state.get() != SlotState::Free,
+            "Gc use after free"
+        );
+        debug_assert_eq!(
+            handle_gen, slot.generation.get(),
+            "stale Gc: generation mismatch"
+        );
+        slot
+    }
+
+    /// 受控版本：供弱容器/ephemeron 使用，不 panic 而是返回 None。
+    pub(crate) fn try_slot(&self) -> Option<&Slot> {
+        let (ptr, handle_gen) = Self::untag_pointer(self.ptr);
+        let slot = unsafe { &*ptr.as_ptr() };
+        if slot.state.get() == SlotState::Free || handle_gen != slot.generation.get() {
+            return None;
+        }
+        Some(slot)
+    }
+
+    /// 指针标记：将 generation 编码到高 16 位。
+    #[cfg(target_pointer_width = "64")]
+    fn tag_pointer(ptr: NonNull<Slot>, gen_val: u16) -> NonNull<Slot> {
+        const ADDRESS_BITS: usize = 48;
+        const ADDRESS_MASK: usize = (1 << ADDRESS_BITS) - 1;
+        let addr = ptr.as_ptr() as usize;
+        debug_assert_eq!(addr & !ADDRESS_MASK, 0);
+        unsafe {
+            NonNull::new_unchecked((addr | ((gen_val as usize) << ADDRESS_BITS)) as *mut Slot)
+        }
+    }
+
+    /// 指针去标记：分离地址与 generation。
+    #[cfg(target_pointer_width = "64")]
+    fn untag_pointer(tagged: NonNull<Slot>) -> (NonNull<Slot>, u16) {
+        const ADDRESS_BITS: usize = 48;
+        const ADDRESS_MASK: usize = (1 << ADDRESS_BITS) - 1;
+        let addr = tagged.as_ptr() as usize;
+        let gen_val = (addr >> ADDRESS_BITS) as u16;
+        let real = addr & ADDRESS_MASK;
+        (
+            unsafe { NonNull::new_unchecked(real as *mut Slot) },
+            gen_val,
+        )
+    }
+
+    /// 32 位平台回退：不编码 generation（仅用于测试环境）。
+    #[cfg(not(target_pointer_width = "64"))]
+    fn tag_pointer(ptr: NonNull<Slot>, _gen: u16) -> NonNull<Slot> {
+        ptr
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    fn untag_pointer(tagged: NonNull<Slot>) -> (NonNull<Slot>, u16) {
+        (tagged, 0)
+    }
+}
+
+/// Gc<Object> 的专用方法。
+impl Gc<Object> {
+    /// 借用内部值（不可变）。
+    pub fn borrow(&self) -> std::cell::Ref<'_, Object> {
+        let borrowed: std::cell::Ref<'_, Box<Object>> = self.slot().cell.borrow();
+        std::cell::Ref::map(borrowed, |boxed| boxed.as_ref())
+    }
+
+    /// 借用内部值（可变）。
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Object> {
+        let borrowed: std::cell::RefMut<'_, Box<Object>> = self.slot().cell.borrow_mut();
+        std::cell::RefMut::map(borrowed, |boxed| boxed.as_mut())
+    }
+}
+
+/// 非零包装，用于指针地址操作。
+struct NonZero(usize);
+
+impl NonZero {
+    fn new(addr: usize) -> Option<Self> {
+        if addr == 0 {
+            None
+        } else {
+            Some(Self(addr))
+        }
+    }
+}
+
+/// Slot 状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    Live,
+    Marked,
+}
+
+/// 堆槽位：存储对象、状态、generation。
+#[derive(Debug)]
+struct Slot {
+    state: Cell<SlotState>,
+    generation: Cell<u16>,
+    cell: RefCell<Box<Object>>,
+}
+
+impl Slot {
+    fn new(obj: Object) -> Self {
+        Self {
+            state: Cell::new(SlotState::Live),
+            generation: Cell::new(0),
+            cell: RefCell::new(Box::new(obj)),
+        }
+    }
+
+    fn is_free(&self) -> bool {
+        self.state.get() == SlotState::Free
+    }
+
+    fn is_live(&self) -> bool {
+        self.state.get() == SlotState::Live
+    }
+
+    fn is_marked(&self) -> bool {
+        self.state.get() == SlotState::Marked
+    }
+}
+
+/// 堆分块：每个 Chunk 固定容量，内含 free list。
+const CHUNK_CAPACITY: usize = 4096;
+
+struct Chunk {
+    slots: Box<[Slot; CHUNK_CAPACITY]>,
+    free_list: Vec<usize>, // slot indices within this chunk
+    allocated: usize,
+}
+
+impl Chunk {
+    fn new() -> Self {
+        let mut slots: Vec<Slot> = Vec::with_capacity(CHUNK_CAPACITY);
+        for _ in 0..CHUNK_CAPACITY {
+            slots.push(Slot {
+                state: Cell::new(SlotState::Free),
+                generation: Cell::new(0),
+                cell: RefCell::new(Box::new(Object::Ordinary(Default::default()))),
+            });
+        }
+        let slots = slots.into_boxed_slice().try_into().unwrap();
+        let free_list = (0..CHUNK_CAPACITY).rev().collect();
+        Self {
+            slots,
+            free_list,
+            allocated: 0,
+        }
+    }
+
+    fn allocate(&mut self, obj: Object) -> Option<NonNull<Slot>> {
+        let idx = self.free_list.pop()?;
+        self.slots[idx] = Slot::new(obj);
+        self.allocated += 1;
+        Some(NonNull::from(&mut self.slots[idx]))
+    }
+
+    fn deallocate(&mut self, idx: usize) {
+        if self.slots[idx].is_free() {
+            return;
+        }
+        self.slots[idx] = Slot {
+            state: Cell::new(SlotState::Free),
+            generation: Cell::new(self.slots[idx].generation.get().wrapping_add(1)),
+            cell: RefCell::new(Box::new(Object::Ordinary(Default::default()))),
+        };
+        self.free_list.push(idx);
+        self.allocated -= 1;
+    }
+
+    fn is_full(&self) -> bool {
+        self.free_list.is_empty()
+    }
+}
+
+/// 堆：管理多个 Chunk，提供分配与标记清除。
+pub struct Heap {
+    chunks: Vec<Chunk>,
+    worklist: Vec<Gc<Object>>,
+    bytes_allocated: usize,
+    next_gc_threshold: usize,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Heap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Heap")
+            .field("chunks", &self.chunks.len())
+            .field("bytes_allocated", &self.bytes_allocated)
+            .field("next_gc_threshold", &self.next_gc_threshold)
+            .finish()
+    }
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        let mut heap = Self {
+            chunks: Vec::new(),
+            worklist: Vec::new(),
+            bytes_allocated: 0,
+            next_gc_threshold: 1024 * 1024, // 1MB 初始阈值
+        };
+        heap.chunks.push(Chunk::new());
+        heap
+    }
+
+    /// 分配新对象，返回 Gc 句柄。
+    pub fn alloc(&mut self, obj: Object) -> Gc<Object> {
+        let chunk_idx = self.chunks.iter().position(|c| !c.is_full());
+        let ptr = match chunk_idx {
+            Some(idx) => {
+                let chunk = &mut self.chunks[idx];
+                chunk.allocate(obj).expect("chunk has space")
+            }
+            None => {
+                let mut chunk = Chunk::new();
+                let ptr = chunk.allocate(obj).expect("new chunk must have space");
+                self.chunks.push(chunk);
+                ptr
+            }
+        };
+        self.bytes_allocated += mem::size_of::<Object>();
+        Gc {
+            ptr: Gc::<Object>::tag_pointer(ptr, 0),
+            _marker: PhantomData,
+        }
+    }
+
+    /// 检查是否需要触发 GC（用于安全点）。
+    pub fn should_collect(&self) -> bool {
+        self.bytes_allocated >= self.next_gc_threshold
+    }
+
+    /// 返回已分配的字节数（用于内存护栏）。
+    pub fn bytes_allocated(&self) -> usize {
+        self.bytes_allocated
+    }
+
+    /// 执行标记-清除 GC。
+    pub fn collect(&mut self, roots: &mut impl Trace) {
+        // 1. 标记阶段
+        self.worklist.clear();
+        roots.trace(&mut self.worklist);
+
+        while let Some(gc) = self.worklist.pop() {
+            if let Some(slot) = gc.try_slot() {
+                if slot.is_live() {
+                    slot.state.set(SlotState::Marked);
+                    // 递归标记内部引用
+                    gc.slot().cell.borrow().trace(&mut self.worklist);
+                }
+            }
+        }
+
+        // 2. 清除阶段
+        let mut live_bytes = 0;
+        for chunk in &mut self.chunks {
+            for (idx, slot) in chunk.slots.iter_mut().enumerate() {
+                match slot.state.get() {
+                    SlotState::Marked => {
+                        slot.state.set(SlotState::Live);
+                        live_bytes += mem::size_of_val(&*slot.cell.borrow());
+                    }
+                    SlotState::Live => {
+                        // 未被标记：释放
+                        slot.state.set(SlotState::Free);
+                        slot.generation
+                            .set(slot.generation.get().wrapping_add(1));
+                        slot.cell = RefCell::new(Box::new(Object::Ordinary(Default::default())));
+                        chunk.free_list.push(idx);
+                        chunk.allocated -= 1;
+                    }
+                    SlotState::Free => {}
+                }
+            }
+        }
+
+        self.bytes_allocated = live_bytes;
+        // 动态调整下次触发阈值：2x 存活字节，最小 1MB
+        self.next_gc_threshold = (live_bytes * 2).max(1024 * 1024);
+    }
+}
+
+/// Trace trait：精确根枚举协议。
+pub trait Trace {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>);
+}
+
+impl Trace for Gc<Object> {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        if let Some(slot) = self.try_slot() {
+            if slot.is_live() {
+                worklist.push(*self);
+                // 递归追踪对象内部的 Gc 引用
+                slot.cell.borrow().trace(worklist);
+            }
+        }
+    }
+}
+
+/// 哑 Trace 实现，用于空槽位占位。
+struct DummyTrace;
+impl Trace for DummyTrace {
+    fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
+}
+
+/// 为 Option<Gc<Object>> 实现 Trace
+impl Trace for Option<Gc<Object>> {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        if let Some(gc) = self {
+            gc.trace(worklist);
+        }
+    }
+}
+
+/// 为 Vec<Gc<Object>> 实现 Trace
+impl Trace for Vec<Gc<Object>> {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        for gc in self {
+            gc.trace(worklist);
+        }
+    }
+}
+
+/// 为数组实现 Trace（固定大小）
+impl<T: Trace> Trace for [T] {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        for item in self {
+            item.trace(worklist);
+        }
+    }
+}
+
+impl<T> fmt::Display for Gc<T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.try_slot() {
+            Some(slot) => write!(f, "Gc({:?})", slot.cell.borrow()),
+            None => write!(f, "Gc(<freed>)"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Object, Value};
+
+    #[test]
+    fn gc_basic_alloc_and_collect() {
+        let mut heap = Heap::new();
+        let obj = heap.alloc(Object::Ordinary(Default::default()));
+
+        // 手动触发 GC（模拟根为空）
+        struct EmptyRoots;
+        impl Trace for EmptyRoots {
+            fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
+        }
+        heap.collect(&mut EmptyRoots);
+        // 对象无根引用，应被回收
+        assert!(obj.try_slot().is_none());
+    }
+
+    #[test]
+    fn gc_keeps_reachable() {
+        let mut heap = Heap::new();
+        let child = heap.alloc(Object::Array(Default::default()));
+        let parent = heap.alloc(Object::Array(Default::default()));
+
+        struct Roots {
+            root: Gc<Object>,
+        }
+        impl Trace for Roots {
+            fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+                self.root.trace(worklist);
+            }
+        }
+        heap.collect(&mut Roots { root: parent });
+        // parent 可达，child 也应存活（如果 parent 持有 child 的引用）
+        assert!(parent.try_slot().is_some());
+        assert_eq!(parent.borrow().type_name(), "array");
+    }
+}

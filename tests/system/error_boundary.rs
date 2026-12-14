@@ -1,0 +1,125 @@
+//! 错误边界：编译期与运行期错误在整条流水线上必须能被宿主清楚地区分。
+//!
+//! 关注点：
+//! - `compile()` 抛出的错误与 `VM::run()` 抛出的错误不能混淆；
+//! - 一次运行失败不能污染编译产物，同一个 `Module` 之后仍然可用；
+//! - 宿主注册的错误要能原样传回脚本；
+//! - 错误文本要带足够的定位信息，便于宿主展示。
+use std::sync::Arc;
+
+use evalit::{Environment, Error, Module, RuntimeError, Value, compile};
+
+use crate::support::{expect_compile_error, run_module};
+
+/// 编译失败时，`compile` 返回错误，宿主拿到的是 `Error::Compile`。
+#[test]
+fn compile_failures_surface_as_compile_errors() {
+    // `compile` 直接返回编译期错误类型。
+    let err = compile("let = 1;", &Environment::new()).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "compile error must carry a message"
+    );
+
+    // `Interpreter::eval` 把编译期错误包进 `Error::Compile`。
+    assert!(matches!(
+        evalit::Interpreter::eval("let = 1;", Environment::new()),
+        Err(Error::Compile(_))
+    ));
+}
+
+/// 编译成功但运行失败时，错误来自 `VM::run`，宿主拿到的是 `Error::Runtime`。
+#[test]
+fn runtime_failures_surface_as_runtime_errors() {
+    let module = compile("return 1 / 0;", &Environment::new()).expect("must compile");
+    let err = run_module(module, Environment::new()).unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Overflow),
+        "unexpected runtime error: {err:?}"
+    );
+}
+
+/// 同一个 `Module` 上一次运行失败，不会影响后续运行。
+///
+/// 这条用例保护的是「VM 状态被错误地写进了共享的 `Module`」这类难以察觉的缺陷。
+#[test]
+fn a_failing_run_does_not_poison_the_compiled_module() {
+    // 宿主变量必须在编译期与运行期都可见：语义分析阶段会拒绝未定义的标识符，
+    // 运行期的 `load_env` 也要求环境里真的有这个键。
+    let failing_env = Environment::new().with_variable("divisor", Value::from(0i64));
+    let module: Arc<Module> = compile(
+        r#"
+        if divisor == 0 {
+            return 1 / divisor;
+        }
+        return 100 / divisor;
+        "#,
+        &failing_env,
+    )
+    .unwrap();
+
+    // divisor 为 0 → 运行期除零错误。
+    let err = run_module(module.clone(), failing_env).unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Overflow),
+        "unexpected error: {err:?}"
+    );
+
+    // 换一个宿主环境，同一个模块可以正常跑出正确结果。
+    let ok_env = Environment::new().with_variable("divisor", Value::from(4i64));
+    assert_eq!(run_module(module, ok_env).unwrap(), Value::from(25i64));
+}
+
+/// 宿主注册的 native 函数目前尚未接通调用分派。
+///
+/// `Environment::define_function` 会写入一个占位的 `NativeFunctionObject`，
+/// 而 VM 的 `CallNative` 只对 `Object::NativeFn` 变体走 trait 分派，
+/// 因此调用宿主 native 函数目前会得到一个 `Internal` 错误，而不是静默出错。
+///
+/// 这条用例把当前行为钉住：等 native 函数分派接通后，它会失败并提醒
+/// 更新成「宿主函数能正常参与计算」的断言。
+#[test]
+fn host_native_functions_are_not_yet_dispatchable() {
+    let env = Environment::new().with_function("add", |a: i64, b: i64| a + b);
+    let module = compile("return add(20, 22);", &env).unwrap();
+    let err = run_module(module, env).unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Internal { .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// 编译错误要带行列号，宿主才能把错误定位到源码。
+#[test]
+fn compile_errors_carry_source_positions() {
+    let text = expect_compile_error("let a = 1;\nlet b = ;");
+    assert!(text.contains("line: 2"), "{text}");
+    assert!(text.contains("col: 9"), "{text}");
+}
+
+/// 未定义符号属于语义分析阶段，错误里要带上符号名。
+#[test]
+fn undefined_symbol_errors_name_the_symbol() {
+    let text = expect_compile_error("return definitely_not_defined;");
+    assert!(
+        text.contains("definitely_not_defined"),
+        "error text should mention the missing symbol: {text}"
+    );
+}
+
+/// 类型不匹配的错误要能区分「编译期拒绝」与「运行期类型转换失败」。
+#[test]
+fn type_mismatches_are_reported_at_the_right_layer() {
+    // 运行期：脚本本身合法，但取回宿主时类型对不上。
+    let err = evalit::eval::<i64>("return true;", Environment::new()).unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(RuntimeError::InvalidType { .. })),
+        "unexpected error: {err:?}"
+    );
+
+    // 编译期：类型系统直接拒绝。
+    assert!(
+        compile("let x = 1 + true; return x;", &Environment::new()).is_err(),
+        "type errors must be rejected at compile time"
+    );
+}

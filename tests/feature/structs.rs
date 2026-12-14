@@ -1,6 +1,9 @@
-mod utils;
+//! 结构体特性：声明、字段访问、嵌套结构体、结构体数组。
+//!
+//! 关注结构体的类型检查与字段读写语义。
 use evalit::{Environment, Interpreter};
-use utils::init_logger;
+
+use crate::support::init_logger;
 
 #[test]
 fn test_struct_type_simple() {
