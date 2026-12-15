@@ -537,9 +537,10 @@ impl<'a> ASTLower<'a> {
             value,
         } = expr;
 
-        let value = self.lower_expression(*value);
+        // 求值顺序：object → index → value。
         let object = self.lower_expression(*object);
         let index = self.lower_expression(*index);
+        let value = self.lower_expression(*value);
         self.builder.index_set(object, index, value);
 
         value
@@ -560,9 +561,9 @@ impl<'a> ASTLower<'a> {
             value,
         } = expr;
 
-        let value = self.lower_expression(*value);
-
+        // 求值顺序：object → value。
         let object = self.lower_expression(*object);
+        let value = self.lower_expression(*value);
 
         self.builder.set_property(object, &property, value);
 
@@ -619,12 +620,12 @@ impl<'a> ASTLower<'a> {
             args,
         } = expr;
 
+        // 求值顺序：receiver → 实参从左到右。
+        let object = self.lower_expression(*object);
         let args: Vec<Value> = args
             .into_iter()
             .map(|arg| self.lower_expression(arg))
             .collect();
-
-        let object = self.lower_expression(*object);
 
         // 方法名在语义分析阶段已经校验过（未知方法名是编译错误）。
         //
@@ -683,9 +684,9 @@ impl<'a> ASTLower<'a> {
     fn lower_assign(&mut self, expr: AssignExpression) -> Value {
         let AssignExpression { object, value } = expr;
 
-        let value = self.lower_expression(*value);
-
+        // 求值顺序：目标 → 右值（目标目前只支持标识符，仍统一顺序）。
         let object = self.lower_expression(*object);
+        let value = self.lower_expression(*value);
         self.builder.assign(object, value);
         value
     }
@@ -745,9 +746,9 @@ impl<'a> ASTLower<'a> {
     fn lower_slice(&mut self, expr: SliceExpression) -> Value {
         let SliceExpression { object, range } = expr;
 
-        let range = self.lower_range(range.node);
-
+        // 求值顺序：object → range。
         let object = self.lower_expression(*object);
+        let range = self.lower_range(range.node);
 
         self.builder.make_slice(object, range)
     }

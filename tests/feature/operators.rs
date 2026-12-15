@@ -1,6 +1,8 @@
 //! 运算符特性：算术 / 一元 / 比较 / 逻辑 / 赋值 / 区间 / 切片。
 //!
 //! 关注运算符优先级与短路求值语义。
+use std::sync::{Arc, Mutex};
+
 use evalit::{Environment, Interpreter};
 
 use crate::support::init_logger;
@@ -301,4 +303,71 @@ fn test_make_iterator() {
     let retval = Interpreter::eval(script, env).unwrap().unwrap();
 
     assert_eq!(retval, true);
+}
+
+fn marking_env() -> (Environment, Arc<Mutex<Vec<i64>>>) {
+    let mut env = Environment::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&log);
+    env.define_function("mark", move |value: i64| -> i64 {
+        recorded.lock().unwrap().push(value);
+        value
+    });
+    (env, log)
+}
+
+#[test]
+fn test_complex_expression_evaluation_order() {
+    init_logger();
+
+    let cases = [
+        (
+            r#"
+            fn arr() { mark(1); return [0, 0, 0]; }
+            arr()[mark(2)] = mark(3);
+            return 0;
+            "#,
+            vec![1, 2, 3],
+        ),
+        (
+            r#"
+            fn arr() { mark(1); return [0]; }
+            arr().push(mark(2));
+            return 0;
+            "#,
+            vec![1, 2],
+        ),
+        (
+            r#"
+            struct S { x: int }
+            fn obj() { mark(1); return S { x: 0 }; }
+            obj().x = mark(2);
+            return 0;
+            "#,
+            vec![1, 2],
+        ),
+        (
+            r#"
+            fn arr() { mark(1); return [0, 1, 2]; }
+            arr()[mark(2)..mark(3)];
+            return 0;
+            "#,
+            vec![1, 2, 3],
+        ),
+        (
+            r#"
+            struct S { x: any, y: any }
+            let s = S { x: mark(1), y: mark(2) };
+            return 0;
+            "#,
+            vec![1, 2],
+        ),
+    ];
+
+    for (script, expected) in cases {
+        let (env, log) = marking_env();
+        Interpreter::eval(script, env)
+            .unwrap_or_else(|err| panic!("evaluation order script failed: {err:?}"));
+        assert_eq!(*log.lock().unwrap(), expected, "script: {script}");
+    }
 }
