@@ -1,6 +1,4 @@
-use crate::{RuntimeError, Value};
-
-use super::OperateKind;
+use crate::Value;
 
 /// TupleObject - 运行时元组对象
 #[derive(Debug)]

@@ -14,7 +14,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::gc::{Gc, Heap};
+use super::gc::Gc;
 use super::object::{Object, StringObject};
 use crate::RuntimeError;
 use crate::bytecode::{Constant, OperateKind, Primitive};

@@ -3,10 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use log::{debug, trace};
 
 use super::ir::{ControlFlowGraph, Instruction, Value, instruction::Variable};
-use crate::bytecode::{Bytecode, Opcode, Operand, Primitive, RETURN_REGISTER, Register};
-use crate::runtime::gc::Gc;
-
 use super::regalloc::{Action, RegAlloc};
+use crate::bytecode::{Bytecode, Opcode, Operand, Primitive, RETURN_REGISTER, Register};
 
 type PatchFn = Box<dyn Fn(&mut Codegen)>;
 

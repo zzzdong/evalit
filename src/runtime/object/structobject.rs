@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
+use crate::Value;
 use crate::runtime::Object;
 use crate::runtime::gc::Trace;
-use crate::{RuntimeError, Value};
 
 #[derive(Debug, Clone)]
 pub struct StructObject {

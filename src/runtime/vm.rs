@@ -14,12 +14,10 @@ pub mod native;
 pub mod root;
 pub mod task;
 
-use std::{collections::HashMap, fmt, rc::Rc, sync::Arc, time::Instant};
+use std::{fmt, sync::Arc, time::Instant};
 
 use super::{
-    Enumerator, EnvVariable, Environment, NativeFunctionObject, Null, Object, Range, RuntimeError,
-    UserFunction, Value,
-    environment::DeferredValue,
+    Enumerator, EnvVariable, Environment, Object, Range, RuntimeError, Value,
     gc::{Gc, Heap, Trace},
     object::{ArrayObject, MapObject},
 };

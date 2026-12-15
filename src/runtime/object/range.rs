@@ -1,5 +1,5 @@
 use crate::runtime::Object;
-use crate::runtime::gc::{Gc, Trace};
+use crate::runtime::gc::Trace;
 use crate::{RuntimeError, Value};
 
 /// Range

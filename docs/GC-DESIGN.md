@@ -11,7 +11,7 @@
 | 精确 GC | `Trace` trait 枚举所有强引用，无保守扫描 |
 | 无移动 | 分块 arena，槽地址分配后永不变，`Gc` 可直接解引用 |
 | 低开销 | `Gc<T>` = `Copy` 句柄 (8 字节)，`generation` 编码指针高位 |
-| 安全 | `live_slot` debug 断言 + `try_live_slot` 受控探测，release 不 abort |
+| 安全 | `slot` debug 断言 + `try_slot` 受控探测，release 不 abort |
 | 所有权清晰 | `Heap` 归 `VM` 所有，分配显式 `&mut Heap`，随 VM 析构整片释放 |
 
 ---
@@ -24,9 +24,9 @@
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SlotState {
-    Free = 0,      // 已释放，free list 可复用
-    Unmarked = 1,  // 已分配，本轮未标记
-    Marked = 2,    // 本轮已标记 (可达)
+    Free = 0,   // 已释放，free list 可复用
+    Live = 1,   // 已分配，本轮未标记
+    Marked = 2, // 本轮已标记 (可达)
 }
 
 #[repr(C)]
@@ -44,8 +44,11 @@ pub struct Slot {
 ```rust
 pub struct Gc<T> {
     ptr: NonNull<Slot>,
-    _marker: PhantomData<*const T>, // !Send，单线程前提
+    _marker: PhantomData<*const T>,
 }
+
+// Send：允许把 VM/Value 整体移动到另一个线程（tokio）。
+// 不实现 Sync：RefCell 没有线程同步，禁止跨线程共享 &Gc。
 
 impl<T> Copy for Gc<T> {}
 impl<T> Clone for Gc<T> { fn clone(&self) -> Self { *self } }
@@ -60,9 +63,8 @@ impl<T> Clone for Gc<T> { fn clone(&self) -> Self { *self } }
 
 ```rust
 pub struct Heap {
-    chunks: Vec<Chunk>,
-    free_list: Vec<NonNull<Slot>>,
-    current_chunk: Option<NonNull<Chunk>>,
+    chunks: Vec<Chunk>,                  // 每个 Chunk 自带 Vec<usize> free list
+    worklist: Vec<Gc<Object>>,           // 标记阶段的工作列表
     bytes_allocated: usize,
     next_gc_threshold: usize,
 }
@@ -91,11 +93,11 @@ const CHUNK_BYTES: usize = 64 * 1024; // 按字节非槽数，适应对象大小
 ```rust
 impl Heap {
     pub fn alloc<T>(&mut self, obj: T) -> Gc<T> {
-        // 1. 从 free_list 取或新建 chunk 取槽
-        // 2. generation + 1
-        // 3. 写入对象，state = Unmarked
+        // 1. 从当前 Chunk 的 free_list 取槽，或新建 Chunk
+        // 2. 从槽位当前 generation 递增（复用也递增，不能清零）
+        // 3. 写入对象，state = Live
         // 4. 返回 tag_pointer(slot_ptr, generation)
-        // 5. bytes_allocated += size_of::<Slot>()
+        // 5. bytes_allocated += size_of::<Object>()
         // 6. 超过阈值标记 should_collect
     }
 }
@@ -117,9 +119,10 @@ impl VM {
 
 impl Heap {
     fn collect(&mut self, mut roots: Worklist) {
-        // MARK: 从 roots 广度优先标记，slot.state = Marked
-        // SWEEP: 遍历所有槽，Unmarked -> Free (push free_list)，Marked -> Unmarked
-        // 生成阈值更新：bytes_allocated * 2 (或固定倍数)
+        // MARK: roots.trace 只把句柄推入 worklist；循环弹出时
+        //       Live -> Marked，再展开该对象字段（子引用只入队）。
+        // SWEEP: 遍历所有槽，Live -> Free (push free_list)，Marked -> Live
+        // 生成阈值更新：live_bytes * 2 (最小 1MB)
     }
 }
 ```
@@ -133,7 +136,7 @@ impl Heap {
 ```rust
 impl<T> Gc<T> {
     /// 正常路径：debug 断言保护，release 直接返回槽
-    fn live_slot(&self) -> &Slot {
+    fn slot(&self) -> &Slot {
         let (ptr, handle_gen) = untag_pointer(self.ptr);
         let slot = unsafe { &*ptr.as_ptr() };
         debug_assert!(slot.state.get() != SlotState::Free, "use after free");
@@ -142,7 +145,7 @@ impl<T> Gc<T> {
     }
 
     /// 弱容器/ephemeron 路径：受控返回 Option，不 panic
-    pub(crate) fn try_live_slot(&self) -> Option<&Slot> {
+    pub(crate) fn try_slot(&self) -> Option<&Slot> {
         let (ptr, handle_gen) = untag_pointer(self.ptr);
         let slot = unsafe { &*ptr.as_ptr() };
         if slot.state.get() == SlotState::Free || handle_gen != slot.generation.get() {
@@ -155,9 +158,9 @@ impl<T> Gc<T> {
 
 | 场景 | 使用哪个 | 理由 |
 |------|----------|------|
-| 正常 `borrow`/`borrow_mut` | `live_slot` | 违反契约即 bug，debug 立刻发现 |
-| `WeakMap`/`WeakSet` 遍历 | `try_live_slot` | 陈旧句柄合法存在，静默跳过 |
-| `FinalizationRegistry` 清理 | `try_live_slot` | 对象可能已死 |
+| 正常 `borrow`/`borrow_mut` | `slot` | 违反契约即 bug，debug 立刻发现 |
+| `WeakMap`/`WeakSet` 遍历 | `try_slot` | 陈旧句柄合法存在，静默跳过 |
+| `FinalizationRegistry` 清理 | `try_slot` | 对象可能已死 |
 
 ---
 
@@ -185,14 +188,13 @@ impl Trace for VM {
     }
 }
 
-impl<T> Trace for Gc<T> where T: Trace {
-    fn trace(&self, roots: &mut Worklist) {
-        // 标记自身槽
-        if let Some(slot) = self.try_live_slot() {
-            if slot.state.get() == SlotState::Unmarked {
-                slot.state.set(SlotState::Marked);
-                // 递归标记内部对象
-                (&*slot.cell.borrow()).trace(roots);
+impl Trace for Gc<Object> {
+    /// 只把句柄入队；真正的标记与字段展开在 Heap::collect 的循环里。
+    /// 这样环和共享引用都不会造成递归，也不会重复展开同一对象。
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        if let Some(slot) = self.try_slot() {
+            if slot.state.get() == SlotState::Live {
+                worklist.push(*self);
             }
         }
     }
@@ -225,7 +227,7 @@ pub enum Value {
 ```rust
 // src/runtime/vm.rs
 pub struct State {
-    pub data_stack: [Value; STACK_MAX],  // 直接存 Value (Copy)
+    pub data_stack: Box<[Value]>,        // 直接存 Value (Copy)，放堆上避免 VM 移动时拷贝 ~100KB
     pub registers: [Value; 16],
     pub frames: Vec<Frame>,
     pub rsp: usize, pub rbp: usize, pub pc: usize,
@@ -256,7 +258,7 @@ impl VM {
 |----------|------|
 | `EVALIT_GC_STRESS=1` | 每次分配触发 `collect()`，炸 rooting bug |
 | `EVALIT_GC_STATS=1` | 打印 mark/sweep 耗时、存活对象数、碎片率 |
-| `RUST_BACKTRACE=1` | `live_slot` debug_assert 失败时给完整栈 |
+| `RUST_BACKTRACE=1` | `slot` debug_assert 失败时给完整栈 |
 
 ---
 

@@ -9,27 +9,23 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    marker::PhantomData,
-    rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use crate::{
     RuntimeError, Value,
-    bytecode::{FunctionId, Opcode, OperateKind, Primitive},
+    bytecode::{FunctionId, OperateKind},
     runtime::gc::{Gc, Trace},
     runtime::vm::native::NativeFunctionObject,
 };
 
 mod function;
-mod immd;
 mod null;
 mod range;
 mod structobject;
 mod tuple;
 
-pub use function::{AsyncCallable, AsyncFunction, Callable, Function, UserFunction};
-pub use immd::Immd;
+pub use function::{AsyncCallable, AsyncFunction, Callable, Function};
 pub use null::Null;
 pub use range::Range;
 pub use structobject::StructObject;
@@ -495,29 +491,6 @@ impl Object {
         }
     }
 
-    fn call(&mut self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
-        match self {
-            Object::Function(f) => {
-                // 用户函数调用需要 VM 配合，这里仅作占位
-                Err(RuntimeError::invalid_operation(
-                    OperateKind::Call,
-                    "user function call requires VM",
-                ))
-            }
-            Object::NativeFunction(nf) => {
-                // NativeSpec 调用需要 VM 上下文，此处仅作占位
-                Err(RuntimeError::invalid_operation(
-                    OperateKind::Call,
-                    "native function call requires VM context",
-                ))
-            }
-            _ => Err(RuntimeError::invalid_operation(
-                OperateKind::Call,
-                "not callable",
-            )),
-        }
-    }
-
     pub fn index_get(&self, index: &Value) -> Result<Value, RuntimeError> {
         match self {
             Object::Array(arr) => {
@@ -727,7 +700,7 @@ impl Object {
                 match self {
                     Object::Array(arr) => {
                         let (start, end) = r.get_range(arr.len())?;
-                        let slice = ArrayObject {
+                        let _slice = ArrayObject {
                             elements: arr.elements[start..end].to_vec(),
                         };
                         // TODO: 需要 Heap 分配，暂时返回 null
@@ -758,63 +731,63 @@ impl Object {
         }
     }
 
-    pub fn add(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn add(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Add,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn sub(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn sub(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Subtract,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn mul(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn mul(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Multiply,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn div(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn div(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Divide,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn rem(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn rem(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Remainder,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn equal(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn equal(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Equal,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn compare(&self, other: &Value) -> Result<std::cmp::Ordering, RuntimeError> {
+    pub fn compare(&self, _other: &Value) -> Result<std::cmp::Ordering, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Compare,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn logic_and(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn logic_and(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::LogicAnd,
             format!("lhs: {self:?}"),
         ))
     }
 
-    pub fn logic_or(&self, other: &Value) -> Result<Value, RuntimeError> {
+    pub fn logic_or(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::LogicOr,
             format!("lhs: {self:?}"),

@@ -17,14 +17,10 @@ pub use host::HostObject;
 pub use object::{AsyncCallable, AsyncFunction, Callable, Enumerator, Null, Object, Range};
 #[cfg(feature = "serde")]
 pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
-pub use value::{Value, ValueRef};
+pub use value::Value;
 pub use vm::VM;
 pub use vm::gc;
-pub use vm::gc::{Gc, Heap, Trace};
 pub use vm::native::NativeFunctionObject;
-pub use vm::task::{TaskId, TaskSlot, TaskTable};
-
-pub(crate) use object::{Immd, UserFunction};
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum RuntimeError {

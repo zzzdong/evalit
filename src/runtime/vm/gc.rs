@@ -178,15 +178,6 @@ impl Gc<Object> {
     }
 }
 
-/// 非零包装，用于指针地址操作。
-struct NonZero(usize);
-
-impl NonZero {
-    fn new(addr: usize) -> Option<Self> {
-        if addr == 0 { None } else { Some(Self(addr)) }
-    }
-}
-
 /// Slot 状态机。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotState {
@@ -214,16 +205,8 @@ impl Slot {
         }
     }
 
-    fn is_free(&self) -> bool {
-        self.state.get() == SlotState::Free
-    }
-
     fn is_live(&self) -> bool {
         self.state.get() == SlotState::Live
-    }
-
-    fn is_marked(&self) -> bool {
-        self.state.get() == SlotState::Marked
     }
 }
 
@@ -263,19 +246,6 @@ impl Chunk {
         self.slots[idx] = Slot::new(obj, generation);
         self.allocated += 1;
         Some((NonNull::from(&mut self.slots[idx]), generation))
-    }
-
-    fn deallocate(&mut self, idx: usize) {
-        if self.slots[idx].is_free() {
-            return;
-        }
-        self.slots[idx] = Slot {
-            state: Cell::new(SlotState::Free),
-            generation: Cell::new(self.slots[idx].generation.get().wrapping_add(1)),
-            cell: RefCell::new(Box::new(Object::Ordinary(Default::default()))),
-        };
-        self.free_list.push(idx);
-        self.allocated -= 1;
     }
 
     fn is_full(&self) -> bool {
@@ -413,12 +383,6 @@ impl Trace for Gc<Object> {
             }
         }
     }
-}
-
-/// 哑 Trace 实现，用于空槽位占位。
-struct DummyTrace;
-impl Trace for DummyTrace {
-    fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
 }
 
 /// 为 Option<Gc<Object>> 实现 Trace

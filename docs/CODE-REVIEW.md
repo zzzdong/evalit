@@ -2,7 +2,7 @@
 
 > 日期：2026-12-15
 > 范围：架构设计、编译流水线、IR/SSA、寄存器分配与 codegen、字节码验证器、GC/VM、运行时对象模型、解析器/语义、测试体系与代码组织
-> 状态：审查完成；本文档给出缺陷证据与可直接落地的改造设计，尚未修改源码
+> 状态：审查完成；R-01～R-08 已按工作包修复并提交（见文末“改造实施记录”），R-09 剩余少量 dead code 待清理
 
 ---
 
@@ -957,3 +957,30 @@ cargo test --features serde --all-targets
 | 验证器 CallMethod | `src/compiler/verifier.rs:280-282`（调用写 R0 列表）、`:424-462`（`write_operands`） |
 | 验证器重复入口 | `src/compiler/verifier.rs:165-174`（`dedup` 后检查窗口） |
 | 文档偏差 | `docs/GC-DESIGN.md`（状态机/generation 设计 vs `gc.rs`）；`docs/TODO.md`（Phase 1/2 勾选与实现覆盖）；`AGENTS.md` 环境变量命令未在 `src/` 读取 |
+
+---
+
+## 6. 改造实施记录（2026-12-15）
+
+按“修复一处、提交一次”的顺序实施，所有提交均未 push：
+
+| 提交 | 工作包 | 内容 |
+|------|--------|------|
+| `506b564` | WP-A | GC 迭代标记、generation 保留、`size_of::<Object>()` 统计口径、去掉 `Gc: Sync`，补环/复用/字节测试 |
+| `670d4b2` | WP-B | 函数与结构体字段有序化，结构体字面量按源码顺序求值/发射，跨进程哈希一致 |
+| `0f5f32d` | WP-C | `switch` 编译错误、函数/闭包 `loop_depth` 边界、通用可调用表达式 lowering |
+| `9e946c2` | WP-D | 闭包按值捕获：`MakeFuncObj`/`LoadCapture`/`Frame.closure`，捕获值参与 GC trace |
+| `be900a0` | WP-E | 统一赋值/索引/属性/方法调用/切片求值顺序 |
+| `e3d5f81` | WP-F | 验证器补 `CallMethod` R0、重复入口、常量/symtab/跳转/终止符检查 |
+| `f7bfed8` | WP-G | `Not`/`Neg` 分离；字符串按字符统一；`split`、Map 迭代、`RangeFrom` 无上界；护栏环境变量 |
+| 本批次 | WP-H | 未使用 import/GC 死代码清理；`GC-DESIGN`/`TODO` 与实现同步 |
+
+验证摘要：
+
+- `cargo test --all-targets --no-fail-fast`：全绿；
+- `cargo test --features serde --all-targets`：全绿；
+- `EVALIT_GC_STRESS=1 cargo test --all-targets --no-fail-fast`：全绿；
+- 多函数 + 结构体字面量脚本连续 6 次 `verify --dump | sha256sum` 哈希一致；
+- 闭包捕获脚本连续 4 次 dump 哈希一致。
+
+尚未处理：R-09 中其余历史 dead code（`NaturalLoop`/`DomExt`/`Instructions`、旧 AST 节点等）仍未清零；它们不影响正确性，留作后续清理。

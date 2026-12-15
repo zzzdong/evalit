@@ -158,6 +158,35 @@
 
 ---
 
+## 追加轮次：代码审查修复（2026-12-15）
+
+依据 `docs/CODE-REVIEW.md` 的 R-01～R-09 逐项落地，已按工作包独立提交：
+
+### Phase 5：正确性与语义修复
+- [x] WP-A GC：迭代标记（不再递归展开对象图）、槽位复用保留并递增 generation、
+       统一存活字节统计、去掉不安全的 `Gc: Sync`；补环引用/自引用/槽位复用 UAF/字节统计测试
+- [x] WP-B 确定性：函数表与结构体字段改有序容器，结构体字面量按源码顺序求值/发射；
+       补多函数+结构体确定性用例，跨进程 `verify --dump` 哈希连续一致
+- [x] WP-C panic 边界：`switch` 返回编译错误；函数/闭包边界重置 `loop_depth`；
+       lowering 支持任意可调用表达式；补 `switch`、闭包内 `break`、立即调用闭包用例
+- [x] WP-D 闭包：新增 `MakeFuncObj`/`LoadCapture` 与 `Frame.closure`，创建时按值捕获；
+       `FunctionObject.closure` 参与 GC trace；补基本捕获、按值快照、捕获对象、函数返回闭包测试
+- [x] WP-E 求值顺序：统一 object/index/receiver 先于 value/args，切片先 object 后 range；
+       补带宿主函数记录顺序的回归测试
+- [x] WP-F 验证器：`CallMethod` 写 `R0`、重复入口检查改在 dedup 前、常量/symtab/跳转区间/
+       函数终止符检查；补对应坏字节码单测
+- [x] WP-G 运行时：`Not`/`Neg` 分离；字符串索引/切片/迭代/长度统一按字符；
+       `split` 返回数组；Map 迭代键且顺序确定；`RangeFrom` 无上界；接入
+       `EVALIT_GC_STRESS`/`EVALIT_STEP_LIMIT`/`EVALIT_TIMEOUT_MS`/`EVALIT_MEMORY_MB`
+
+### Phase 6：工程质量
+- [x] 清理未使用 import 与 GC 中的死代码
+- [x] 同步 `docs/GC-DESIGN.md` 与当前 GC 状态机/generation/追踪协议
+- [x] `EVALIT_GC_STRESS=1 cargo test --all-targets --no-fail-fast` 全绿
+- [ ] 剩余 dead code（`NaturalLoop`/`DomExt`/`Instructions`/旧 AST 节点等）与告警清零
+
+---
+
 ## 提交规范
 
 | 阶段 | 提交粒度 | 验收命令 |

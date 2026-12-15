@@ -545,8 +545,8 @@ mod environment {
 
 mod values {
     use crate::bytecode::{Constant, Primitive};
+    use crate::runtime::Value;
     use crate::runtime::gc::Heap;
-    use crate::runtime::{Null, Value};
 
     #[test]
     fn value_replaces_with_null() {
