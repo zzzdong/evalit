@@ -496,11 +496,19 @@ impl Trace for VM {
 - [x] 字节码验证器拦截 5 类坏字节码
 - [x] CLI `evalit verify <file>` 可用（`examples/verify.rs`）
 
-### M3：工程质量达标 (Phase 3 结束)
-- [ ] 三档护栏在 `cargo test` 默认开启
-- [ ] `artifact.jsonl` 产出，比较器集成 CI
-- [ ] README 通过率自动生成，带护栏预算标注
-- [ ] 确定性编译：连续 3 次 `cargo build` 产出字节码完全一致
+### M3：工程质量达标 (Phase 3 接近完成)
+- [x] 三档护栏 step/timeout/memory 检查已接入（环境变量控制）
+- [x] 确定性编译：编译器侧 + 运行时侧 HashMap/HashSet 全量改 BTreeMap/BTreeSet，
+      golden 未回退，`bytecode.rs` symtab Display 里的手动 sort 可去掉（BTreeMap 迭代有序）
+- [x] artifact.jsonl + 基线 + 比较器：`tools/run-tests.ps1` 内置 cargo test 输出解析，
+      `tools/compare_artifacts.py` 可跑，`docs/test-baseline.jsonl` 已生成（309 全通过）
+- [x] README 通过率标记 `<!-- doc-numbers -->` 已更新为 100.00%
+- [x] CI 集成：`.github/workflows/rust.yml` 已升级——env 级设置护栏预算、
+      `EVALIT_ARTIFACT=1 bash tools/run-tests.sh all,lib` 一次性跑全量、
+      compare_artifacts.py 做逐 test ID 基线检查（非零退出 = CI 失败）、
+      增加 `cargo clippy --lib --tests`（0 warnings）
+- [ ] ~~`BudgetAllocator` 全局分配器~~（按需延期，当前 `heap.bytes_allocated()` 已足够）
+- [ ] 单测/集成测默认开启护栏（库内不显式强制，CI 通过 env var 设置）
 
 ### M4：生产就绪 (Phase 4 持续)
 - [ ] 文档同步：`ARCHITECTURE.md`、`GC-DESIGN.md` 反映实现

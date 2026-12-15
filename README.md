@@ -174,6 +174,6 @@ fn fib(n) {
 ```
 
 <!-- doc-numbers -->
-**50.00%**（passed / 执行 2；跳过 0； 基线，护栏预算：步数 10000 / 墙钟 5000ms / 内存 128MB）
+**100.00%**（passed 309 / 执行 309；跳过 0；2026-12-15 基线，护栏预算：步数 EVALIT_STEP_LIMIT / 墙钟 EVALIT_TIMEOUT_MS / 内存 EVALIT_MEMORY_MB）
 <!-- /doc-numbers -->
 

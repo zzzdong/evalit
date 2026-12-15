@@ -8,6 +8,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI 默认开启三档护栏，确保无限循环 / OOM / 超时在改动后立即暴露。
+  # 预算值足够覆盖正常测试，遇到极端用例再调大。
+  EVALIT_STEP_LIMIT: "2000000"
+  EVALIT_TIMEOUT_MS: "60000"
+  EVALIT_MEMORY_MB: "256"
+  # 让 cargo test 输出逐用例结果，便于 tools/run-tests.sh 解析。
+  # （cargo 默认就是这个格式，这里显式声明避免未来版本变更）
 
 jobs:
   build:
@@ -19,30 +26,21 @@ jobs:
     - name: Build
       run: cargo build
 
-    # 第一层：冒烟测试。秒级，作为改动后的第一道关卡。
-    - name: Smoke tests
-      run: cargo test --test smoke
+    - name: Clippy (lib + tests)
+      run: cargo clippy --lib --tests
 
-    # 第二层：按组件分层运行，任一组件失败立刻停下，
-    # 避免在已经失败的基础上继续消耗 CI 时间。
-    - name: Feature tests
-      run: cargo test --test feature
+    # 用 run-tests.sh 一次性跑全部组件，
+    # 内置 cargo test 输出解析 → artifact.jsonl。
+    - name: All component tests + artifact
+      run: EVALIT_ARTIFACT=1 bash tools/run-tests.sh all,lib
 
-    - name: System tests
-      run: cargo test --test system
+    # 基线比较器：非零退出码意味着有回退，CI 失败。
+    - name: Compare against baseline
+      run: python tools/compare_artifacts.py docs/test-baseline.jsonl artifact.jsonl
 
-    - name: Correctness tests
-      run: cargo test --test correctness
-
-    - name: Regression tests
-      run: cargo test --test regression
-
-    - name: Performance tests
-      run: cargo test --test performance
-
-    # 第三层：crate 内单元测试。
-    - name: Unit tests
-      run: cargo test --lib
+    # golden 快照必须与当前编译产物一致。
+    - name: Bytecode golden
+      run: cargo test --test regression bytecode_golden
 
     # serde feature：Rust 数据 struct ↔ 脚本值的双向桥接。
     - name: Serde feature tests
