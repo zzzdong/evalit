@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::bytecode::{Module, Opcode, Operand, RETURN_REGISTER, Register};
+use crate::bytecode::{FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register};
 use crate::runtime::vm::STACK_MAX;
 
 /// 字节码验证错误。
@@ -51,6 +51,10 @@ pub enum VerifyError {
     DuplicateFunctionEntry { entry: usize },
     /// 操作数类型不符合该指令的要求。
     UnsupportedOperand { pc: usize, operand: Operand },
+    /// 常量池下标越界。
+    InvalidConstantIndex { pc: usize, index: isize, len: usize },
+    /// 调用了符号表中不存在的函数 id。
+    UnknownFunction { pc: usize, function: u32 },
     /// phi 实参个数与目标块参数个数不一致。
     PhiArgumentMismatch {
         function: usize,
@@ -97,6 +101,15 @@ impl fmt::Display for VerifyError {
             }
             VerifyError::UnsupportedOperand { pc, operand } => {
                 write!(f, "pc {pc}: unsupported operand {operand}")
+            }
+            VerifyError::InvalidConstantIndex { pc, index, len } => {
+                write!(
+                    f,
+                    "pc {pc}: constant index {index} is outside the pool (len {len})"
+                )
+            }
+            VerifyError::UnknownFunction { pc, function } => {
+                write!(f, "pc {pc}: function {function} is not in the symbol table")
             }
             VerifyError::PhiArgumentMismatch {
                 function,
@@ -163,15 +176,13 @@ impl<'a> Verifier<'a> {
             entries.push(*entry);
         }
         entries.sort_unstable();
-        entries.dedup();
-        if entries.len() != self.module.symtab.len() + 1 {
-            // 有两个函数共用入口（或函数入口与主程序入口重合）。
-            for window in entries.windows(2) {
-                if window[0] == window[1] {
-                    return Err(VerifyError::DuplicateFunctionEntry { entry: window[0] });
-                }
+        // 必须在去重前检查重复：dedup 后相邻相等项永远不存在。
+        for window in entries.windows(2) {
+            if window[0] == window[1] {
+                return Err(VerifyError::DuplicateFunctionEntry { entry: window[0] });
             }
         }
+        debug_assert_eq!(entries.len(), self.module.symtab.len() + 1);
         self.entries = entries.clone();
 
         // 函数区间：主程序 [0, 第一个函数入口)，其余 [入口, 下一个入口)。
@@ -189,6 +200,7 @@ impl<'a> Verifier<'a> {
                     if target < 0 || target >= len as isize {
                         return Err(VerifyError::JumpTargetOutOfBounds { pc, target, len });
                     }
+                    self.ensure_target_in_range(pc, target as usize)?;
                     self.targets.insert(target as usize);
                 }
                 Opcode::BrIf => {
@@ -198,6 +210,7 @@ impl<'a> Verifier<'a> {
                         if target < 0 || target >= len as isize {
                             return Err(VerifyError::JumpTargetOutOfBounds { pc, target, len });
                         }
+                        self.ensure_target_in_range(pc, target as usize)?;
                         self.targets.insert(target as usize);
                     }
                 }
@@ -205,6 +218,75 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        Ok(())
+    }
+
+    /// 检查常量下标、函数符号、方法键等“立即数语义”。
+    fn check_operand_bounds(
+        &self,
+        pc: usize,
+        opcode: Opcode,
+        operands: &[Operand; 3],
+    ) -> VerifyResult {
+        let check_constant = |operand| -> VerifyResult {
+            let index = expect_immd(pc, operand)?;
+            if index < 0 || index as usize >= self.module.constants.len() {
+                return Err(VerifyError::InvalidConstantIndex {
+                    pc,
+                    index,
+                    len: self.module.constants.len(),
+                });
+            }
+            Ok(())
+        };
+
+        match opcode {
+            Opcode::LoadConst | Opcode::LoadEnv => check_constant(operands[1])?,
+            // PropGet: dst, object, prop_const；PropSet / MakeStructField 的
+            // 常量在 operands[1]，operands[2] 是值寄存器。
+            Opcode::PropGet => check_constant(operands[2])?,
+            Opcode::PropSet | Opcode::MakeStructField => check_constant(operands[1])?,
+            Opcode::CallMethod => {
+                let key = expect_immd(pc, operands[1])?;
+                if key < 0 {
+                    // 负数编码宿主方法常量下标的补码。
+                    check_constant(Operand::new_immd(-(key + 1)))?;
+                }
+                // 非负键是内建方法 id，由 VM 按表长度检查；这里只保证它是立即数。
+            }
+            Opcode::Call => {
+                let function = expect_immd(pc, operands[0])? as u32;
+                if !self.module.symtab.contains_key(&FunctionId::new(function)) {
+                    return Err(VerifyError::UnknownFunction { pc, function });
+                }
+            }
+            Opcode::CallEx => {
+                if let Operand::Symbol(function) = operands[0] {
+                    if !self.module.symtab.contains_key(&FunctionId::new(function)) {
+                        return Err(VerifyError::UnknownFunction { pc, function });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 跳转不能跨越函数区间：块属于单个 CFG，函数之间没有 fallthrough。
+    fn ensure_target_in_range(&self, pc: usize, target: usize) -> VerifyResult {
+        if let Some(&(start, end)) = self
+            .ranges
+            .iter()
+            .find(|(start, end)| pc >= *start && pc < *end)
+        {
+            if target < start || target >= end {
+                return Err(VerifyError::JumpTargetOutOfBounds {
+                    pc,
+                    target: target as isize,
+                    len: self.module.instructions.len(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -217,7 +299,14 @@ impl<'a> Verifier<'a> {
             }
             let last_pc = end - 1;
             let opcode = self.module.instructions[last_pc].opcode;
-            if !matches!(opcode, Opcode::Ret | Opcode::Halt) {
+            let valid = if index == 0 {
+                // 主程序可以自然 Halt，也可以被顶层 return 提前 Ret。
+                matches!(opcode, Opcode::Ret | Opcode::Halt)
+            } else {
+                // 被调函数必须用 Ret 返回调用方；Halt 会终止整个 VM。
+                matches!(opcode, Opcode::Ret)
+            };
+            if !valid {
                 return Err(VerifyError::MissingTerminator {
                     function: index,
                     last_pc,
@@ -260,6 +349,8 @@ impl<'a> Verifier<'a> {
             let inst = self.module.instructions[pc];
             let opcode = inst.opcode;
 
+            self.check_operand_bounds(pc, opcode, &inst.operands)?;
+
             // 读寄存器：必须已经写过。
             for operand in read_operands(opcode, &inst.operands) {
                 if let Operand::Register(reg) = operand
@@ -277,7 +368,10 @@ impl<'a> Verifier<'a> {
                 }
             }
             // 调用约定：被调函数把返回值写进 R0。
-            if matches!(opcode, Opcode::Call | Opcode::CallEx | Opcode::CallNative) {
+            if matches!(
+                opcode,
+                Opcode::Call | Opcode::CallEx | Opcode::CallNative | Opcode::CallMethod
+            ) {
                 next_written.insert(RETURN_REGISTER);
             }
 
@@ -542,14 +636,14 @@ fn check_phi_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytecode::{Bytecode, Primitive};
+    use crate::bytecode::{Bytecode, Constant, Primitive};
     use std::collections::HashMap;
 
     /// 构造一个只有主程序的模块。
     fn module(instructions: Vec<Bytecode>) -> Module {
         Module {
             name: None,
-            constants: vec![],
+            constants: vec![Constant::from("dummy")],
             symtab: HashMap::new(),
             instructions,
             debug_instructions: Default::default(),
@@ -564,7 +658,7 @@ mod tests {
         }
         Module {
             name: None,
-            constants: vec![],
+            constants: vec![Constant::from("dummy")],
             symtab,
             instructions,
             debug_instructions: Default::default(),
@@ -771,12 +865,124 @@ mod tests {
     #[test]
     fn a_call_writes_the_return_register() {
         // 调用之后 R0 由被调函数写入，调用方紧接着读 R0 是合法的。
+        let module = module_with_functions(
+            vec![
+                Bytecode::single(Opcode::Call, Operand::Immd(0)),
+                Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R0)),
+                Bytecode::empty(Opcode::Ret),
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::empty(Opcode::Ret),
+            ],
+            &[(0, 3)],
+        );
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    #[test]
+    fn a_call_method_writes_the_return_register() {
+        // CallMethod 不经过 Call/CallEx 的 ABI 分支，但同样写 R0。
         let module = module(vec![
-            Bytecode::single(Opcode::Call, Operand::Immd(0)),
-            Bytecode::double(Opcode::Mov, reg(Register::R1), reg(Register::R0)),
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R1),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::triple(
+                Opcode::CallMethod,
+                reg(Register::R1),
+                Operand::Immd(0),
+                Operand::Immd(0),
+            ),
+            Bytecode::double(Opcode::Mov, reg(Register::R0), reg(Register::R0)),
             Bytecode::empty(Opcode::Ret),
         ]);
         assert_eq!(verify(&module), Ok(()));
+    }
+
+    #[test]
+    fn duplicate_function_entries_are_rejected() {
+        let module = module_with_functions(
+            vec![
+                Bytecode::empty(Opcode::Halt),
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::empty(Opcode::Ret),
+            ],
+            &[(0, 1), (1, 1)],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::DuplicateFunctionEntry { entry: 1 }
+        ));
+    }
+
+    #[test]
+    fn invalid_constant_indices_are_rejected() {
+        let module = module(vec![
+            Bytecode::triple(
+                Opcode::LoadConst,
+                reg(Register::R1),
+                Operand::Immd(99),
+                Operand::Immd(0),
+            ),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidConstantIndex { index: 99, .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_function_ids_are_rejected() {
+        let module = module(vec![
+            Bytecode::single(Opcode::Call, Operand::Immd(7)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::UnknownFunction { function: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn a_function_cannot_end_with_halt() {
+        let module = module_with_functions(
+            vec![Bytecode::empty(Opcode::Halt), Bytecode::empty(Opcode::Halt)],
+            &[(0, 1)],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::MissingTerminator { function: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_jump_cannot_cross_a_function_boundary() {
+        let module = module_with_functions(
+            vec![
+                Bytecode::single(Opcode::Jump, Operand::Immd(2)),
+                Bytecode::empty(Opcode::Halt),
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::empty(Opcode::Ret),
+            ],
+            &[(0, 1)],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::JumpTargetOutOfBounds { pc: 0, .. }
+        ));
     }
 
     // --- 第 4 类：phi 参数 ---
