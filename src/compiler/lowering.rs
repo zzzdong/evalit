@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::ast::syntax::*;
 use super::typing::{TypeContext, TypeDef};
@@ -460,12 +460,20 @@ impl<'a> ASTLower<'a> {
     fn lower_struct_expr(&mut self, expr: StructExpression) -> Value {
         let StructExpression { name, fields } = expr;
 
-        let mut field_map = fields
-            .into_iter()
-            .map(|StructExprField { name, value }| {
-                (name.node().clone(), self.lower_expression(value))
-            })
-            .collect::<HashMap<_, _>>();
+        // 显式字段按源码顺序求值；顺序决定常量池下标与 MakeStructField 发射顺序。
+        // 语义层已经拒绝重复字段，这里的位置表只是防御性保证产物仍然确定。
+        let mut ordered: Vec<(String, Value)> = Vec::new();
+        let mut positions: BTreeMap<String, usize> = BTreeMap::new();
+        for StructExprField { name, value } in fields {
+            let name = name.node().clone();
+            let value = self.lower_expression(value);
+            if let Some(&index) = positions.get(&name) {
+                ordered[index].1 = value;
+            } else {
+                positions.insert(name.clone(), ordered.len());
+                ordered.push((name, value));
+            }
+        }
 
         let decl = self
             .type_cx
@@ -476,19 +484,20 @@ impl<'a> ASTLower<'a> {
             ..
         }) = decl
         {
-            for name in decl_fields.keys() {
-                if !field_map.contains_key(name) {
-                    field_map.insert(name.clone(), Value::Primitive(Primitive::Null));
+            for field in decl_fields.keys() {
+                if !positions.contains_key(field) {
+                    positions.insert(field.clone(), ordered.len());
+                    ordered.push((field.clone(), Value::Primitive(Primitive::Null)));
                 }
             }
         }
 
-        let field_map = field_map
+        let fields = ordered
             .into_iter()
             .map(|(name, value)| (self.builder.make_constant(name.into()), value))
             .collect();
 
-        self.builder.make_struct(field_map)
+        self.builder.make_struct(fields)
     }
 
     fn lower_call_method(&mut self, expr: CallMethodExpression) -> Value {

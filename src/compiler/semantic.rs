@@ -530,7 +530,15 @@ impl<'a> SemanticAnalyzer<'a> {
         if self.type_cx.get_type_def(expr.name.node()).is_none() {
             return Err(ErrKind::UndefinedType(expr.name.node().clone()).into());
         }
+        let mut seen = std::collections::BTreeSet::new();
         for field in &expr.fields {
+            // 重复字段此前在 lowering 的 HashMap 收集阶段被静默覆盖；
+            // 这里显式报编译错误，避免副作用表达式被求值后结果却丢失。
+            if !seen.insert(field.name.node()) {
+                return Err(
+                    ErrKind::Unsupported("duplicate struct field").with_span(field.name.span())
+                );
+            }
             self.analyze_expression(&field.value)?;
         }
         Ok(())

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::bytecode::Constant;
 use crate::bytecode::FunctionId;
 use crate::bytecode::Opcode;
@@ -279,7 +277,8 @@ pub trait InstBuilder {
         dst
     }
 
-    fn make_struct(&mut self, fields: HashMap<Value, Value>) -> Value {
+    /// `fields` 必须有序：发射顺序决定常量池下标和 `MakeStructField` 顺序。
+    fn make_struct(&mut self, fields: Vec<(Value, Value)>) -> Value {
         let object = self.alloc();
         self.emit(Instruction::MakeStruct { dst: object });
 

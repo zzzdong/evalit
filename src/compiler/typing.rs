@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{Environment, compiler::symbol::SymbolTable};
 
@@ -111,7 +111,7 @@ pub struct EnumDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
     pub name: String,
-    pub fields: HashMap<String, Type>,
+    pub fields: BTreeMap<String, Type>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +119,8 @@ pub struct TypeContext {
     type_defs: HashMap<TypeId, TypeDef>,
     name_to_id: HashMap<String, TypeId>,
 
-    functions: HashMap<String, Box<FunctionDef>>,
+    // 迭代顺序会影响函数声明顺序、FunctionId 与指令布局，必须有序。
+    functions: BTreeMap<String, Box<FunctionDef>>,
 
     next_id: usize,
 }
@@ -129,7 +130,7 @@ impl TypeContext {
         Self {
             type_defs: HashMap::new(),
             name_to_id: HashMap::new(),
-            functions: HashMap::new(),
+            functions: BTreeMap::new(),
             next_id: 0,
         }
     }
@@ -180,7 +181,7 @@ impl TypeContext {
                         name.clone(),
                         TypeDef::Struct(StructDef {
                             name: name.clone(),
-                            fields: HashMap::new(),
+                            fields: BTreeMap::new(),
                         }),
                     )
                     .map_err(|err| err.with_span(stmt.span))?;
@@ -256,7 +257,7 @@ impl TypeContext {
 
         let type_id = self.name_to_id.get(name).unwrap();
 
-        let fields: HashMap<String, Type> = fields
+        let fields: BTreeMap<String, Type> = fields
             .iter()
             .map(|field| {
                 self.resolve_type(&field.ty)

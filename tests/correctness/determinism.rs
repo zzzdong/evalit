@@ -9,10 +9,30 @@ use crate::support::{compile_script, run_module};
 
 use super::invariants::STRUCTURE_CASES;
 
+/// 多函数 + 结构体字面量：覆盖此前由 HashMap 迭代顺序决定的两个顺序源。
+const MULTI_FUNCTION_STRUCT_CASE: &str = r#"
+struct Point {
+    x: int,
+    y: int,
+    z: int,
+}
+fn alpha(a: int) -> int { return a + 1; }
+fn beta(a: int) -> int { return a + 2; }
+let p = Point {
+    y: beta(2),
+    x: alpha(1),
+};
+return p.x + p.y;
+"#;
+
 /// 同一份源码重复编译，必须得到逐字节一致的模块。
 #[test]
 fn repeated_compilation_is_byte_for_byte_identical() {
-    for script in STRUCTURE_CASES {
+    for script in STRUCTURE_CASES
+        .iter()
+        .copied()
+        .chain([MULTI_FUNCTION_STRUCT_CASE])
+    {
         let baseline = format!("{}", compile_script(script));
         for _ in 0..20 {
             assert_eq!(
