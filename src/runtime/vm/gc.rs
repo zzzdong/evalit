@@ -43,10 +43,10 @@ impl<T: ?Sized> Copy for Gc<T> {}
 /// 线程上完成，届时需要把结果 `Value` 送回持有堆的那一侧。
 unsafe impl<T: ?Sized> Send for Gc<T> {}
 
-/// `Gc<T>` 不能被多个线程同时引用：它只是裸指针，别名访问没有同步保证。
-// SAFETY: `Gc` 不提供任何需要跨线程共享的可变访问路径；可变访问必须经由
-// `&mut Heap` 或 `RefCell`，二者都不是 `Sync`。
-unsafe impl<T: ?Sized> Sync for Gc<T> {}
+// `Gc<T>` 故意不实现 `Sync`：它只是裸指针，`borrow`/`borrow_mut` 通过
+// `RefCell` 访问槽位，而 `RefCell` 没有线程同步。VM 只需要把句柄（以及
+// 持有它的 `Value`）跨线程**移动**，`Send` 已经足够；若未来要跨线程共享，
+// 必须通过 `Arc<Mutex<..>>` 等显式同步封装，而不是让裸句柄变成 `Sync`。
 
 impl<T: ?Sized> Clone for Gc<T> {
     fn clone(&self) -> Self {
@@ -204,10 +204,12 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(obj: Object) -> Self {
+    /// 用指定 generation 初始化槽位。generation 必须由分配方从旧槽位递增得到，
+    /// 不能在复用时清零，否则陈旧 `Gc` 会与重新分配的槽位混淆。
+    fn new(obj: Object, generation: u16) -> Self {
         Self {
             state: Cell::new(SlotState::Live),
-            generation: Cell::new(0),
+            generation: Cell::new(generation),
             cell: RefCell::new(Box::new(obj)),
         }
     }
@@ -253,11 +255,14 @@ impl Chunk {
         }
     }
 
-    fn allocate(&mut self, obj: Object) -> Option<NonNull<Slot>> {
+    /// 分配槽位并返回 `(槽指针, 本次 generation)`。
+    /// 每次分配（含复用）都递增 generation，使旧句柄在复用后仍然可识别。
+    fn allocate(&mut self, obj: Object) -> Option<(NonNull<Slot>, u16)> {
         let idx = self.free_list.pop()?;
-        self.slots[idx] = Slot::new(obj);
+        let generation = self.slots[idx].generation.get().wrapping_add(1);
+        self.slots[idx] = Slot::new(obj, generation);
         self.allocated += 1;
-        Some(NonNull::from(&mut self.slots[idx]))
+        Some((NonNull::from(&mut self.slots[idx]), generation))
     }
 
     fn deallocate(&mut self, idx: usize) {
@@ -317,21 +322,21 @@ impl Heap {
     /// 分配新对象，返回 Gc 句柄。
     pub fn alloc(&mut self, obj: Object) -> Gc<Object> {
         let chunk_idx = self.chunks.iter().position(|c| !c.is_full());
-        let ptr = match chunk_idx {
+        let (ptr, generation) = match chunk_idx {
             Some(idx) => {
                 let chunk = &mut self.chunks[idx];
                 chunk.allocate(obj).expect("chunk has space")
             }
             None => {
                 let mut chunk = Chunk::new();
-                let ptr = chunk.allocate(obj).expect("new chunk must have space");
+                let allocated = chunk.allocate(obj).expect("new chunk must have space");
                 self.chunks.push(chunk);
-                ptr
+                allocated
             }
         };
         self.bytes_allocated += mem::size_of::<Object>();
         Gc {
-            ptr: Gc::<Object>::tag_pointer(ptr, 0),
+            ptr: Gc::<Object>::tag_pointer(ptr, generation),
             _marker: PhantomData,
         }
     }
@@ -352,12 +357,15 @@ impl Heap {
         self.worklist.clear();
         roots.trace(&mut self.worklist);
 
+        // `Trace for Gc` 只负责入队；这里弹出一个就标记一个，再展开它的字段。
+        // 这样环和共享引用都不会造成递归，也不会把尚未标记的节点重复展开。
         while let Some(gc) = self.worklist.pop() {
             if let Some(slot) = gc.try_slot() {
                 if slot.is_live() {
                     slot.state.set(SlotState::Marked);
-                    // 递归标记内部引用
-                    gc.slot().cell.borrow().trace(&mut self.worklist);
+                    // 此处只借用当前对象的 cell；子引用只会被推入 worklist，
+                    // 不会在这里借它们的 cell，因此不存在嵌套借用冲突。
+                    slot.cell.borrow().trace(&mut self.worklist);
                 }
             }
         }
@@ -369,7 +377,7 @@ impl Heap {
                 match slot.state.get() {
                     SlotState::Marked => {
                         slot.state.set(SlotState::Live);
-                        live_bytes += mem::size_of_val(&*slot.cell.borrow());
+                        live_bytes += mem::size_of::<Object>();
                     }
                     SlotState::Live => {
                         // 未被标记：释放
@@ -396,12 +404,12 @@ pub trait Trace {
 }
 
 impl Trace for Gc<Object> {
+    /// 只把句柄放进 worklist，绝不在这里递归访问其他对象。
+    /// 真正的字段展开由 `Heap::collect` 在标记该句柄时完成。
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         if let Some(slot) = self.try_slot() {
             if slot.is_live() {
                 worklist.push(*self);
-                // 递归追踪对象内部的 Gc 引用
-                slot.cell.borrow().trace(worklist);
             }
         }
     }
@@ -457,16 +465,38 @@ mod tests {
     use super::*;
     use crate::runtime::{Object, Value};
 
+    struct EmptyRoots;
+    impl Trace for EmptyRoots {
+        fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
+    }
+
+    struct Roots {
+        root: Gc<Object>,
+    }
+    impl Trace for Roots {
+        fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+            self.root.trace(worklist);
+        }
+    }
+
+    fn new_array(heap: &mut Heap) -> Gc<Object> {
+        heap.alloc(Object::Array(Default::default()))
+    }
+
+    fn push_array_item(array: Gc<Object>, value: Value) {
+        let mut borrowed = array.borrow_mut();
+        let Object::Array(items) = &mut *borrowed else {
+            panic!("expected array object");
+        };
+        items.push(value);
+    }
+
     #[test]
     fn gc_basic_alloc_and_collect() {
         let mut heap = Heap::new();
         let obj = heap.alloc(Object::Ordinary(Default::default()));
 
         // 手动触发 GC（模拟根为空）
-        struct EmptyRoots;
-        impl Trace for EmptyRoots {
-            fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
-        }
         heap.collect(&mut EmptyRoots);
         // 对象无根引用，应被回收
         assert!(obj.try_slot().is_none());
@@ -475,20 +505,61 @@ mod tests {
     #[test]
     fn gc_keeps_reachable() {
         let mut heap = Heap::new();
-        let child = heap.alloc(Object::Array(Default::default()));
-        let parent = heap.alloc(Object::Array(Default::default()));
+        let child = new_array(&mut heap);
+        let parent = new_array(&mut heap);
+        push_array_item(parent, Value::Object(child));
 
-        struct Roots {
-            root: Gc<Object>,
-        }
-        impl Trace for Roots {
-            fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
-                self.root.trace(worklist);
-            }
-        }
         heap.collect(&mut Roots { root: parent });
-        // parent 可达，child 也应存活（如果 parent 持有 child 的引用）
+        // parent 可达，child 由 parent 持有，也必须存活。
         assert!(parent.try_slot().is_some());
+        assert!(child.try_slot().is_some());
         assert_eq!(parent.borrow().type_name(), "array");
+    }
+
+    #[test]
+    fn gc_marks_cycles_without_recursing() {
+        let mut heap = Heap::new();
+        let a = new_array(&mut heap);
+        let b = new_array(&mut heap);
+        push_array_item(a, Value::Object(b));
+        push_array_item(b, Value::Object(a));
+
+        // 从 a 出发的两个对象构成环；标记必须终止且两个对象都存活。
+        heap.collect(&mut Roots { root: a });
+        assert!(a.try_slot().is_some());
+        assert!(b.try_slot().is_some());
+
+        // 没有根时整个环都必须被回收。
+        heap.collect(&mut EmptyRoots);
+        assert!(a.try_slot().is_none());
+        assert!(b.try_slot().is_none());
+    }
+
+    #[test]
+    fn gc_reused_slot_invalidates_stale_handle() {
+        let mut heap = Heap::new();
+        let stale = heap.alloc(Object::Ordinary(Default::default()));
+
+        heap.collect(&mut EmptyRoots);
+        assert!(stale.try_slot().is_none());
+
+        let fresh = heap.alloc(Object::Ordinary(Default::default()));
+        // 回收后的槽位被复用；generation 必须已经变化，旧句柄不得重新生效。
+        assert!(Gc::ptr_eq(&stale, &fresh));
+        assert!(fresh.try_slot().is_some());
+        assert!(stale.try_slot().is_none());
+    }
+
+    #[test]
+    fn gc_bytes_accounting_is_consistent() {
+        let mut heap = Heap::new();
+        let obj = heap.alloc(Object::Ordinary(Default::default()));
+        assert_eq!(heap.bytes_allocated(), mem::size_of::<Object>());
+
+        heap.collect(&mut Roots { root: obj });
+        assert_eq!(heap.bytes_allocated(), mem::size_of::<Object>());
+
+        heap.collect(&mut EmptyRoots);
+        assert_eq!(heap.bytes_allocated(), 0);
     }
 }

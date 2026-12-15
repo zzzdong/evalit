@@ -877,7 +877,7 @@ mod tests {
             panic!("expected Array");
         }
 
-        // 调用 gc.trace 会将 gc 本身压入 worklist（因为它是 live 的）
+        // Gc::trace 只负责把句柄放入 worklist；字段展开由 Heap::collect 完成。
         let mut worklist = Vec::new();
         gc.trace(&mut worklist);
         assert_eq!(worklist.len(), 1);
@@ -889,13 +889,14 @@ mod tests {
             arr.push(Value::Object(inner_gc));
         }
 
-        // 再次 trace，现在应该有 2 个 Gc（外层和内层数组）
+        // Gc::trace 仍然只入队外层；展开外层对象后才会看到内层引用。
         let mut worklist = Vec::new();
         gc.trace(&mut worklist);
+        assert_eq!(worklist.len(), 1);
+        gc.borrow().trace(&mut worklist);
         assert!(
-            worklist.len() >= 2,
-            "expected at least 2, got {}",
-            worklist.len()
+            worklist.contains(&inner_gc),
+            "expanded object must enqueue its nested Gc"
         );
     }
 }

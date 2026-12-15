@@ -54,7 +54,6 @@ impl Value {
     pub fn from_constant(constant: &Constant, _heap: &mut super::gc::Heap) -> Self {
         match constant {
             Constant::String(s) => Value::String(Arc::from(s.as_str())),
-            Constant::Object(_) => Value::Null, // 未来扩展：Constant::Object(obj) => Value::Object(*obj),
         }
     }
 

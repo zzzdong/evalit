@@ -5,9 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use crate::runtime::Object;
-use crate::runtime::gc::Gc;
-
 pub const MIN_REQUIRED_REGISTER: usize = 3;
 
 /// 编译产物。
@@ -564,7 +561,6 @@ impl From<char> for Primitive {
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Hash)]
 pub enum Constant {
     String(Arc<String>),
-    Object(Gc<Object>),
 }
 
 impl From<&str> for Constant {
@@ -583,7 +579,6 @@ impl fmt::Display for Constant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Constant::String(s) => write!(f, "\"{s}\""),
-            Constant::Object(obj) => write!(f, "Object({obj})"),
         }
     }
 }

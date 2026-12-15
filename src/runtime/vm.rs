@@ -615,9 +615,6 @@ impl VM {
                             return Err(RuntimeError::internal("undefined variable"));
                         }
                     },
-                    Constant::Object(_) => {
-                        return Err(RuntimeError::internal("constant is not a string"));
-                    }
                 };
             }
 
@@ -872,7 +869,6 @@ impl VM {
         let name = &self.program.constants[const_id as usize];
         match name {
             Constant::String(name) => Ok(Arc::from(name.as_str())),
-            Constant::Object(_) => Err(RuntimeError::internal("constant is not a string")),
         }
     }
 
