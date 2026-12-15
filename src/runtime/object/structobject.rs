@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::Value;
 use crate::runtime::Object;
@@ -6,13 +6,13 @@ use crate::runtime::gc::Trace;
 
 #[derive(Debug, Clone)]
 pub struct StructObject {
-    fields: HashMap<String, Value>,
+    fields: BTreeMap<String, Value>,
 }
 
 impl StructObject {
     pub fn new() -> Self {
         Self {
-            fields: HashMap::new(),
+            fields: BTreeMap::new(),
         }
     }
 

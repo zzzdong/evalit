@@ -14,7 +14,7 @@ mod verifier;
 #[path = "unit_tests.rs"]
 mod unit_tests;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ir::IrUnit;
@@ -232,7 +232,7 @@ impl Compiler {
         let mut instructions = insts.to_vec();
         let mut debug_instructions = codegen.debug_insts().clone();
 
-        let mut symtab = HashMap::new();
+        let mut symtab = BTreeMap::new();
         // relocate symbol table
         let mut offset = instructions.len();
         for mut func in unit.functions.into_iter() {

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
@@ -11,12 +11,6 @@ use petgraph::{
 };
 
 use super::instruction::*;
-
-#[derive(Debug, Clone)]
-pub(crate) struct NaturalLoop {
-    pub(crate) header: BlockId,
-    pub(crate) blocks: Vec<BlockId>,
-}
 
 #[derive(Debug, Clone)]
 pub struct Block {
@@ -482,7 +476,7 @@ impl ControlFlowGraph {
 
         // 标准的逆后序遍历
         let mut rpo = Vec::new();
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = BTreeSet::new();
         let mut stack = vec![(entry_node, false)];
 
         while let Some((node, processed)) = stack.pop() {
@@ -530,7 +524,7 @@ impl ControlFlowGraph {
     /// 检测循环并重新排序
     fn reorder_for_loops(&self, rpo: Vec<NodeIndex>) -> Vec<BlockId> {
         let mut result = Vec::new();
-        let mut processed = std::collections::HashSet::new();
+        let mut processed = BTreeSet::new();
 
         for &node in &rpo {
             if processed.contains(&node) {
@@ -542,7 +536,7 @@ impl ControlFlowGraph {
             // 检查是否有后向边（循环）
             let mut worklist = vec![node];
             let mut loop_blocks = Vec::new();
-            let mut loop_visited = std::collections::HashSet::new();
+            let mut loop_visited = BTreeSet::new();
 
             while let Some(current) = worklist.pop() {
                 if !loop_visited.insert(current) {
@@ -596,7 +590,7 @@ impl ControlFlowGraph {
         sccs.reverse();
 
         // 2. 构建 SCC 集合（用于快速查找）
-        let scc_sets: Vec<HashSet<BlockId>> = sccs
+        let scc_sets: Vec<BTreeSet<BlockId>> = sccs
             .into_iter()
             .map(|nodes| nodes.into_iter().map(|n| self.graph[n]).collect())
             .collect();
@@ -651,7 +645,7 @@ impl ControlFlowGraph {
     fn dfs_preorder_scc(
         &self,
         node: NodeIndex,
-        scc_set: &HashSet<BlockId>,
+        scc_set: &BTreeSet<BlockId>,
         visited: &mut BTreeSet<BlockId>,
         layout: &mut Vec<BlockId>,
         header_blk: BlockId,
@@ -760,26 +754,5 @@ impl BlockLayout {
             output.push_str(&format!("{}\n", block));
         }
         output
-    }
-}
-
-pub trait DomExt {
-    /// 返回 true 当且仅当 `descendant` 被 `ancestor` 严格支配
-    fn is_dominated(&self, descendant: NodeIndex, ancestor: NodeIndex) -> bool;
-}
-
-impl DomExt for Dominators<NodeIndex> {
-    fn is_dominated(&self, descendant: NodeIndex, ancestor: NodeIndex) -> bool {
-        if descendant == ancestor {
-            return false; // 严格支配：不能相等
-        }
-        let mut cur = descendant;
-        while let Some(idom) = self.immediate_dominator(cur) {
-            if idom == ancestor {
-                return true;
-            }
-            cur = idom;
-        }
-        false
     }
 }

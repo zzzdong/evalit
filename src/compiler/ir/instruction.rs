@@ -717,48 +717,6 @@ impl std::fmt::Display for Instruction {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Instructions {
-    pub insts: Vec<Instruction>,
-}
-
-impl Instructions {
-    pub fn new(insts: Vec<Instruction>) -> Self {
-        Self { insts }
-    }
-
-    pub fn push(&mut self, instruction: Instruction) {
-        self.insts.push(instruction);
-    }
-
-    pub fn iter(&self) -> InstructionsIterator<'_> {
-        InstructionsIterator {
-            iter: self.insts.iter(),
-        }
-    }
-}
-
-pub struct InstructionsIterator<'a> {
-    iter: std::slice::Iter<'a, Instruction>,
-}
-
-impl<'a> Iterator for InstructionsIterator<'a> {
-    type Item = &'a Instruction;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next()
-    }
-}
-
-impl IntoIterator for Instructions {
-    type Item = Instruction;
-    type IntoIter = std::vec::IntoIter<Instruction>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.insts.into_iter()
-    }
-}
-
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Name(pub(crate) Option<String>);
 

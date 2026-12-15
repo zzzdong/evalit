@@ -1,17 +1,17 @@
 use petgraph::{algo::dominators::Dominators, graph::NodeIndex};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compiler::ir::instruction::Variable;
 use crate::compiler::ir::{BlockId, ControlFlowGraph, Instruction, Value};
 
 /// 变量版本栈，用于SSA重命名
 /// 键：原始变量ID，值：版本栈（栈顶是当前活跃版本）
-type VersionStack = HashMap<Variable, Vec<Variable>>;
+type VersionStack = BTreeMap<Variable, Vec<Variable>>;
 
 /// 记录每个块中每个原始变量的最终版本
 /// 用于在重命名后查找正确的变量版本
-type BlockVarVersions = HashMap<BlockId, HashMap<Variable, Variable>>;
+type BlockVarVersions = BTreeMap<BlockId, BTreeMap<Variable, Variable>>;
 
 #[derive(Debug)]
 struct VariableInfo {
@@ -352,8 +352,8 @@ impl<'a> SSABuilder<'a> {
         &mut self,
         var_info: &BTreeMap<Variable, VariableInfo>,
     ) -> BlockVarVersions {
-        let mut stacks: VersionStack = HashMap::new();
-        let mut block_var_versions: BlockVarVersions = HashMap::new();
+        let mut stacks: VersionStack = BTreeMap::new();
+        let mut block_var_versions: BlockVarVersions = BTreeMap::new();
 
         // 从入口块开始遍历支配树
         let entry = self.cfg.entry().unwrap();
@@ -371,7 +371,7 @@ impl<'a> SSABuilder<'a> {
         block_var_versions: &mut BlockVarVersions,
     ) {
         // 保存进入此块前的栈快照（用于在处理完所有子节点后恢复）
-        let initial_snapshot: HashMap<Variable, Vec<Variable>> = stacks
+        let initial_snapshot: BTreeMap<Variable, Vec<Variable>> = stacks
             .iter()
             .map(|(var_id, stack)| (*var_id, stack.clone()))
             .collect();
@@ -397,7 +397,7 @@ impl<'a> SSABuilder<'a> {
         let param_var_ids: Vec<Variable> = self.cfg.get_block_params(block_id);
 
         // 为每个phi参数创建新版本
-        let mut new_versions: HashMap<Variable, Variable> = HashMap::new();
+        let mut new_versions: BTreeMap<Variable, Variable> = BTreeMap::new();
         for var_id in &param_var_ids {
             let new_version = self.cfg.create_variable();
             let new_var_id = new_version.to_variable();
@@ -429,7 +429,7 @@ impl<'a> SSABuilder<'a> {
             let (defined, _) = inst.defined_and_used_vars();
 
             // 为定义创建新版本（先不压栈）
-            let mut new_versions = HashMap::new();
+            let mut new_versions = BTreeMap::new();
             for var in &defined {
                 let new_ver = self.cfg.create_variable().to_variable();
                 new_versions.insert(*var, Value::Variable(new_ver));
@@ -503,7 +503,7 @@ impl<'a> SSABuilder<'a> {
             let child_block_id = self.cfg.graph_node_weight(child_node);
 
             // 保存当前状态
-            let child_snapshot: HashMap<Variable, Vec<Variable>> = stacks
+            let child_snapshot: BTreeMap<Variable, Vec<Variable>> = stacks
                 .iter()
                 .map(|(var_id, stack)| (*var_id, stack.clone()))
                 .collect();
@@ -519,7 +519,7 @@ impl<'a> SSABuilder<'a> {
     /// 重命名指令中的变量引用
     fn rename_instruction(
         inst: &mut Instruction,
-        new_versions: &HashMap<Variable, Value>,
+        new_versions: &BTreeMap<Variable, Value>,
         stacks: &VersionStack,
     ) {
         match inst {
@@ -711,7 +711,7 @@ impl<'a> SSABuilder<'a> {
     }
 
     /// 重命名定义点：使用预创建的新版本
-    fn rename_definition(var: &mut Value, new_versions: &HashMap<Variable, Value>) {
+    fn rename_definition(var: &mut Value, new_versions: &BTreeMap<Variable, Value>) {
         if let Value::Variable(var_id) = var
             && let Some(new_version) = new_versions.get(var_id)
         {

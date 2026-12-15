@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use log::{debug, trace};
 
@@ -11,7 +11,7 @@ type PatchFn = Box<dyn Fn(&mut Codegen)>;
 pub struct Codegen {
     reg_alloc: RegAlloc,
     codes: Vec<Bytecode>,
-    block_map: HashMap<isize, isize>,
+    block_map: BTreeMap<isize, isize>,
     inst_index: usize,
     insts: BTreeMap<usize, Instruction>,
     /// 本条 IR 指令已经生成的操作数寄存器，分配器驱逐时必须跳过。
@@ -23,7 +23,7 @@ impl Codegen {
         Self {
             reg_alloc: RegAlloc::new(registers),
             codes: Vec::new(),
-            block_map: HashMap::new(),
+            block_map: BTreeMap::new(),
             inst_index: 0,
             insts: BTreeMap::new(),
             locked: Vec::new(),

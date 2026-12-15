@@ -7,7 +7,7 @@
 //! - 为后续 `NativeSpec` 零名字分派预留结构
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     sync::Arc,
 };
@@ -131,16 +131,16 @@ impl fmt::Debug for Object {
     }
 }
 
-/// 普通对象：近似 JS Object，用 HashMap 存储属性。
+/// 普通对象：近似 JS Object，用 BTreeMap 存储属性（迭代顺序确定性）。
 #[derive(Debug)]
 pub struct OrdinaryObject {
-    properties: HashMap<String, Value>,
+    properties: BTreeMap<String, Value>,
 }
 
 impl OrdinaryObject {
     pub fn new() -> Self {
         Self {
-            properties: HashMap::new(),
+            properties: BTreeMap::new(),
         }
     }
 

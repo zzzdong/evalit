@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Environment, compiler::symbol::SymbolTable};
 
@@ -116,8 +116,8 @@ pub struct StructDef {
 
 #[derive(Debug, Clone)]
 pub struct TypeContext {
-    type_defs: HashMap<TypeId, TypeDef>,
-    name_to_id: HashMap<String, TypeId>,
+    type_defs: BTreeMap<TypeId, TypeDef>,
+    name_to_id: BTreeMap<String, TypeId>,
 
     // 迭代顺序会影响函数声明顺序、FunctionId 与指令布局，必须有序。
     functions: BTreeMap<String, Box<FunctionDef>>,
@@ -128,8 +128,8 @@ pub struct TypeContext {
 impl TypeContext {
     pub fn new() -> Self {
         Self {
-            type_defs: HashMap::new(),
-            name_to_id: HashMap::new(),
+            type_defs: BTreeMap::new(),
+            name_to_id: BTreeMap::new(),
             functions: BTreeMap::new(),
             next_id: 0,
         }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub struct SymbolTable<T> {
@@ -64,13 +64,13 @@ impl<T: Clone> Clone for SymbolTable<T> {
 
 #[derive(Debug)]
 struct Scope<T> {
-    variables: HashMap<String, T>,
+    variables: BTreeMap<String, T>,
 }
 
 impl<T> Scope<T> {
     fn new() -> Self {
         Scope {
-            variables: HashMap::new(),
+            variables: BTreeMap::new(),
         }
     }
 }

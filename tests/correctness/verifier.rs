@@ -3,7 +3,7 @@
 //! 验证器在编译产物交给 VM 之前做静态检查。这里既验证「好字节码能通过」，
 //! 也验证「坏字节码会被拦下」——后者用**手工构造**的 Module 完成，
 //! 因为真正的编译器不会产出这些畸形字节码。
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use evalit::{
     Bytecode, Environment, Module, Opcode, Operand, Primitive, Register, VerifyError, compile,
@@ -15,7 +15,7 @@ fn module(instructions: Vec<Bytecode>) -> Module {
     Module {
         name: None,
         constants: vec![],
-        symtab: HashMap::new(),
+        symtab: BTreeMap::new(),
         instructions,
         debug_instructions: Default::default(),
     }
@@ -154,7 +154,7 @@ fn return_value_must_be_written_to_r0() {
 /// 函数没有以终止指令收尾必须被拦下。
 #[test]
 fn function_without_terminator_is_rejected() {
-    let mut symtab = HashMap::new();
+    let mut symtab = BTreeMap::new();
     symtab.insert(evalit::FunctionId::new(0), 1);
     let bad = Module {
         name: None,

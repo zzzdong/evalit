@@ -637,14 +637,14 @@ fn check_phi_edge(
 mod tests {
     use super::*;
     use crate::bytecode::{Bytecode, Constant, Primitive};
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     /// 构造一个只有主程序的模块。
     fn module(instructions: Vec<Bytecode>) -> Module {
         Module {
             name: None,
             constants: vec![Constant::from("dummy")],
-            symtab: HashMap::new(),
+            symtab: BTreeMap::new(),
             instructions,
             debug_instructions: Default::default(),
         }
@@ -652,7 +652,7 @@ mod tests {
 
     /// 构造一个带符号表的模块（symtab 指向各函数入口）。
     fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) -> Module {
-        let mut symtab = HashMap::new();
+        let mut symtab = BTreeMap::new();
         for (id, entry) in entries {
             symtab.insert(crate::bytecode::FunctionId::new(*id), *entry);
         }

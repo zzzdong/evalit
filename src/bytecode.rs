@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     sync::Arc,
 };
@@ -16,7 +16,7 @@ pub const MIN_REQUIRED_REGISTER: usize = 3;
 pub struct Module {
     pub name: Option<String>,
     pub constants: Vec<Constant>,
-    pub symtab: HashMap<FunctionId, usize>,
+    pub symtab: BTreeMap<FunctionId, usize>,
     pub instructions: Vec<Bytecode>,
     pub debug_instructions: BTreeMap<usize, crate::compiler::Instruction>,
 }
@@ -25,7 +25,7 @@ impl Module {
     pub fn new(
         name: impl Into<Option<String>>,
         constants: Vec<Constant>,
-        symtab: HashMap<FunctionId, usize>,
+        symtab: BTreeMap<FunctionId, usize>,
         instructions: Vec<Bytecode>,
     ) -> Self {
         Self {
@@ -51,10 +51,7 @@ impl fmt::Display for Module {
         }
 
         writeln!(f, "=== symtab ===")?;
-        // HashMap 迭代顺序随进程哈希种子变化，输出必须排序才能用于快照比较。
-        let mut symtab: Vec<_> = self.symtab.iter().collect();
-        symtab.sort_by_key(|(_, index)| **index);
-        for (function_id, &index) in symtab {
+        for (function_id, &index) in &self.symtab {
             writeln!(f, "{function_id}: {index}")?;
         }
 
