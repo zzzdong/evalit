@@ -285,6 +285,10 @@ impl FunctionObject {
             closure: Vec::new(),
         }
     }
+
+    pub fn with_closure(id: FunctionId, closure: Vec<Value>) -> Self {
+        Self { id, closure }
+    }
 }
 
 impl Trace for FunctionObject {

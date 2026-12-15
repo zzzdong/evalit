@@ -532,6 +532,15 @@ impl<'a> SSABuilder<'a> {
             Instruction::LoadEnv { dst, .. } => {
                 SSABuilder::rename_definition(dst, new_versions);
             }
+            Instruction::LoadCapture { dst, .. } => {
+                SSABuilder::rename_definition(dst, new_versions);
+            }
+            Instruction::MakeClosure { dst, captures, .. } => {
+                SSABuilder::rename_definition(dst, new_versions);
+                for capture in captures.iter_mut() {
+                    SSABuilder::rename_use(capture, stacks);
+                }
+            }
             Instruction::Move { dst, src } => {
                 SSABuilder::rename_definition(dst, new_versions);
                 SSABuilder::rename_use(src, stacks);

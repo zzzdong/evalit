@@ -388,15 +388,24 @@ impl VM {
                 Operand::Register(_) | Operand::Stack(_) => {
                     let value = self.get_value(operands[0])?;
                     if let Value::Object(obj) = value {
-                        if let Object::Function(func) = &*obj.borrow() {
-                            match self.program.symtab.get(&func.id) {
+                        // 先复制 FunctionId 并释放 borrow，再开帧：函数对象本身
+                        // 作为闭包句柄绑定在新帧上，供 LoadCapture 读取。
+                        let func_id = {
+                            let borrowed = obj.borrow();
+                            match &*borrowed {
+                                Object::Function(func) => Some(func.id),
+                                _ => None,
+                            }
+                        };
+                        if let Some(func_id) = func_id {
+                            match self.program.symtab.get(&func_id) {
                                 Some(location) => {
-                                    self.state.open_frame(*location)?;
+                                    self.state.open_frame_with_closure(*location, Some(obj))?;
                                     return Ok(());
                                 }
                                 None => {
                                     return Err(RuntimeError::SymbolNotFound {
-                                        name: format!("{:?}", func.id),
+                                        name: format!("{func_id:?}"),
                                     });
                                 }
                             }
@@ -616,6 +625,45 @@ impl VM {
                         }
                     },
                 };
+            }
+
+            Opcode::LoadCapture => {
+                let index = operands[1].as_immd();
+                if index < 0 {
+                    return Err(RuntimeError::internal("negative capture index"));
+                }
+                let closure = self.state.current_closure().ok_or_else(|| {
+                    RuntimeError::internal("load_capture outside a closure frame")
+                })?;
+                let value = {
+                    let borrowed = closure.borrow();
+                    let Object::Function(func) = &*borrowed else {
+                        return Err(RuntimeError::internal(
+                            "closure frame is not a function object",
+                        ));
+                    };
+                    func.closure
+                        .get(index as usize)
+                        .cloned()
+                        .ok_or_else(|| RuntimeError::internal("capture index out of bounds"))?
+                };
+                self.set_value(operands[0], value)?;
+            }
+
+            Opcode::MakeFuncObj => {
+                let func_id = FunctionId::new(operands[1].as_immd() as u32);
+                let count = operands[2].as_immd();
+                if count < 0 {
+                    return Err(RuntimeError::internal("negative capture count"));
+                }
+                let mut closure = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    closure.push(self.state.pop()?);
+                }
+                closure.reverse();
+                let function = super::object::FunctionObject::with_closure(func_id, closure);
+                let gc = self.heap.alloc(Object::Function(function));
+                self.set_value(operands[0], Value::Object(gc))?;
             }
 
             // Collection / Structural Operations
@@ -1043,6 +1091,13 @@ impl Trace for VMRoots<'_> {
                 gc.trace(worklist);
             }
         }
+        // 当前调用链的闭包对象：执行中的闭包不能被 GC 回收，
+        // 它的捕获值由 FunctionObject 自己的 Trace 实现继续追踪。
+        for frame in &self.state.frames {
+            if let Some(gc) = frame.closure {
+                gc.trace(worklist);
+            }
+        }
         // 全局对象
         self.global_object.trace(worklist);
         // 环境变量
@@ -1078,6 +1133,9 @@ struct Frame {
     return_pc: usize,
     /// 开帧时的 rsp：既是被调帧的 rbp，也是退帧时 rsp 的回退点。
     base: usize,
+    /// 当前帧绑定的闭包对象（普通函数调用为 None）。
+    /// 捕获值由 FunctionObject::closure 持有并参与 GC trace。
+    closure: Option<Gc<Object>>,
 }
 
 /// State
@@ -1138,16 +1196,30 @@ impl State {
     /// 开帧：保存返回地址与帧基址，rbp 指向参数顶（= 当前 rsp）。
     /// 之后 callee 的 AddC 只推进 rsp，局部槽落在 `[rbp+slot]`。
     pub fn open_frame(&mut self, callee_pc: usize) -> Result<(), RuntimeError> {
+        self.open_frame_with_closure(callee_pc, None)
+    }
+
+    /// 开帧并绑定闭包；`LoadCapture` 从当前帧的这个对象读取捕获值。
+    pub fn open_frame_with_closure(
+        &mut self,
+        callee_pc: usize,
+        closure: Option<Gc<Object>>,
+    ) -> Result<(), RuntimeError> {
         if self.frames.len() >= STACK_MAX {
             return Err(RuntimeError::StackOverflow);
         }
         self.frames.push(Frame {
             return_pc: self.pc + 1,
             base: self.rsp,
+            closure,
         });
         self.rbp = self.rsp;
         self.jump(callee_pc);
         Ok(())
+    }
+
+    pub fn current_closure(&self) -> Option<Gc<Object>> {
+        self.frames.last().and_then(|frame| frame.closure)
     }
 
     /// 收帧：一次回退 rsp/rbp 并恢复 pc；返回 false 表示已是最外层。

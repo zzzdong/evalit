@@ -319,3 +319,74 @@ fn test_immediately_invoked_closure() {
         .unwrap();
     assert_eq!(retval, 42);
 }
+
+#[test]
+fn test_closure_captures_outer_variable() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let x = 10;
+        let f = || { return x; };
+        return f();
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("closure capture failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 10);
+}
+
+#[test]
+fn test_closure_captures_by_value() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let x = 1;
+        let f = || { return x; };
+        x = 2;
+        return f();
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("capture-by-value failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 1);
+}
+
+#[test]
+fn test_closure_captures_heap_object() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let a = [1, 2, 3];
+        let f = || { return a[1]; };
+        return f();
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("object capture failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 2);
+}
+
+#[test]
+fn test_function_returns_capturing_closure() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        fn make_adder(n) {
+            return |x| { return x + n; };
+        }
+        let add5 = make_adder(5);
+        return add5(37);
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("returned closure failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 42);
+}

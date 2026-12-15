@@ -53,6 +53,22 @@ pub trait InstBuilder {
         addr
     }
 
+    fn load_capture(&mut self, index: usize) -> Value {
+        let dst = self.alloc();
+        self.emit(Instruction::LoadCapture { dst, index });
+        dst
+    }
+
+    fn make_closure(&mut self, func: FunctionId, captures: Vec<Value>) -> Value {
+        let dst = self.alloc();
+        self.emit(Instruction::MakeClosure {
+            dst,
+            func,
+            captures,
+        });
+        dst
+    }
+
     fn create_block(&mut self, label: Name) -> BlockId {
         self.control_flow_graph_mut().create_block(label)
     }

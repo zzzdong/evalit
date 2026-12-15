@@ -227,6 +227,12 @@ pub enum Opcode {
     /// `method_id` 是编译期解析好的内建方法 id（见 `runtime::vm::builtin`），
     /// 不是方法名：运行期按 id 取静态 `NativeSpec`，不做任何字符串匹配。
     CallMethod,
+    /// make_func_obj dst, func_id, capture_count
+    ///
+    /// 捕获值按索引逆序压栈，VM 弹出后反转，得到与捕获索引一致的 closure。
+    MakeFuncObj,
+    /// load_capture dst, index
+    LoadCapture,
     /// await dst, promise
     Await,
 }
@@ -282,6 +288,8 @@ impl fmt::Display for Opcode {
             Opcode::PropGet => write!(f, "prop_get"),
             Opcode::PropSet => write!(f, "prop_set"),
             Opcode::CallMethod => write!(f, "call_method"),
+            Opcode::MakeFuncObj => write!(f, "make_func_obj"),
+            Opcode::LoadCapture => write!(f, "load_capture"),
             Opcode::Await => write!(f, "await"),
         }
     }

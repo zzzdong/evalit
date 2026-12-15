@@ -36,6 +36,22 @@ impl<T> SymbolTable<T> {
     pub fn leave_scope(&mut self) {
         self.scopes.pop();
     }
+
+    /// 展平所有可见绑定（近作用域覆盖远作用域），供捕获发现阶段合并外层表。
+    pub fn flatten(&self) -> Vec<(String, T)>
+    where
+        T: Clone,
+    {
+        let mut result = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for (name, value) in &scope.variables {
+                if !result.iter().any(|(existing, _)| existing == name) {
+                    result.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        result
+    }
 }
 
 impl<T: Clone> Clone for SymbolTable<T> {

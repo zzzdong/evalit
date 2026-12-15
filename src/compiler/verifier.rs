@@ -367,6 +367,8 @@ fn stack_delta(opcode: Opcode, operands: &[Operand; 3]) -> Result<isize, VerifyE
         Opcode::Pop => Ok(-1),
         Opcode::AddC => Ok(operands[2].as_immd()),
         Opcode::SubC => Ok(-operands[2].as_immd()),
+        // 捕获值由前面的 Push 指令压栈，MakeFuncObj 把它们全部弹出。
+        Opcode::MakeFuncObj => Ok(-operands[2].as_immd()),
         _ => Ok(0),
     }
 }
@@ -455,6 +457,8 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::MakeSlice
         | Opcode::MakeStruct
         | Opcode::PropGet
+        | Opcode::LoadCapture
+        | Opcode::MakeFuncObj
         | Opcode::Await => vec![operands[0]],
         // iter_next 同时写「下一项」与「还有下一项」两个位置。
         Opcode::IterNext => vec![operands[0], operands[1]],

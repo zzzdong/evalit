@@ -30,9 +30,16 @@ impl LoopContext {
 pub struct ASTLower<'a> {
     builder: &'a mut dyn InstBuilder,
     env: &'a Environment,
+    /// 当前函数/块内的局部变量。
     symbols: SymbolTable<Variable>,
     loop_contexts: Vec<LoopContext>,
     type_cx: &'a TypeContext,
+    /// 捕获发现阶段使用的外层局部符号表；正常 lowering 为 None。
+    outer_symbols: Option<SymbolTable<Variable>>,
+    /// 捕获发现阶段按首次使用顺序记录的外层变量。
+    discovered_captures: Vec<(String, Value)>,
+    /// 捕获发现阶段不向 Module 声明/定义函数，避免留下未使用的临时函数。
+    discover_only: bool,
 }
 
 impl<'a> ASTLower<'a> {
@@ -48,7 +55,20 @@ impl<'a> ASTLower<'a> {
             symbols,
             loop_contexts: Vec::new(),
             type_cx,
+            outer_symbols: None,
+            discovered_captures: Vec::new(),
+            discover_only: false,
         }
+    }
+
+    pub fn with_outer_symbols(mut self, symbols: SymbolTable<Variable>) -> Self {
+        self.outer_symbols = Some(symbols);
+        self.discover_only = true;
+        self
+    }
+
+    pub fn take_discovered_captures(&mut self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.discovered_captures)
     }
 
     pub fn lower_program(&mut self, prog: Program) -> IrUnit {
@@ -337,8 +357,6 @@ impl<'a> ASTLower<'a> {
         params: Vec<FunctionParam>,
         body: BlockStatement,
     ) -> Value {
-        let curr = self.builder.current_block();
-
         let func_sig = FuncSignature::new(
             name.clone(),
             params
@@ -346,38 +364,132 @@ impl<'a> ASTLower<'a> {
                 .map(|p| FuncParam::new(p.name.clone()))
                 .collect(),
         );
+
+        let mut outer = self.symbols.clone();
+        if let Some(parent_outer) = &self.outer_symbols {
+            for (nested_name, nested_value) in parent_outer.flatten() {
+                if outer.lookup(&nested_name).is_none() {
+                    outer.insert(nested_name, nested_value);
+                }
+            }
+        }
+
+        // 捕获发现阶段：只降低到临时 CFG，不向 Module 声明任何函数。
+        if self.discover_only {
+            let mut func = IrFunction::new(FunctionId::new(u32::MAX), func_sig);
+            let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
+            let mut func_lower = ASTLower::new(
+                &mut func_builder,
+                SymbolTable::new(),
+                self.env,
+                self.type_cx,
+            )
+            .with_outer_symbols(outer);
+
+            let entry = func_lower.create_block(name);
+            func_lower.builder.set_entry(entry);
+            func_lower.builder.switch_to_block(entry);
+            for (idx, param) in params.iter().enumerate() {
+                let arg = func_lower.builder.load_arg(idx);
+                func_lower
+                    .symbols
+                    .insert(param.name.as_str(), Variable::new(arg));
+            }
+            func_lower.lower_block(body);
+            func_lower.builder.return_(None);
+
+            // 内层函数捕获当前函数的局部变量时，不需要当前函数再向上捕获；
+            // 只有当名字来自当前函数的**更外层**符号表时，才需要逐层传播。
+            let captures = func_lower.take_discovered_captures();
+            for (capture_name, capture_value) in captures {
+                let from_outer_scope = self
+                    .outer_symbols
+                    .as_ref()
+                    .and_then(|outer| outer.lookup(&capture_name))
+                    .is_some();
+                if from_outer_scope
+                    && !self
+                        .discovered_captures
+                        .iter()
+                        .any(|(seen, _)| seen == &capture_name)
+                {
+                    self.discovered_captures
+                        .push((capture_name.clone(), capture_value));
+                    self.symbols.insert(capture_name, Variable(capture_value));
+                }
+            }
+            return Value::Function(FunctionId::new(u32::MAX));
+        }
+
+        let curr = self.builder.current_block();
+
+        // 第一趟：发现自由变量，顺序即捕获索引。
+        let captures = {
+            let mut func = IrFunction::new(FunctionId::new(u32::MAX), func_sig.clone());
+            let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
+            let mut func_lower = ASTLower::new(
+                &mut func_builder,
+                SymbolTable::new(),
+                self.env,
+                self.type_cx,
+            )
+            .with_outer_symbols(outer);
+
+            let entry = func_lower.create_block(name.clone());
+            func_lower.builder.set_entry(entry);
+            func_lower.builder.switch_to_block(entry);
+            for (idx, param) in params.iter().enumerate() {
+                let arg = func_lower.builder.load_arg(idx);
+                func_lower
+                    .symbols
+                    .insert(param.name.as_str(), Variable::new(arg));
+            }
+            func_lower.lower_block(body.clone());
+            func_lower.builder.return_(None);
+            func_lower.take_discovered_captures()
+        };
+
+        // 第二趟：正式生成函数，入口处预加载所有捕获值。
         let func_id = self.builder.module_mut().declare_function(func_sig.clone());
-
         let mut func = IrFunction::new(func_id, func_sig);
-
-        let symbols = self.symbols.clone();
-
         let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
-
-        let mut func_lower = ASTLower::new(&mut func_builder, symbols, self.env, self.type_cx);
+        let mut func_lower = ASTLower::new(
+            &mut func_builder,
+            SymbolTable::new(),
+            self.env,
+            self.type_cx,
+        );
 
         let entry = func_lower.create_block(name);
         func_lower.builder.set_entry(entry);
         func_lower.builder.switch_to_block(entry);
 
+        for (index, (capture_name, _)) in captures.iter().enumerate() {
+            let capture = func_lower.builder.load_capture(index);
+            func_lower
+                .symbols
+                .insert(capture_name.as_str(), Variable::new(capture));
+        }
+
         for (idx, param) in params.iter().enumerate() {
             let arg = func_lower.builder.load_arg(idx);
-
             func_lower
                 .symbols
                 .insert(param.name.as_str(), Variable::new(arg));
         }
 
         func_lower.lower_block(body);
-
-        // append return instruction
         func_lower.builder.return_(None);
 
         self.builder.module_mut().define_function(func_id, func);
-
         self.builder.switch_to_block(curr);
 
-        Value::Function(func_id)
+        if captures.is_empty() {
+            Value::Function(func_id)
+        } else {
+            let values = captures.into_iter().map(|(_, value)| value).collect();
+            self.builder.make_closure(func_id, values)
+        }
     }
 
     fn lower_expression(&mut self, expr: ExpressionNode) -> Value {
@@ -580,12 +692,8 @@ impl<'a> ASTLower<'a> {
 
     fn lower_closure(&mut self, expr: ClosureExpression) -> Value {
         let ClosureExpression { params, body } = expr;
-
-        if let Value::Function(func_id) = self.lower_function(None, params, body) {
-            return Value::Function(func_id);
-        }
-
-        unreachable!("closure expression must be a function")
+        // 无捕获时返回 Value::Function；有捕获时返回 MakeClosure 写入的临时变量。
+        self.lower_function(None, params, body)
     }
 
     fn lower_array(&mut self, expr: ArrayExpression) -> Value {
@@ -659,6 +767,26 @@ impl<'a> ASTLower<'a> {
         match self.symbols.lookup(identifier.name()) {
             Some(Variable(addr)) => *addr,
             None => {
+                // 捕获发现阶段：局部未命中时查外层局部符号表。
+                // 这里返回的是外层 IR Value；发现阶段的函数体是临时 CFG，
+                // 不会进入 Module，正式 lowering 时由 LoadCapture 提供同值。
+                let captured = self
+                    .outer_symbols
+                    .as_ref()
+                    .and_then(|outer| outer.lookup(identifier.name()))
+                    .map(|Variable(value)| *value);
+                if let Some(value) = captured {
+                    let name = identifier.name().to_string();
+                    if !self
+                        .discovered_captures
+                        .iter()
+                        .any(|(seen, _)| seen == &name)
+                    {
+                        self.discovered_captures.push((name.clone(), value));
+                        self.symbols.insert(name, Variable(value));
+                    }
+                    return value;
+                }
                 if let Some(_env) = self.env.get(identifier.name()) {
                     return self
                         .builder

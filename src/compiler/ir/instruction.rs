@@ -206,6 +206,17 @@ pub enum Instruction {
         dst: Value,
         name: Value,
     },
+    /// 从当前帧绑定的闭包对象中取出第 index 个捕获值。
+    LoadCapture {
+        dst: Value,
+        index: usize,
+    },
+    /// 用捕获值创建函数对象。captures 的顺序即捕获索引顺序。
+    MakeClosure {
+        dst: Value,
+        func: FunctionId,
+        captures: Vec<Value>,
+    },
     Move {
         dst: Value,
         src: Value,
@@ -378,6 +389,8 @@ impl Instruction {
             Instruction::LoadArg { dst, .. } => (vec![*dst], vec![]),
             Instruction::LoadConst { dst, .. } => (vec![*dst], vec![]),
             Instruction::LoadEnv { dst, .. } => (vec![*dst], vec![]),
+            Instruction::LoadCapture { dst, .. } => (vec![*dst], vec![]),
+            Instruction::MakeClosure { dst, captures, .. } => (vec![*dst], captures.clone()),
             Instruction::Move { dst, src } => (vec![*dst], vec![*src]),
             Instruction::UnaryOp { op: _, dst, src } => (vec![*dst], vec![*src]),
             Instruction::BinaryOp {
@@ -493,6 +506,20 @@ impl std::fmt::Display for Instruction {
             }
             Instruction::LoadEnv { dst, name } => {
                 write!(f, "{dst} = load_env {name}")
+            }
+            Instruction::LoadCapture { dst, index } => {
+                write!(f, "{dst} = load_capture {index}")
+            }
+            Instruction::MakeClosure {
+                dst,
+                func,
+                captures,
+            } => {
+                write!(f, "{dst} = make_closure {func}")?;
+                for capture in captures {
+                    write!(f, ", {capture}")?;
+                }
+                Ok(())
             }
             Instruction::Move { dst, src } => {
                 write!(f, "{dst} = move {src}")

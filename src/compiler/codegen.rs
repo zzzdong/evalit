@@ -124,6 +124,32 @@ impl Codegen {
                         self.codes
                             .push(Bytecode::double(Opcode::LoadEnv, dst, name.to_operand()));
                     }
+                    Instruction::LoadCapture { dst, index } => {
+                        let dst = self.gen_operand(dst);
+                        self.codes.push(Bytecode::double(
+                            Opcode::LoadCapture,
+                            dst,
+                            Operand::new_immd(index as isize),
+                        ));
+                    }
+                    Instruction::MakeClosure {
+                        dst,
+                        func,
+                        captures,
+                    } => {
+                        let dst = self.gen_operand(dst);
+                        // 逆序压栈，VM 依次 pop 后正好得到 capture[0..]。
+                        for capture in captures.iter().rev() {
+                            let value = self.gen_operand(*capture);
+                            self.codes.push(Bytecode::single(Opcode::Push, value));
+                        }
+                        self.codes.push(Bytecode::triple(
+                            Opcode::MakeFuncObj,
+                            dst,
+                            Operand::new_immd(func.as_isize()),
+                            Operand::new_immd(captures.len() as isize),
+                        ));
+                    }
                     Instruction::Move { dst, src } => {
                         let src = self.gen_operand(src);
                         let dst = self.gen_operand(dst);
