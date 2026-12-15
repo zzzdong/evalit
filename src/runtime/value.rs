@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::gc::{Gc, Heap};
-use super::object::Object;
+use super::object::{Object, StringObject};
 use crate::RuntimeError;
 use crate::bytecode::{Constant, OperateKind, Primitive};
 
@@ -291,6 +291,23 @@ impl Value {
     pub fn index_get(&self, index: &Value) -> Result<Value, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().index_get(index),
+            Value::String(text) => {
+                let Some(idx) = index.as_int() else {
+                    return Err(RuntimeError::invalid_operation(
+                        OperateKind::IndexGet,
+                        format!("cannot index a string with {index:?}"),
+                    ));
+                };
+                let chars: Vec<char> = text.chars().collect();
+                if idx >= 0 && (idx as usize) < chars.len() {
+                    Ok(Value::Char(chars[idx as usize]))
+                } else {
+                    Err(RuntimeError::IndexOutOfBounds {
+                        index: idx,
+                        length: chars.len() as i64,
+                    })
+                }
+            }
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::IndexGet,
                 format!("not indexable: {self:?}"),
@@ -313,6 +330,13 @@ impl Value {
     pub fn property_get(&self, property: &str) -> Result<Value, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().property_get(property),
+            Value::String(text) => match property {
+                "len" => Ok(Value::Int(text.chars().count() as i64)),
+                _ => Err(RuntimeError::MissingProperty {
+                    object: "String".to_string(),
+                    property: property.to_string(),
+                }),
+            },
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::PropertyGet,
                 format!("no property {property} on {self:?}"),
@@ -335,6 +359,10 @@ impl Value {
     pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value> + Send>, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().make_iterator(),
+            Value::String(text) => {
+                let chars: Vec<Value> = text.chars().map(Value::Char).collect();
+                Ok(Box::new(chars.into_iter()))
+            }
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeIterator,
                 format!("not iterable: {self:?}"),
@@ -346,6 +374,9 @@ impl Value {
     pub fn make_slice(&self, range: Value) -> Result<Value, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().make_slice(range),
+            Value::String(text) => {
+                Object::String(StringObject::new(Arc::clone(text))).make_slice(range)
+            }
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeSlice,
                 format!("not sliceable: {self:?}"),

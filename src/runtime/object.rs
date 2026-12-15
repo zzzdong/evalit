@@ -333,13 +333,14 @@ impl Trace for TupleObject {
 /// 映射对象。
 #[derive(Debug)]
 pub struct MapObject {
-    entries: HashMap<String, Value>,
+    // 迭代键时顺序必须稳定，因此用 BTreeMap。
+    entries: BTreeMap<String, Value>,
 }
 
 impl MapObject {
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
         }
     }
 
@@ -626,7 +627,7 @@ impl Object {
                 }),
             },
             Object::String(s) => match property {
-                "len" => Ok(Value::Int(s.as_str().len() as i64)),
+                "len" => Ok(Value::Int(s.as_str().chars().count() as i64)),
                 _ => Err(RuntimeError::MissingProperty {
                     object: "String".to_string(),
                     property: property.to_string(),
@@ -696,8 +697,8 @@ impl Object {
                     Ok(Box::new(values.into_iter()))
                 }
                 Range::From { begin } => {
-                    let values: Vec<Value> = (*begin..(begin + 100)).map(Value::Int).collect();
-                    Ok(Box::new(values.into_iter()))
+                    // 无上界范围：由外层循环主动 break 或 VM 步数护栏终止。
+                    Ok(Box::new((*begin..).map(Value::Int)))
                 }
                 _ => Err(RuntimeError::invalid_operation(
                     OperateKind::MakeIterator,
@@ -705,8 +706,13 @@ impl Object {
                 )),
             },
             Object::Map(map) => {
-                // TODO: 需要 Heap 分配，暂时返回空迭代器
-                Ok(Box::new(std::iter::empty::<Value>()))
+                // 迭代键（按字段名字典序）；脚本可用 key 再索引取值，
+                // 这样无需在 make_iterator 里访问 Heap 分配元组对象。
+                let keys: Vec<Value> = map
+                    .entries()
+                    .map(|(key, _)| Value::String(Arc::from(key.as_str())))
+                    .collect();
+                Ok(Box::new(keys.into_iter()))
             }
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeIterator,
@@ -902,5 +908,14 @@ mod tests {
             worklist.contains(&inner_gc),
             "expanded object must enqueue its nested Gc"
         );
+    }
+
+    #[test]
+    fn range_from_iterator_is_unbounded() {
+        let object = Object::Range(Range::range_from(Value::Int(1)).unwrap());
+        let mut iter = object.make_iterator().unwrap();
+        for expected in 1..=150 {
+            assert_eq!(iter.next(), Some(Value::Int(expected)));
+        }
     }
 }

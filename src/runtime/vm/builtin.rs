@@ -267,7 +267,7 @@ fn call_len(
     let spec = &SPEC_LEN;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    if let Some(len) = string_text(&receiver, |text| text.len() as i64) {
+    if let Some(len) = string_text(&receiver, |text| text.chars().count() as i64) {
         return Ok(Value::Int(len));
     }
     match receiver {
@@ -583,7 +583,7 @@ fn call_replace(
 }
 
 fn call_split(
-    _vm: &mut VM,
+    vm: &mut VM,
     receiver: Value,
     args: &[Value],
     _module: &Module,
@@ -594,10 +594,12 @@ fn call_split(
     let delim = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
-    string_text(&receiver, |_text| {
-        // TODO: 需要 Heap 分配，暂时返回 null
-        let _ = delim;
-        Value::Null
+    string_text(&receiver, |text| {
+        let parts = text
+            .split(delim.as_ref())
+            .map(|part| Value::from(part.to_string()))
+            .collect();
+        vm.new_array(parts)
     })
     .ok_or_else(|| wrong_receiver(type_name, "split"))
 }

@@ -632,9 +632,14 @@ impl<'a> TypeChecker<'a> {
         Ok(Type::Any) // 临时返回 Any 类型
     }
 
-    fn check_slice(&mut self, _slice: &SliceExpression) -> Result<Type, TypeError> {
-        // 切片类型解析逻辑
-        Ok(Type::Array)
+    fn check_slice(&mut self, slice: &SliceExpression) -> Result<Type, TypeError> {
+        // 字符串切片返回字符串；数组切片当前运行期尚未物化，交给 Any。
+        let object_type = self.check_expression(&slice.object)?;
+        if object_type.is_string() {
+            Ok(Type::String)
+        } else {
+            Ok(Type::Any)
+        }
     }
 
     fn check_assign(&mut self, assign: &AssignExpression) -> Result<Type, TypeError> {

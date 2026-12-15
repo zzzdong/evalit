@@ -371,3 +371,66 @@ fn test_complex_expression_evaluation_order() {
         assert_eq!(*log.lock().unwrap(), expected, "script: {script}");
     }
 }
+
+#[test]
+fn test_string_operations_use_character_units() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let s = "你好";
+        if s.len() != 2 { return false; }
+        if s[0] != '你' { return false; }
+        if s[0..1] != "你" { return false; }
+        let count = 0;
+        for c in s { count += 1; }
+        return count == 2;
+    "#;
+
+    let retval = Interpreter::eval(script, env).unwrap().unwrap();
+    assert_eq!(retval, true);
+}
+
+#[test]
+fn test_string_split_returns_an_array() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let parts = "a,b,c".split(",");
+        return parts.len() == 3 && parts[1] == "b";
+    "#;
+
+    let retval = Interpreter::eval(script, env).unwrap().unwrap();
+    assert_eq!(retval, true);
+}
+
+#[test]
+fn test_map_iteration_visits_keys_in_order() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let m = {"b": 2, "a": 1};
+        let keys = [];
+        for k in m { keys.push(k); }
+        return keys[0] == "a" && keys[1] == "b";
+    "#;
+
+    let retval = Interpreter::eval(script, env).unwrap().unwrap();
+    assert_eq!(retval, true);
+}
+
+#[test]
+fn test_dynamic_unary_operators_are_distinct() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let n: any = 5;
+        return !n == false && -n == -5;
+    "#;
+
+    let retval = Interpreter::eval(script, env).unwrap().unwrap();
+    assert_eq!(retval, true);
+}

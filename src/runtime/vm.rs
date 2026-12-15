@@ -33,6 +33,17 @@ use task::{TaskSlot, TaskTable};
 pub const STACK_MAX: usize = 0x0FFF;
 const GUARD_CHECK_INTERVAL: u64 = 1024;
 
+fn guard_env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+fn guard_env_enabled(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(value) => !matches!(value.trim(), "" | "0" | "false" | "False" | "FALSE"),
+        Err(_) => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct VM {
     state: State,
@@ -47,6 +58,8 @@ pub struct VM {
     step_limit: Option<u64>,
     deadline: Option<Instant>,
     memory_limit_bytes: Option<usize>,
+    /// `EVALIT_GC_STRESS=1` 时在每条指令边界都尝试 GC。
+    gc_stress: bool,
 }
 
 impl VM {
@@ -61,9 +74,12 @@ impl VM {
             global_object: global_obj,
             tasks: TaskTable::new(),
             roots: root::new_root_stack(),
-            step_limit: None,
-            deadline: None,
-            memory_limit_bytes: None,
+            step_limit: guard_env_usize("EVALIT_STEP_LIMIT").map(|v| v as u64),
+            deadline: guard_env_usize("EVALIT_TIMEOUT_MS")
+                .map(|ms| Instant::now() + std::time::Duration::from_millis(ms as u64)),
+            memory_limit_bytes: guard_env_usize("EVALIT_MEMORY_MB")
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
+            gc_stress: guard_env_enabled("EVALIT_GC_STRESS"),
         }
     }
 
@@ -132,8 +148,8 @@ impl VM {
         let mut next_guard_check = GUARD_CHECK_INTERVAL;
 
         while let Some(inst) = self.program.instructions.get(self.state.pc).cloned() {
-            // GC 安全点：指令边界
-            if self.heap.should_collect() {
+            // GC 安全点：指令边界。`EVALIT_GC_STRESS=1` 下每次都触发以暴露 rooting 漏点。
+            if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect();
             }
 
@@ -517,7 +533,11 @@ impl VM {
             }
 
             // Logical Operations
-            Opcode::Not | Opcode::Neg => {
+            Opcode::Not => {
+                let value = self.get_value(operands[1])?;
+                self.set_value(operands[0], Value::Bool(!value.is_truthy()))?;
+            }
+            Opcode::Neg => {
                 let value = self.get_value(operands[1])?;
                 let value = self.negate_value(value)?;
                 self.set_value(operands[0], value)?;
@@ -1004,11 +1024,11 @@ impl VM {
         }
     }
 
+    /// 数值取负。`Not` 走独立的 truthiness 分支，不再共用这个实现。
     fn negate_value(&self, value: Value) -> Result<Value, RuntimeError> {
         match value {
-            Value::Int(i) => Ok(Value::Int(-i)),
+            Value::Int(i) => Ok(Value::Int(i.saturating_neg())),
             Value::Float(f) => Ok(Value::Float(-f)),
-            Value::Bool(b) => Ok(Value::Bool(!b)),
             Value::Object(obj) => obj.borrow().negate(),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Negate,
