@@ -8,8 +8,9 @@
 | --- | --- |
 | `cargo build` | 构建库与默认 target，也是 CI 的第一步。 |
 | `cargo test` | CI 的默认测试步骤，覆盖 lib 单测与全部测试组件。 |
-| `cargo test --no-default-features` | CI 的第二步。关闭默认 `async` feature 后，`ValueRef` 改用 `Rc<RefCell<Value>>`，`VM::run` 变成同步函数；新增的 `futures`/`tokio` 用法必须用 `#[cfg(feature = "async")]` 包住。 |
+| `cargo test --no-default-features` | CI 的一步。不开任何 feature 时的同步路径；`serde` 是唯一的可选 feature（数据桥接）。 |
 | `cargo test --all-targets --no-fail-fast` | 本地全量回归，跨所有测试 target。 |
+| `cargo test --features serde --all-targets` | 带 serde 桥接的全量回归（数据 struct ↔ 脚本值）。 |
 | `cargo test --lib` | 分模块纯函数单测：`src/unit_tests.rs` 以及 `parser.rs`、`regalloc.rs`、`vm.rs`、`ast/interpreter.rs` 内的模块内测试。 |
 | `cargo test --test smoke` | 冒烟组件：16 个表驱动脚本加输入边界，秒级，改动后的第一道关卡。 |
 | `cargo test --test feature` | 特性组件：按语言特性分模块（基础类型/控制流/函数/运算符/结构体/类型系统）。 |
@@ -53,7 +54,7 @@
 
 ### 入口与编译产物
 
-`evalit` 是自有脚本语法的 toy 解释器（edition 2024，Cargo.toml `default = ["async"]`）。`src/lib.rs` 是唯一对外出口：`Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`（仅 async）、`Module`、`VM`/`Environment`/`Value`/`ValueRef`/`Object`/`Null`/`NativeFunction`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物时直接 `compile()` 再自己建 `VM`。`Environment` 通过 `insert`/`with_variable`/`define_function`/`with_function` 注入宿主值与 native 函数，`remove_as::<T>()` 取回。
+`evalit` 是自有脚本语法的 toy 解释器（edition 2024，无默认 feature；可选 feature 只有 `serde`）。`src/lib.rs` 是唯一对外出口：`Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、`VM`/`Environment`/`Value`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物、挂护栏、或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`/`define_function`/`with_function` 注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，`define_async_function` 注册异步宿主函数，`remove_as::<T>()` 取回。
 
 README.md 的示例已过时：它用 `Interpreter::eval_script`、`Evaluator`，且没有导入 `Environment`。以 `src/lib.rs` 的导出和 `examples/eval.rs` 为准，不要照抄 README 片段。README 的 syntax 章节（primitive type、variable、expression/operator、control flow、fn item）仍是语言语法的有效索引。
 
@@ -79,7 +80,7 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 
 > **注意**：Phase 1 正在将 `ValueRef` 替换为 `Value` 枚举直存，`Object` 从 `dyn Trait` 改为具体枚举，引入 `Gc<T>` 精确 GC。以下描述为**重构目标状态**，当前代码可能处于中间态。
 
-`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: [Value; STACK_MAX]`（值、实参、局部槽、寄存器备份都在其中，`Value` 为 `Copy` 枚举）+ `registers: [Value; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
+`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: Box<[Value]>`（值、实参、局部槽、寄存器备份都在其中，`Value` 为 `Copy` 枚举；**放堆上**，否则 VM 移动一次要在栈上拷 ~100KB，见「异步模型」一节）+ `registers: [Value; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
 
 `open_frame(callee_pc)` 保存返回地址、令 `rbp = rsp`（参数顶）并跳到被调函数；`close_frame()` 一次回退 `rsp`/`rbp`/`pc`，返回 `false` 表示已是最外层。不变量：`rbp` 只在开帧写，退帧时由帧派生。`Operand::Stack(offset)` 是 `[rbp+offset]`：函数参数在负偏移（`LoadArg` 用 `[rbp-1-i]`），局部槽在正偏移（函数入口 `AddC rsp += stack_size`）；native/method 调用不改 rbp，实参按 `rsp-1-i` 由 `State::call_arg` 读取。`AddC/SubC` 只操作 rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `Pop` 备份寄存器、`Mov result, R0`。
 
@@ -118,6 +119,55 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 - phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）。多余的 phi
   会让某条入边提供不出实参，而 `handle_jump_args` 的 `filter_map` 会把实参悄悄丢掉。
 
+### 异步模型（无 feature 分叉）
+
+**没有 `async` cargo feature**：过去它会让 `VM::run` 在两种配置下签名不同（一边
+`fn`、一边 `async fn`），是使用者踩的坑。现在两个入口**始终都在**：
+
+- `VM::run(&mut self)` —— **同步**执行，阻塞当前线程；脚本 `await` 一个未就绪的
+  promise 会直接报错（同步上下文没有事件循环，等它就是堵死工作线程）。
+- `VM::run_async(&mut self)` —— **异步**执行；`await` 未就绪的 promise 时**挂起**，
+  把控制权交还调度器（tokio 等）。返回的 future 是 `Send` + `'static` 的。
+
+两者共用核心循环 `run_core`（`async fn`）；同步入口用一次性 waker 驱动它一次，
+返回 `Pending` 就说明脚本在等未就绪的 promise。
+
+**promise 的表示是 `Value::Promise(TaskId)`**，任务表（`runtime::vm::task`）由 VM
+**独占、不参与 GC**：`Pin<Box<dyn Future>>` 是自引用结构，放进 GC 堆的 `RefCell`
+里既无法安全轮询（借用冲突），也会被槽位复用破坏 pin 稳定性。已完成任务里存放的
+`Value` 由根集合追踪。
+
+**宿主异步函数**用 `Environment::define_async_function` 注册：调用它会启动 future
+并立刻返回 promise 句柄。future 若捕获了 `Value`，必须用 `VM::root(&value)` 钉住
+——脚本在 `await` 之前还会继续执行，GC 也照常运行。
+
+**栈占用是硬约束**：tokio 工作线程默认只有 2MB 栈。`State.data_stack` 必须是
+`Box<[Value]>`（堆上），**不能**内联回 `State`——否则每移动一次 VM 都要在栈上
+拷贝 ~100KB，网关示例会直接栈溢出。`tests/system/stack_usage.rs` 把 128KB 预算
+钉死，CI 里也跑。
+
+**`VM` 必须保持 `Send`**（`Gc<T>` 实现了 `Send`/`Sync`，字符串用 `Arc<str>` 而不是
+`Rc<str>`，迭代器必须 `+ Send`）。网关场景要求脚本 future 能交给 `tokio::spawn`。
+
+### Rust 集成
+
+两条互补的路径：
+
+| 需求 | 机制 | 位置 |
+| --- | --- | --- |
+| **数据**（struct ↔ 脚本） | serde 桥接：字段映射，字段名按 serde 规则 | `runtime::serde_bridge`（`serde` feature） |
+| **行为**（struct 的方法） | 宿主对象：字段读写直接落到宿主数据 | `runtime::host` |
+
+- `Value` 实现 `Serialize`，**不实现** `Deserialize`（反序列化要造堆对象，而
+  `Deserialize` 手上没有 VM）。回路走「脚本值 → `serde_json::Value` → `T`」。
+- 宿主对象的数据放在 `Arc<Mutex<..>>` 里，因此可 `Clone`、克隆体共享同一份数据，
+  脚本改了字段宿主立刻能看到。
+- 方法名在**编译期**校验：环境登记了宿主提供的方法名；运行期按**接收者**的方法表
+  分派。字节码里方法键非负是内建方法 id（零名字分派），负数是宿主方法。
+- 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM 构造时才
+  诞生：需要堆分配的值必须**延迟物化**（`Environment::insert_host` /
+  `insert_host_object` → `VM::materialize_deferred`）。
+
 ### 错误边界与未实现特性
 
 `Error` 只有 `Compile(CompileError)` 与 `Runtime(RuntimeError)` 两层；编译期错误由 `ErrorKind` 分类，语义层 `ErrKind::Unsupported` 明确拒绝 `?` 表达式和 enum 声明（避免落到 `lowering.rs` 的 `unimplemented!`），VM 未支持 opcode 返回 `RuntimeError::internal`。`try/catch/finally/throw` 在 grammar 里只是保留字，**没有语法、AST、lowering 或 VM 实现**。异常处理方案调研结论（推荐 Exception Region 静态区域表、不搬 biujs 的 `seh_stack`）已存档，用户明确「暂时不开工」；AOT 同样只预留了 `src/bytecode.rs::Module` 注释里的 `eh_regions` 侧表与 pc→native offset 重定位入口。除非用户改口，不要动手实现这两块。
@@ -129,8 +179,8 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 | 组件 | target | 目录 | 职责 |
 | --- | --- | --- | --- |
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在（秒级，改动后的第一道关卡） |
-| 特性 | `feature` | `tests/feature/` | 单个语言特性的语义：`basic_types` / `control_flow` / `functions` / `operators` / `structs` / `type_system` / `native`（内建方法） |
-| 系统 | `system` | `tests/system/` | 编译器→Module→VM→宿主全链路：`pipeline` / `embedding` / `error_boundary` |
+| 特性 | `feature` | `tests/feature/` | 单个语言特性的语义：`basic_types` / `control_flow` / `functions` / `operators` / `structs` / `type_system` / `native`（内建方法） / `async_support`（await） |
+| 系统 | `system` | `tests/system/` | 编译器→Module→VM→宿主全链路：`pipeline` / `embedding` / `error_boundary` / `host_interop`（宿主对象） / `serde_interop`（serde 桥接） / `stack_usage`（栈预算） |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量与编译确定性：`invariants` / `determinism` / `reference` / `semantics` / `verifier` |
 | 回归 | `regression` | `tests/regression/` | 架构契约护栏：`abi` / `regalloc` / `stack` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载下的结果精确性（`workloads`）与步数/超时/内存护栏（`guardrails`） |
@@ -139,4 +189,4 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 
 各组件的断言深度是递进的：冒烟只看「值对不对」，特性深入到类型规则与边界值，正确性/回归直接检查产物结构与架构契约，性能断言负载下的**精确数值**（不是耗时，因此不会有 CI 抖动）。完整说明见 `docs/TESTING.md`。
 
-仓库中的文本文件以 **LF** 行尾存储；Windows 上 git 的自动换行转换会把工作区显示为 CRLF，提交时再转回 LF，因此新写文件用 LF，不要按工作区显示去「统一」行尾（编辑已被转换的现有文件时保持其工作区行尾，可避免整文件 diff 噪声）。golden `.txt` 同为 LF，golden 测试读取时会归一化行尾。CI（`.github/workflows/rust.yml`）只有 `cargo build`、分层 `cargo test --test <组件>`、`cargo test --lib`、`cargo test --no-default-features`，没有 fmt/clippy/bench 步骤。用户偏好「修复好一处，提交一次代码」，提交无需 push。
+仓库中的文本文件以 **LF** 行尾存储；Windows 上 git 的自动换行转换会把工作区显示为 CRLF，提交时再转回 LF，因此新写文件用 LF，不要按工作区显示去「统一」行尾（编辑已被转换的现有文件时保持其工作区行尾，可避免整文件 diff 噪声）。golden `.txt` 同为 LF，golden 测试读取时会归一化行尾。CI（`.github/workflows/rust.yml`）有 `cargo build`、分层 `cargo test --test <组件>`、`cargo test --lib`、`cargo test --features serde --all-targets`、`cargo test --no-default-features` 与栈预算检查，没有 fmt/clippy/bench 步骤。用户偏好「修复好一处，提交一次代码」，提交无需 push。

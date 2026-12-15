@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::Value;
+use crate::RuntimeError;
 use crate::runtime::object::Function;
 use crate::runtime::vm::native::{NativeFunctionObject, NativeSpec};
 
@@ -9,6 +10,53 @@ use crate::runtime::vm::native::{NativeFunctionObject, NativeSpec};
 pub enum EnvVariable {
     Value(Value),
     Function(NativeFunctionObject),
+    /// 延迟物化的值：VM 就绪之后才算出来。
+    Deferred(DeferredValue),
+}
+
+/// 延迟物化的值。
+///
+/// 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM
+/// 构造时才诞生。因此需要堆分配的值（数组、map、宿主对象）不能提前算好，
+/// 只能延迟到 VM 就绪之后再物化。
+#[derive(Clone)]
+pub struct DeferredValue {
+    /// 该值提供的方法名（宿主对象用）：编译期据此判断方法名是否合法。
+    host_methods: Vec<String>,
+    /// 物化工厂：拿到 VM 后算出真正的值。
+    factory: Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync>,
+}
+
+impl DeferredValue {
+    pub fn new(
+        host_methods: Vec<String>,
+        factory: Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync>,
+    ) -> Self {
+        DeferredValue {
+            host_methods,
+            factory,
+        }
+    }
+
+    /// 该值提供的方法名。
+    pub fn host_methods(&self) -> &[String] {
+        &self.host_methods
+    }
+
+    /// 物化工厂：拿到 VM 后算出真正的值。
+    pub(crate) fn factory(
+        &self,
+    ) -> &Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync> {
+        &self.factory
+    }
+}
+
+impl std::fmt::Debug for DeferredValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredValue")
+            .field("host_methods", &self.host_methods)
+            .finish()
+    }
 }
 
 pub struct Environment {
@@ -17,7 +65,7 @@ pub struct Environment {
     ///
     /// 内建原生函数不需要这张表：它们是 `NativeFunctionObject::Builtin`，
     /// 直接持有 `&'static NativeSpec`，调用点是纯函数指针调用。
-    pub(crate) native_functions: BTreeMap<String, Rc<dyn Function>>,
+    pub(crate) native_functions: BTreeMap<String, Arc<dyn Function>>,
 }
 
 impl Default for Environment {
@@ -65,6 +113,80 @@ impl Environment {
             .insert(name.to_string(), EnvVariable::Value(value.into()));
     }
 
+    /// 注入一个**需要堆**的宿主值。
+    ///
+    /// 值在 VM 就绪之后才物化（那时堆才存在），因此工厂拿到的是 `&mut VM`。
+    ///
+    /// ```ignore
+    /// env.insert_host("items", |vm| Ok(items.to_value(vm)?));
+    /// ```
+    pub fn insert_host<F>(&mut self, name: impl ToString, factory: F)
+    where
+        F: Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync + 'static,
+    {
+        self.symbols.insert(
+            name.to_string(),
+            EnvVariable::Deferred(DeferredValue::new(Vec::new(), Arc::new(factory))),
+        );
+    }
+
+    /// 注入一个宿主对象。
+    ///
+    /// 宿主对象的方法名会登记到环境里，**编译期**据此判断 `obj.method()` 里的
+    /// 方法名是否合法（内建方法名之外，宿主也可以提供自己的方法）。
+    pub fn insert_host_object(
+        &mut self,
+        name: impl ToString,
+        host: crate::runtime::host::HostObject,
+    ) {
+        let methods: Vec<String> = host.method_names().map(|s| s.to_string()).collect();
+        let factory = move |vm: &mut crate::runtime::VM| Ok(vm.new_host_object(host.clone()));
+        self.symbols.insert(
+            name.to_string(),
+            EnvVariable::Deferred(DeferredValue::new(methods, Arc::new(factory))),
+        );
+    }
+
+    /// 环境里由宿主提供的方法名（编译期用来校验方法调用）。
+    pub fn host_method_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for var in self.symbols.values() {
+            if let EnvVariable::Deferred(deferred) = var {
+                names.extend(deferred.host_methods().iter().cloned());
+            }
+        }
+        names
+    }
+
+    /// 取出所有待物化的值（由 VM 在启动时调用）。
+    pub(crate) fn take_deferred(&mut self) -> Vec<(String, DeferredValue)> {
+        let names: Vec<String> = self
+            .symbols
+            .iter()
+            .filter(|(_, var)| matches!(var, EnvVariable::Deferred(_)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let var = self.symbols.remove(&name)?;
+                match var {
+                    EnvVariable::Deferred(deferred) => Some((name, deferred)),
+                    other => {
+                        self.symbols.insert(name, other);
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// 设置一个已经物化的值。
+    pub(crate) fn set_value(&mut self, name: &str, value: Value) {
+        self.symbols
+            .insert(name.to_string(), EnvVariable::Value(value));
+    }
+
     /// 注册宿主原生函数。
     ///
     /// 闭包可能带捕获状态，无法表示成 `&'static NativeSpec`（fn 指针不能带捕获），
@@ -76,7 +198,7 @@ impl Environment {
         callable: impl super::Callable<Args> + Send + Sync + 'static,
     ) {
         let name_str = name.to_string();
-        let boxed: Rc<dyn Function> = Rc::new(callable.into_function());
+        let boxed: Arc<dyn Function> = Arc::new(callable.into_function());
         self.symbols.insert(
             name_str.clone(),
             EnvVariable::Function(NativeFunctionObject::host(&name_str, boxed.clone())),
@@ -92,11 +214,48 @@ impl Environment {
         );
     }
 
+    /// 注册一个**异步**宿主函数。
+    ///
+    /// 调用它会启动一个 future 并立刻返回 promise 句柄；脚本 `await` 这个句柄时
+    /// 引擎会挂起，等 future 就绪再继续执行。
+    ///
+    /// ```ignore
+    /// env.with_async_function("http_get", |vm: &mut VM, url: String| async move {
+    ///     let body = fetch(&url).await?;
+    ///     Ok(Value::from(body))
+    /// });
+    /// ```
+    ///
+    /// future 会被挂进 VM 的任务表，因此必须 `'static`、不能借用 VM；若它捕获了
+    /// `Value`，要用 `vm.root(&value)` 钉住（见 `runtime::vm::root`）。
+    pub fn define_async_function<Args: 'static>(
+        &mut self,
+        name: impl ToString,
+        callable: impl super::AsyncCallable<Args> + Send + Sync + 'static,
+    ) {
+        let name_str = name.to_string();
+        let boxed: Arc<dyn super::AsyncFunction> = Arc::new(callable.into_async_function());
+        self.symbols.insert(
+            name_str.clone(),
+            EnvVariable::Function(NativeFunctionObject::async_host(&name_str, boxed)),
+        );
+    }
+
+    /// [`Environment::define_async_function`] 的链式版本。
+    pub fn with_async_function<Args: 'static>(
+        mut self,
+        name: impl ToString,
+        callable: impl super::AsyncCallable<Args> + Send + Sync + 'static,
+    ) -> Self {
+        self.define_async_function(name, callable);
+        self
+    }
+
     pub fn get(&self, name: impl AsRef<str>) -> Option<&EnvVariable> {
         self.symbols.get(name.as_ref())
     }
 
-    pub fn get_native_function(&self, name: &str) -> Option<&Rc<dyn Function>> {
+    pub fn get_native_function(&self, name: &str) -> Option<&Arc<dyn Function>> {
         self.native_functions.get(name)
     }
 
@@ -119,7 +278,7 @@ impl Clone for Environment {
     fn clone(&self) -> Self {
         Environment {
             symbols: self.symbols.clone(),
-            // Rc<dyn Function> 是 Clone 的（共享同一份闭包）。
+            // Arc<dyn Function> 是 Clone 的（共享同一份闭包），且可跨线程移动。
             native_functions: self.native_functions.clone(),
         }
     }

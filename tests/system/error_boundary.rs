@@ -75,10 +75,7 @@ fn a_failing_run_does_not_poison_the_compiled_module() {
 fn host_native_functions_participate_in_the_pipeline() {
     let env = Environment::new().with_function("add", |a: i64, b: i64| a + b);
     let module = compile("return add(20, 22);", &env).unwrap();
-    assert_eq!(
-        run_module(module, env).unwrap(),
-        Value::from(42i64)
-    );
+    assert_eq!(run_module(module, env).unwrap(), Value::from(42i64));
 }
 
 /// 宿主 native 函数返回的错误必须原样传回脚本。

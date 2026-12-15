@@ -21,4 +21,9 @@ mod support;
 
 mod embedding;
 mod error_boundary;
+#[cfg(feature = "serde")]
+mod gateway_flow;
+mod host_interop;
 mod pipeline;
+mod serde_interop;
+mod stack_usage;

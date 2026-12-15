@@ -286,6 +286,109 @@ impl VM {
 
 ---
 
+## 2.5 异步与 Rust 集成（2026-12-15 追加）
+
+这一节记录在 Phase 2 之后追加的一轮改造：让 evalit 能在 **tokio 上跑**
+（HTTP 网关场景），并与 Rust 做**双向**集成。
+
+### 2.5.1 为什么 biujs 不能直接照搬
+
+审查 biujs 的结论（`src/vm/mod.rs`、`src/vm/exec.rs`、`src/builtins/promise.rs`）：
+
+- biujs 的 `VM::run` 是**同步**的；它的 `await` 只是「当场把微任务队列抽干」
+  （`await_value` → `run_promise_jobs` 循环），**没有 `Waker`、没有事件循环**；
+- biujs 没有 tokio / futures 依赖，`Cargo.toml` 里根本没有异步运行时；
+- biujs 的 `Gc` 用 `PhantomData<*const T>` 故意做成 `!Send`，VM 因此**不能跨线程**；
+- biujs 的 `Promise` 是 ES 语义的状态机（Pending/Fulfilled/Rejected + reaction），
+  与 evalit 需要的「宿主 future 的句柄」不是一回事。
+
+所以：**biujs 提供的是 GC rooting 协议与 `NativeSpec` 分派的形状，异步模型要自己设计。**
+
+### 2.5.2 异步模型
+
+**核心决定：删掉 `async` cargo feature。**
+
+过去 `async` feature 会让 `VM::run` 在两种配置下**签名不同**（一边 `fn`，一边
+`async fn`），对使用者是陷阱。现在两个入口**始终都在**：
+
+| 入口 | 语义 |
+|---|---|
+| `VM::run(&mut self)` | 同步执行，阻塞当前线程；`await` 未就绪的 promise 直接报错 |
+| `VM::run_async(&mut self)` | 异步执行；`await` 未就绪的 promise 时**挂起**，把控制权交还调度器 |
+
+两者共用同一个核心循环 `run_core`（`async fn`）：同步入口用一次性 waker 驱动它
+一次，返回 `Pending` 就说明脚本在等未就绪的 promise，于是给出明确错误。
+
+**promise 的表示：`Value::Promise(TaskId)`，任务表由 VM 独占。**
+
+`Pin<Box<dyn Future>>` 是自引用结构：放进 GC 堆的 `RefCell` 里既无法安全轮询
+（借用冲突），也会被 GC 的槽位复用破坏 pin 稳定性。因此任务表
+（`src/runtime/vm/task.rs`）**不参与 GC**，由 `VM` 独占：
+
+- 挂起中的 future 不会被 GC 看见（它不持有 `Gc` 句柄时）；
+- 已完成任务里存放的 `Value` 由根集合（`VMRoots`）追踪，否则结果值里的 `Gc`
+  句柄会在下一次 GC 时失效。
+
+**宿主异步函数**：`Environment::define_async_function`。调用它会启动一个 future
+并立刻返回 promise 句柄；脚本 `await` 该句柄时引擎挂起。
+
+**根守卫**：宿主 future 若捕获了 `Value`，必须用 `VM::root(&value)` 钉住——
+脚本在 `await` 之前还会继续执行，GC 也照常运行。这个模式沿用 biujs 的
+`Root` / `Roots` RAII 守卫思路，但根栈换成 `Arc<Mutex<..>>`，让守卫能跨线程移动。
+
+### 2.5.3 栈占用：tokio 工作线程的硬约束
+
+tokio 工作线程默认只有 **2MB 栈**。第一版网关示例直接栈溢出，根因是
+`State.data_stack: [Value; STACK_MAX]`（4095 × 24B ≈ 100KB）**内联在 VM 里**：
+每移动一次 VM（`VM::new` 的返回值、`Script::build_vm`、异步 future 的状态机……）
+都要在栈上拷贝这么多。
+
+修法是把数据栈搬到堆上（`Box<[Value]>`），VM 因此只有几百字节，移动廉价。
+现在「编译 + 执行」整个流程在 **128KB 栈**内完成，并有
+`tests/system/stack_usage.rs` 把这个预算钉死（CI 里也跑）。
+
+### 2.5.4 Rust 集成
+
+两条互补的路径：
+
+| 需求 | 机制 | 位置 |
+|---|---|---|
+| **数据**（struct ↔ 脚本） | serde 桥接：字段映射，字段名按 serde 规则 | `src/runtime/serde_bridge.rs`（`serde` feature） |
+| **行为**（struct 的方法） | 宿主对象：字段读写直接落到宿主数据 | `src/runtime/host.rs` |
+
+**serde 桥接**：`Value` 实现 `Serialize`；`to_value(&T, &mut VM)` 与
+`from_value(&Value)` 提供任意 `T` 的双向转换。
+
+`Deserialize` **没有**为 `Value` 实现——反序列化要凭空造出数组 / map，而它们是
+**堆对象**，`Deserialize` 手上没有 VM。回路因此走
+「脚本值 → `serde_json::Value` → `T`」，中间的 `serde_json::Value` 是纯 Rust 数据。
+
+**宿主对象**：`HostObject::new("User", user).field_rw("name", get, set).method("greet", f)`。
+数据放在 `Arc<Mutex<..>>` 里，因此宿主对象可 `Clone`、克隆体共享同一份数据，
+脚本改了字段宿主立刻能看到。
+
+方法名在**编译期**校验：环境登记了宿主提供的方法名，它们和内建方法一样合法；
+运行期按**接收者**的方法表分派（不同宿主类型可以有同名方法）。字节码里
+方法键非负是内建方法 id（零名字分派），负数是宿主方法（常量池下标的补码）。
+
+**延迟物化**：环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），
+而堆在 VM 构造时才诞生。因此需要堆分配的值（数组 / map / 宿主对象）不能提前
+算好，只能延迟到 VM 就绪之后再物化（`Environment::insert_host` /
+`insert_host_object` → `VM::materialize_deferred`）。
+
+### 2.5.5 验收标准
+
+- [x] `VM::run` / `VM::run_async` 始终存在，没有 feature 分叉
+- [x] `VM` 是 `Send`：脚本能在 tokio 上 `spawn`
+- [x] `await` 宿主 future 会真正挂起（`tests/feature/async_support.rs`）
+- [x] 脚本引擎在 **128KB 栈**内跑完（`tests/system/stack_usage.rs`）
+- [x] serde 双向转换（`tests/system/serde_interop.rs`）
+- [x] 宿主对象的字段读写与方法调用是**双向**的（`tests/system/host_interop.rs`）
+- [x] HTTP 网关示例跑通（`examples/gateway.rs`）
+
+
+---
+
 ## 3. 详细技术设计
 
 ### 3.1 Gc<T> 实现细节

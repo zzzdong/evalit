@@ -17,21 +17,23 @@ keywords = ["interpreter", "scripting"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["async"]
-async = [ "futures", "parking_lot" ]
+default = []
+# serde 支持：让 Rust 的数据 struct 能双向转换成脚本值。
+serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
-futures = { version = "0.3", optional = true }
 log = "0.4"
-parking_lot = { version = "0.12", optional = true }
 pest = "2"
 pest_derive = "2"
 petgraph = "0.8"
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 
 
 [dev-dependencies]
 criterion = "0.6"
 env_logger = "0.11"
+http-body-util = "0.1"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 tokio = { version = "1", features = ["full"] }
@@ -40,3 +42,8 @@ tokio = { version = "1", features = ["full"] }
 [[bench]]
 name = "vm_benchmark"
 harness = false
+
+# HTTP 网关示例：需要 serde feature（数据桥接用到）。
+[[example]]
+name = "gateway"
+required-features = ["serde"]

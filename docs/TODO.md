@@ -130,6 +130,31 @@
 - [x] **Phase 1**：值表示与 GC 重构（`Value` 枚举 / `Object` 具体枚举 / `Gc<T>` 精确 GC /
       单数据栈 + 显式帧）
 - [x] **Phase 2**：NativeSpec 零名字分派 + 字节码验证器
+- [x] **异步与 Rust 集成**（追加轮次，见下）
+
+---
+
+## 追加轮次：异步与 Rust 集成（2026-12-15）
+
+### A1 异步模型
+- [x] 删掉 `async` cargo feature：`VM::run`（同步）与 `VM::run_async`（异步）始终都在
+- [x] `VM` 是 `Send`：`Gc<T>` 实现 `Send`/`Sync`、字符串改 `Arc<str>`、迭代器 `+ Send`
+- [x] promise 改为 `Value::Promise(TaskId)`；任务表由 VM 独占、不参与 GC
+- [x] 宿主异步函数：`Environment::define_async_function`
+- [x] 根守卫 `VM::root(&value)`：future 捕获的 `Value` 必须钉住
+- [x] `State.data_stack` 改 `Box<[Value]>`：VM 移动不再在栈上拷 ~100KB
+      （tokio 工作线程只有 2MB 栈，否则网关示例直接栈溢出）
+- [x] 栈预算钉死在 128KB（`tests/system/stack_usage.rs`，CI 也跑）
+- [x] `Script`：编译与执行分离，可挂护栏，`run` / `run_blocking` 两个入口
+
+### A2 Rust 集成
+- [x] `ToValue` / `FromValue` 公开且统一（原先有两份同名私有 trait）
+- [x] serde 桥接（`serde` feature）：`Value: Serialize`、`to_value` / `from_value` /
+      `value_to_json` / `json_to_value`
+- [x] 宿主对象 `HostObject`：字段读写直接落到宿主数据（双向），方法可注册
+- [x] 宿主方法名在编译期校验；运行期按接收者分派
+- [x] 需要堆的宿主值延迟物化（`Environment::insert_host` / `insert_host_object`）
+- [x] HTTP 网关示例（`examples/gateway.rs`）：tokio + hyper，四种用法实测通过
 
 ---
 

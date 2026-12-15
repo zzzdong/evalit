@@ -44,6 +44,15 @@ jobs:
     - name: Unit tests
       run: cargo test --lib
 
-    # 关闭默认 async feature 后的同步路径，必须同样全绿。
+    # serde feature：Rust 数据 struct ↔ 脚本值的双向桥接。
+    - name: Serde feature tests
+      run: cargo test --features serde --all-targets
+
+    # 关闭默认 feature 后的同步路径，必须同样全绿。
     - name: Run tests with no default features
       run: cargo test --no-default-features
+
+    # 异步入口要能在 tokio 工作线程（2MB 栈）上跑：
+    # 脚本引擎的栈占用不能超过这个预算。
+    - name: Tokio worker stack budget
+      run: cargo test --test system stack_usage

@@ -1,14 +1,18 @@
 //! 运行时值表示：直接枚举 + Gc<Object> 句柄。
 //!
 //! 设计要点：
-//! - `Value` 为 Clone 枚举，无堆分配开销（除了 Rc<str>/Gc<Object>）
+//! - `Value` 为 Clone 枚举，无堆分配开销（除了 Arc<str>/Gc<Object>）
 //! - 基本类型直存：Null、Bool、Int、Float、Char
-//! - 字符串使用 `Rc<str>` 共享不可变数据（后续可替换为 Wtf8Buf）
+//! - 字符串使用 `Arc<str>` 共享不可变数据（后续可替换为 Wtf8Buf）
 //! - 对象通过 `Gc<Object>` 精确 GC 管理
 //! - 移除 `ValueRef` 双重包装层
+//!
+//! `Value` 是 `Send` 的：脚本引擎要能在 tokio 上跑，宿主 future 完成后需要把
+//! 结果值送回持有堆的那一侧。为此字符串用 `Arc<str>`（而不是 `Rc<str>`），
+//! `Gc<T>` 也实现了 `Send`（见 `vm::gc` 里的安全契约说明）。
 
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::gc::{Gc, Heap};
 use super::object::Object;
@@ -22,8 +26,13 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Char(char),
-    String(Rc<str>),
+    String(Arc<str>),
     Object(Gc<Object>),
+    /// Promise 句柄：指向 `VM` 任务表里的一个任务。
+    ///
+    /// 它只是一个整数句柄，**不是** GC 对象——挂起的 future 由任务表
+    /// （`vm::task::TaskTable`）独占，见该模块的说明。
+    Promise(crate::runtime::vm::task::TaskId),
 }
 
 impl Value {
@@ -44,7 +53,7 @@ impl Value {
 
     pub fn from_constant(constant: &Constant, _heap: &mut super::gc::Heap) -> Self {
         match constant {
-            Constant::String(s) => Value::String(Rc::from(s.as_str())),
+            Constant::String(s) => Value::String(Arc::from(s.as_str())),
             Constant::Object(_) => Value::Null, // 未来扩展：Constant::Object(obj) => Value::Object(*obj),
         }
     }
@@ -74,7 +83,7 @@ impl Value {
     }
 
     /// 尝试作为字符串获取。
-    pub fn as_string(&self) -> Option<&Rc<str>> {
+    pub fn as_string(&self) -> Option<&Arc<str>> {
         match self {
             Value::String(s) => Some(s),
             _ => None,
@@ -97,6 +106,28 @@ impl Value {
         }
     }
 
+    /// 尝试作为数组获取（元素列表）。
+    pub fn as_array(&self) -> Option<Vec<Value>> {
+        match self {
+            Value::Object(gc) => match &*gc.borrow() {
+                Object::Array(arr) => Some(arr.iter().cloned().collect()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// 尝试作为映射获取（键值列表）。
+    pub fn as_map(&self) -> Option<Vec<(String, Value)>> {
+        match self {
+            Value::Object(gc) => match &*gc.borrow() {
+                Object::Map(map) => Some(map.entries().collect()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// 类型名称（用于调试/错误信息）。
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -107,6 +138,7 @@ impl Value {
             Value::Char(_) => "char",
             Value::String(_) => "string",
             Value::Object(_) => "object",
+            Value::Promise(_) => "promise",
         }
     }
 
@@ -120,6 +152,8 @@ impl Value {
             Value::Char(c) => *c != '\0',
             Value::String(s) => !s.is_empty(),
             Value::Object(_) => true,
+            // promise 本身是个句柄，永远为真（就像 JS 里对象永远为真）。
+            Value::Promise(_) => true,
         }
     }
 }
@@ -134,6 +168,7 @@ impl fmt::Display for Value {
             Value::Char(c) => write!(f, "{c}"),
             Value::String(s) => write!(f, "\"{s}\""),
             Value::Object(obj) => write!(f, "{obj}"),
+            Value::Promise(id) => write!(f, "<{id}>"),
         }
     }
 }
@@ -164,13 +199,13 @@ impl From<char> for Value {
 
 impl From<&str> for Value {
     fn from(s: &str) -> Self {
-        Value::String(Rc::from(s))
+        Value::String(Arc::from(s))
     }
 }
 
 impl From<String> for Value {
     fn from(s: String) -> Self {
-        Value::String(Rc::from(s.as_str()))
+        Value::String(Arc::from(s.as_str()))
     }
 }
 
@@ -180,8 +215,8 @@ impl From<Gc<Object>> for Value {
     }
 }
 
-impl From<Rc<str>> for Value {
-    fn from(s: Rc<str>) -> Self {
+impl From<Arc<str>> for Value {
+    fn from(s: Arc<str>) -> Self {
         Value::String(s)
     }
 }
@@ -298,7 +333,7 @@ impl Value {
     }
 
     /// 委派到底层 Object 的 make_iterator。
-    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value>>, RuntimeError> {
+    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value> + Send>, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().make_iterator(),
             _ => Err(RuntimeError::invalid_operation(
@@ -340,9 +375,10 @@ mod tests {
         assert_eq!(Value::null(), Value::Null);
         assert_eq!(Value::from(true), Value::Bool(true));
         assert_eq!(Value::from(42i64), Value::Int(42));
-        assert_eq!(Value::from(3.14f64), Value::Float(3.14));
+        // 用 1.5 而不是 3.14：后者是 π 的近似值，clippy 的 approx_constant 会拦。
+        assert_eq!(Value::from(1.5f64), Value::Float(1.5));
         assert_eq!(Value::from('a'), Value::Char('a'));
-        assert_eq!(Value::from("hello"), Value::String(Rc::from("hello")));
+        assert_eq!(Value::from("hello"), Value::String(Arc::from("hello")));
     }
 
     #[test]
@@ -350,9 +386,9 @@ mod tests {
         assert_eq!(Value::Null.type_name(), "null");
         assert_eq!(Value::Bool(true).type_name(), "bool");
         assert_eq!(Value::Int(42).type_name(), "int");
-        assert_eq!(Value::Float(3.14).type_name(), "float");
+        assert_eq!(Value::Float(1.5).type_name(), "float");
         assert_eq!(Value::Char('a').type_name(), "char");
-        assert_eq!(Value::String(Rc::from("x")).type_name(), "string");
+        assert_eq!(Value::String(Arc::from("x")).type_name(), "string");
     }
 
     #[test]
@@ -367,8 +403,8 @@ mod tests {
         assert!(Value::Float(f64::NAN).is_truthy()); // NaN 在 JS 中为真
         assert!(!Value::Char('\0').is_truthy());
         assert!(Value::Char('a').is_truthy());
-        assert!(!Value::String(Rc::from("")).is_truthy());
-        assert!(Value::String(Rc::from("x")).is_truthy());
+        assert!(!Value::String(Arc::from("")).is_truthy());
+        assert!(Value::String(Arc::from("x")).is_truthy());
     }
 
     #[test]
@@ -376,6 +412,6 @@ mod tests {
         let mut heap = Heap::new();
         let c = Constant::from("test");
         let v = Value::from_constant(&c, &mut heap);
-        assert_eq!(v, Value::String(Rc::from("test")));
+        assert_eq!(v, Value::String(Arc::from("test")));
     }
 }

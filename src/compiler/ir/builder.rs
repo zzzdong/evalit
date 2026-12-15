@@ -130,14 +130,14 @@ pub trait InstBuilder {
     fn call_method(
         &mut self,
         object: Value,
-        method: crate::runtime::vm::builtin::BuiltinMethod,
+        target: crate::compiler::ir::instruction::MethodTarget,
         args: Vec<Value>,
     ) -> Value {
         let dst = self.alloc();
 
         self.emit(Instruction::MethodCall {
             object,
-            method,
+            target,
             args,
             result: dst,
         });

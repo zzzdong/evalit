@@ -179,6 +179,18 @@ impl From<BlockId> for Value {
     }
 }
 
+/// 方法调用的目标。
+///
+/// - [`MethodTarget::Builtin`]：内建方法，编译期解析成 id，运行期**零名字分派**
+///   （按 id 直接取静态 `NativeSpec`）。
+/// - [`MethodTarget::Host`]：宿主注册的方法，名字放在常量池里；运行期按
+///   **接收者**的方法表分派（不同宿主类型可以有同名方法）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodTarget {
+    Builtin(crate::runtime::vm::builtin::BuiltinMethod),
+    Host(ConstantId),
+}
+
 #[derive(Debug, Clone)]
 pub enum Instruction {
     // Load and Move Instructions
@@ -237,7 +249,7 @@ pub enum Instruction {
     /// 内建方法调用：方法名在语义分析阶段已解析成 id，IR 里不再带名字。
     MethodCall {
         object: Value,
-        method: crate::runtime::vm::builtin::BuiltinMethod,
+        target: MethodTarget,
         args: Vec<Value>,
         result: Value,
     },
@@ -406,7 +418,7 @@ impl Instruction {
             } => (vec![], vec![*object, *property, *value]),
             Instruction::MethodCall {
                 object,
-                method: _,
+                target: _,
                 args,
                 result,
             } => {
@@ -544,11 +556,15 @@ impl std::fmt::Display for Instruction {
             }
             Instruction::MethodCall {
                 object,
-                method,
+                target,
                 args,
                 result: dst,
             } => {
-                write!(f, "{dst} = method_call {object}.{}", method.name())?;
+                let name = match target {
+                    MethodTarget::Builtin(method) => method.name(),
+                    MethodTarget::Host(_) => "<host method>",
+                };
+                write!(f, "{dst} = method_call {object}.{name}")?;
                 for arg in args {
                     write!(f, " ,{arg}")?;
                 }

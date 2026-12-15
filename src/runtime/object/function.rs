@@ -1,4 +1,7 @@
-use std::{fmt, marker::PhantomData};
+use std::fmt;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 
 use crate::{RuntimeError, Value, bytecode::FunctionId};
 
@@ -37,7 +40,11 @@ impl fmt::Debug for NativeFunction {
 }
 
 /// Function trait for external functions.
-pub trait Function: Send + 'static {
+///
+/// 要求 `Send + Sync`：宿主函数被 `Arc<dyn Function>` 持有，而 `Arc<dyn T>`
+/// 只有在 `T: Send + Sync` 时才是 `Send`——脚本引擎（`VM`）需要能跨线程移动，
+/// 这样宿主 future 在别的线程完成后，结果值才能送回持有堆的那一侧。
+pub trait Function: Send + Sync + 'static {
     fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
 }
 
@@ -48,7 +55,7 @@ pub struct IntoFunction<F, Args> {
 
 impl<F, Args> Function for IntoFunction<F, Args>
 where
-    F: Callable<Args> + Clone + Send,
+    F: Callable<Args> + Clone + Send + Sync,
     Args: 'static,
 {
     fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
@@ -78,11 +85,128 @@ where
     }
 }
 
-pub trait FromValue: Sized {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError>;
+/// 宿主函数的实参转换：用统一的 [`crate::runtime::convert::FromValue`]。
+pub use crate::runtime::convert::FromValue;
+
+/// 异步宿主函数。
+///
+/// 调用它会**立刻**返回一个 promise 句柄；future 在后台推进，脚本 `await`
+/// 这个句柄时引擎会挂起，等 future 就绪再继续。
+///
+/// # 约束
+///
+/// - future 会被挂进 VM 的任务表，因此必须 `'static`，**不能借用 VM**；
+/// - future 若捕获了 `Value`（含 `Gc` 句柄），必须用 [`crate::runtime::vm::root::Root`]
+///   守卫把它钉住，否则脚本在 `await` 之前继续执行时 GC 可能回收它；
+/// - 建议 future 只捕获普通 Rust 数据（`String`、配置等），这样最省心。
+pub trait AsyncFunction: Send + Sync + 'static {
+    /// 启动一次调用，返回 future。
+    fn start(
+        &self,
+        vm: &mut crate::runtime::VM,
+        args: &[Value],
+    ) -> Result<
+        Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>,
+        RuntimeError,
+    >;
 }
 
-pub trait Callable<Args>: Clone + Sized + 'static {
+/// 异步宿主函数的调用约定：`Args` 只是用来区分不同的参数形态。
+pub trait AsyncCallable<Args>: Clone + Send + Sync + Sized + 'static {
+    fn start(
+        &self,
+        vm: &mut crate::runtime::VM,
+        args: &[Value],
+    ) -> Result<
+        Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>,
+        RuntimeError,
+    >;
+
+    fn into_async_function(self) -> IntoAsyncFunction<Self, Args> {
+        IntoAsyncFunction {
+            func: self,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// 把 [`AsyncCallable`] 适配成 [`AsyncFunction`]。
+pub struct IntoAsyncFunction<F, Args> {
+    func: F,
+    _marker: PhantomData<fn(Args) -> ()>,
+}
+
+impl<F, Args> AsyncFunction for IntoAsyncFunction<F, Args>
+where
+    F: AsyncCallable<Args>,
+    Args: 'static,
+{
+    fn start(
+        &self,
+        vm: &mut crate::runtime::VM,
+        args: &[Value],
+    ) -> Result<
+        Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>,
+        RuntimeError,
+    > {
+        self.func.start(vm, args)
+    }
+}
+
+/// 最原始的异步宿主函数形态：自己取实参、自己拿 VM。
+impl<F, Fut> AsyncCallable<&[Value]> for F
+where
+    F: Fn(&mut crate::runtime::VM, &[Value]) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+{
+    fn start(
+        &self,
+        vm: &mut crate::runtime::VM,
+        args: &[Value],
+    ) -> Result<
+        Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>,
+        RuntimeError,
+    > {
+        Ok(Box::pin((self)(vm, args)))
+    }
+}
+
+/// 带类型参数的异步宿主函数：`Fn(&mut VM, A, B, ...) -> Future`。
+macro_rules! impl_async_callable {
+    ($($idx: expr => $arg: ident),+) => {
+        #[allow(non_snake_case)]
+        impl<F, Fut, $($arg,)*> AsyncCallable<($($arg,)*)> for F
+        where
+            F: Fn(&mut crate::runtime::VM, $($arg,)*) -> Fut + Clone + Send + Sync + 'static,
+            Fut: Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+            $( $arg: FromValue + 'static, )*
+        {
+            fn start(
+                &self,
+                vm: &mut crate::runtime::VM,
+                args: &[Value],
+            ) -> Result<
+                Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>,
+                RuntimeError,
+            > {
+                $(
+                    let $arg = <$arg>::from_value(
+                        args.get($idx).ok_or_else(|| RuntimeError::invalid_argument_count($idx + 1, args.len()))?,
+                    )?;
+                )*
+                Ok(Box::pin((self)(vm, $($arg,)*)))
+            }
+        }
+    }
+}
+
+impl_async_callable!(0=>T0);
+impl_async_callable!(0=>T0, 1=>T1);
+impl_async_callable!(0=>T0, 1=>T1, 2=>T2);
+impl_async_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3);
+impl_async_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4);
+
+pub trait Callable<Args>: Clone + Send + Sync + Sized + 'static {
     fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError>;
 
     fn into_function(self) -> IntoFunction<Self, Args> {
@@ -95,7 +219,7 @@ pub trait Callable<Args>: Clone + Sized + 'static {
 
 impl<F, Ret> Callable<&[Value]> for F
 where
-    F: Fn(&[Value]) -> Ret + Clone + 'static,
+    F: Fn(&[Value]) -> Ret + Clone + Send + Sync + 'static,
     Ret: IntoRet,
 {
     fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
@@ -105,7 +229,7 @@ where
 
 impl<F, Ret> Callable<()> for F
 where
-    F: Fn() -> Ret + Clone + 'static,
+    F: Fn() -> Ret + Clone + Send + Sync + 'static,
     Ret: IntoRet,
 {
     fn call(&self, _args: &[Value]) -> Result<Option<Value>, RuntimeError> {
@@ -118,7 +242,7 @@ macro_rules! impl_callable {
         #[allow(non_snake_case)]
         impl<F, Ret, $($arg,)*> Callable<($($arg,)*)> for F
         where
-            F: Fn($($arg,)*) -> Ret + Clone  + 'static,
+            F: Fn($($arg,)*) -> Ret + Clone + Send + Sync + 'static,
             Ret: IntoRet,
             $( $arg: FromValue + 'static, )*
         {
@@ -154,42 +278,3 @@ impl_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4, 5=>T5, 6=>T6, 7=>T7, 8=>T8, 9=
 impl_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4, 5=>T5, 6=>T6, 7=>T7, 8=>T8, 9=>T9, 10=>T10, 11=>T11, 12=>T12, 13=>T13);
 impl_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4, 5=>T5, 6=>T6, 7=>T7, 8=>T8, 9=>T9, 10=>T10, 11=>T11, 12=>T12, 13=>T13, 14=>T14);
 impl_callable!(0=>T0, 1=>T1, 2=>T2, 3=>T3, 4=>T4, 5=>T5, 6=>T6, 7=>T7, 8=>T8, 9=>T9, 10=>T10, 11=>T11, 12=>T12, 13=>T13, 14=>T14, 15=>T15);
-
-impl FromValue for i64 {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value
-            .as_int()
-            .ok_or_else(|| RuntimeError::invalid_type::<i64>(value))
-    }
-}
-
-impl FromValue for f64 {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value
-            .as_float()
-            .ok_or_else(|| RuntimeError::invalid_type::<f64>(value))
-    }
-}
-
-impl FromValue for bool {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value
-            .as_bool()
-            .ok_or_else(|| RuntimeError::invalid_type::<bool>(value))
-    }
-}
-
-impl FromValue for String {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        value
-            .as_string()
-            .map(|s| s.as_ref().to_string())
-            .ok_or_else(|| RuntimeError::invalid_type::<String>(value))
-    }
-}
-
-impl FromValue for Value {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        Ok(value.clone())
-    }
-}

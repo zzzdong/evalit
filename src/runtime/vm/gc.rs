@@ -28,6 +28,26 @@ pub struct Gc<T: ?Sized> {
 
 impl<T: ?Sized> Copy for Gc<T> {}
 
+/// `Gc<T>` 可以跨线程移动。
+///
+/// # Safety 契约
+///
+/// 句柄指向的槽位属于某个 `Heap`，而 `Heap` **由 `VM` 独占**。因此：
+///
+/// - 移动一个 `Gc` 句柄本身不改变堆的状态，句柄仍然指向同一个槽位；
+/// - 只要 `Heap` 不被两个线程同时访问，把句柄（以及持有它的 `Value` / `VM`）
+///   整体移动到另一个线程是安全的——堆也跟着一起移动了；
+/// - 句柄**不得**在 `VM` 被销毁后继续使用（这本来就是 `Gc` 的既有契约）。
+///
+/// 这条性质是「脚本引擎可以在 tokio 上跑」的前提：宿主 future 可能在另一个
+/// 线程上完成，届时需要把结果 `Value` 送回持有堆的那一侧。
+unsafe impl<T: ?Sized> Send for Gc<T> {}
+
+/// `Gc<T>` 不能被多个线程同时引用：它只是裸指针，别名访问没有同步保证。
+// SAFETY: `Gc` 不提供任何需要跨线程共享的可变访问路径；可变访问必须经由
+// `&mut Heap` 或 `RefCell`，二者都不是 `Sync`。
+unsafe impl<T: ?Sized> Sync for Gc<T> {}
+
 impl<T: ?Sized> Clone for Gc<T> {
     fn clone(&self) -> Self {
         *self

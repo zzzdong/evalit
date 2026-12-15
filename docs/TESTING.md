@@ -19,6 +19,11 @@
 | 性能 | `performance` | `tests/performance/` | 负载下结果还精确吗？资源会不会失控？ | ~1s |
 | 单元 | `--lib` | `src/unit_tests.rs` 等 | 纯函数的局部行为对不对？ | < 1s |
 
+> 组件目录下还有几个**按需**模块（需要 `serde` feature 或专门场景）：
+> `feature/async_support.rs`（await）、`system/host_interop.rs`（宿主对象）、
+> `system/serde_interop.rs`（serde 桥接）、`system/stack_usage.rs`（栈预算）。
+
+
 ## 为什么这样划分
 
 划分依据是**一条测试失败时能定位到的范围**：

@@ -13,7 +13,7 @@
 //! - `args`：实参（不含接收者）
 //! - `module`：当前模块，native 需要读取常量/符号表时使用
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::{
     RuntimeError,
@@ -21,7 +21,7 @@ use crate::{
     runtime::{
         VM, Value,
         gc::{Gc, Trace},
-        object::{Function, Object},
+        object::{AsyncFunction, Function, Object},
     },
 };
 
@@ -98,7 +98,15 @@ pub enum NativeFunctionObject {
     /// 所以宿主函数保留这一条 trait 分派路径；内建路径没有这条。
     Host {
         name: String,
-        callable: Rc<dyn Function>,
+        callable: Arc<dyn Function>,
+    },
+    /// 宿主注册的**异步**函数。
+    ///
+    /// 调用它会启动一个 future 并立刻返回 promise 句柄；脚本 `await` 该句柄时
+    /// 引擎挂起，等 future 就绪再继续。
+    AsyncHost {
+        name: String,
+        callable: Arc<dyn AsyncFunction>,
     },
 }
 
@@ -109,8 +117,16 @@ impl NativeFunctionObject {
     }
 
     /// 构造一个宿主注册的原生函数。
-    pub fn host(name: impl Into<String>, callable: Rc<dyn Function>) -> Self {
+    pub fn host(name: impl Into<String>, callable: Arc<dyn Function>) -> Self {
         NativeFunctionObject::Host {
+            name: name.into(),
+            callable,
+        }
+    }
+
+    /// 构造一个宿主注册的异步原生函数。
+    pub fn async_host(name: impl Into<String>, callable: Arc<dyn AsyncFunction>) -> Self {
+        NativeFunctionObject::AsyncHost {
             name: name.into(),
             callable,
         }
@@ -121,6 +137,7 @@ impl NativeFunctionObject {
         match self {
             NativeFunctionObject::Builtin(spec) => spec.name,
             NativeFunctionObject::Host { name, .. } => name,
+            NativeFunctionObject::AsyncHost { name, .. } => name,
         }
     }
 
@@ -137,6 +154,11 @@ impl NativeFunctionObject {
             NativeFunctionObject::Host { callable, .. } => callable
                 .call(args)
                 .map(|value| value.unwrap_or(Value::Null)),
+            NativeFunctionObject::AsyncHost { callable, .. } => {
+                // 启动 future 并登记到任务表；脚本拿到的是 promise 句柄。
+                let future = callable.start(vm, args)?;
+                Ok(vm.spawn_task(future))
+            }
         }
     }
 
@@ -153,6 +175,9 @@ impl NativeFunctionObject {
             NativeFunctionObject::Host { name, .. } => Err(RuntimeError::internal(format!(
                 "host native function `{name}` is not constructible"
             ))),
+            NativeFunctionObject::AsyncHost { name, .. } => Err(RuntimeError::internal(format!(
+                "host async native function `{name}` is not constructible"
+            ))),
         }
     }
 }
@@ -164,6 +189,9 @@ impl std::fmt::Debug for NativeFunctionObject {
                 write!(f, "<NativeFunction`{}`>", spec.display_name)
             }
             NativeFunctionObject::Host { name, .. } => write!(f, "<NativeFunction`{name}`>"),
+            NativeFunctionObject::AsyncHost { name, .. } => {
+                write!(f, "<AsyncNativeFunction`{name}`>")
+            }
         }
     }
 }

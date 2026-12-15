@@ -29,4 +29,5 @@ mod support;
 mod abi;
 mod bytecode_golden;
 mod regalloc;
+mod send;
 mod stack;

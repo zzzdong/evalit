@@ -204,7 +204,9 @@ mod ir_instruction {
             },
             Instruction::MethodCall {
                 object: var(0),
-                method: crate::runtime::vm::builtin::BuiltinMethod::Len,
+                target: crate::compiler::ir::instruction::MethodTarget::Builtin(
+                    crate::runtime::vm::builtin::BuiltinMethod::Len,
+                ),
                 args: vec![],
                 result: var(2),
             },

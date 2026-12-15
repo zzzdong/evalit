@@ -95,17 +95,13 @@ pub fn compile_script(script: &str) -> Arc<Module> {
 
 /// 在同步 / 异步两种 feature 配置下都能运行一个已编译的 Module。
 ///
-/// `async` feature 打开时 `VM::run` 是 future，关闭时是同步函数；
-/// 这里统一抹平差异，让系统测试与正确性测试不必写两套分支。
+/// 在同步模式下运行一个已编译的 Module，返回顶层值（无返回值时为 `Null`）。
+///
+/// VM 同时提供 `run`（同步）与 `run_async`（异步）两个入口；测试默认用同步
+/// 入口，需要验证异步路径的用例请直接调 `run_async`。
 pub fn run_module(module: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
     let mut vm = VM::new(module, env);
-
-    #[cfg(not(feature = "async"))]
     let ret = vm.run()?;
-
-    #[cfg(feature = "async")]
-    let ret = futures::executor::block_on(vm.run())?;
-
     Ok(ret.unwrap_or(Value::Null))
 }
 

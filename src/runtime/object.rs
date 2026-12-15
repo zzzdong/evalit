@@ -7,7 +7,7 @@
 //! - 为后续 `NativeSpec` 零名字分派预留结构
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     marker::PhantomData,
     rc::Rc,
@@ -28,17 +28,11 @@ mod range;
 mod structobject;
 mod tuple;
 
-#[cfg(feature = "async")]
-mod promise;
-
-pub use function::{Callable, Function, UserFunction};
+pub use function::{AsyncCallable, AsyncFunction, Callable, Function, UserFunction};
 pub use immd::Immd;
 pub use null::Null;
 pub use range::Range;
 pub use structobject::StructObject;
-
-#[cfg(feature = "async")]
-pub use promise::Promise;
 
 /// 运行时对象具体枚举。
 ///
@@ -55,6 +49,8 @@ pub enum Object {
     Function(FunctionObject),
     /// 原生函数：NativeSpec 入口（零名字分派）
     NativeFunction(NativeFunctionObject),
+    /// 宿主对象：Rust 值 + 脚本可见的字段 + 方法。
+    Host(super::host::HostObject),
     /// 区间
     Range(Range),
     /// 结构体实例
@@ -73,9 +69,6 @@ pub enum Object {
     String(StringObject),
     /// 迭代器
     Enumerator(Enumerator),
-    /// Promise（仅 async feature）
-    #[cfg(feature = "async")]
-    Promise(Promise),
 }
 
 impl Trace for Object {
@@ -85,6 +78,8 @@ impl Trace for Object {
             Object::Array(obj) => obj.trace(worklist),
             Object::Function(obj) => obj.trace(worklist),
             Object::NativeFunction(obj) => obj.trace(worklist),
+            // 宿主对象不持有 Gc 句柄（Rust 数据在堆外），无需追踪。
+            Object::Host(_) => {}
             Object::Range(obj) => obj.trace(worklist),
             Object::Struct(obj) => obj.trace(worklist),
             Object::Tuple(obj) => obj.trace(worklist),
@@ -94,8 +89,6 @@ impl Trace for Object {
             Object::Float(obj) => obj.trace(worklist),
             Object::String(obj) => obj.trace(worklist),
             Object::Enumerator(obj) => obj.trace(worklist),
-            #[cfg(feature = "async")]
-            Object::Promise(obj) => obj.trace(worklist),
         }
     }
 }
@@ -107,6 +100,7 @@ impl fmt::Display for Object {
             Object::Array(obj) => write!(f, "{obj:?}"),
             Object::Function(obj) => write!(f, "{obj:?}"),
             Object::NativeFunction(obj) => write!(f, "{obj:?}"),
+            Object::Host(obj) => write!(f, "{obj:?}"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
@@ -116,8 +110,6 @@ impl fmt::Display for Object {
             Object::Float(obj) => write!(f, "{obj:?}"),
             Object::String(obj) => write!(f, "{obj:?}"),
             Object::Enumerator(obj) => write!(f, "{obj:?}"),
-            #[cfg(feature = "async")]
-            Object::Promise(obj) => write!(f, "{obj:?}"),
         }
     }
 }
@@ -129,6 +121,7 @@ impl fmt::Debug for Object {
             Object::Array(obj) => write!(f, "{obj:?}"),
             Object::Function(obj) => write!(f, "{obj:?}"),
             Object::NativeFunction(obj) => write!(f, "{obj:?}"),
+            Object::Host(obj) => write!(f, "{obj:?}"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
@@ -138,8 +131,6 @@ impl fmt::Debug for Object {
             Object::Float(obj) => write!(f, "{obj:?}"),
             Object::String(obj) => write!(f, "{obj:?}"),
             Object::Enumerator(obj) => write!(f, "{obj:?}"),
-            #[cfg(feature = "async")]
-            Object::Promise(obj) => write!(f, "{obj:?}"),
         }
     }
 }
@@ -163,6 +154,14 @@ impl OrdinaryObject {
 
     pub fn set_property(&mut self, name: String, value: Value) {
         self.properties.insert(name, value);
+    }
+
+    /// 属性列表（serde 序列化对象时用）。
+    pub fn properties(&self) -> Vec<(String, Value)> {
+        self.properties
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
     }
 }
 
@@ -199,6 +198,11 @@ impl ArrayObject {
         Self {
             elements: Vec::with_capacity(cap),
         }
+    }
+
+    /// 用已有元素构造（宿主把 Rust 集合转成脚本数组时用）。
+    pub fn from_items(items: Vec<Value>) -> Self {
+        Self { elements: items }
     }
 
     pub fn len(&self) -> usize {
@@ -339,6 +343,20 @@ impl MapObject {
         self.entries.len()
     }
 
+    /// 键值列表（宿主把 Rust 集合转成脚本映射、读回时用）。
+    pub fn entries(&self) -> impl Iterator<Item = (String, Value)> + '_ {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+    }
+
+    /// 用已有条目构造（宿主把 Rust 集合转成脚本映射时用）。
+    pub fn from_entries(entries: BTreeMap<String, Value>) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<Value> {
         self.entries.get(key).cloned()
     }
@@ -404,11 +422,11 @@ impl Trace for FloatObject {
 /// 字符串包装对象（Value::String 为主存储，此处用于方法分派）。
 #[derive(Debug)]
 pub struct StringObject {
-    value: Rc<str>,
+    value: Arc<str>,
 }
 
 impl StringObject {
-    pub fn new(value: Rc<str>) -> Self {
+    pub fn new(value: Arc<str>) -> Self {
         Self { value }
     }
 
@@ -423,11 +441,13 @@ impl Trace for StringObject {
 
 /// 枚举器/迭代器对象。
 pub struct Enumerator {
-    iter: Box<dyn Iterator<Item = Value>>,
+    /// 迭代器必须是 `Send`：`Object` 要能跨线程移动（脚本引擎跑在 tokio 上时，
+    /// 宿主 future 可能在别的线程完成，结果值要送回持有堆的那一侧）。
+    iter: Box<dyn Iterator<Item = Value> + Send>,
 }
 
 impl Enumerator {
-    pub fn new(iter: Box<dyn Iterator<Item = Value>>) -> Self {
+    pub fn new(iter: Box<dyn Iterator<Item = Value> + Send>) -> Self {
         Self { iter }
     }
 
@@ -457,6 +477,7 @@ impl Object {
             Object::Array(_) => "array",
             Object::Function(_) => "function",
             Object::NativeFunction(_) => "native_function",
+            Object::Host(obj) => obj.type_name(),
             Object::Range(_) => "range",
             Object::Struct(_) => "struct",
             Object::Tuple(_) => "tuple",
@@ -466,8 +487,6 @@ impl Object {
             Object::Float(_) => "float",
             Object::String(_) => "string",
             Object::Enumerator(_) => "enumerator",
-            #[cfg(feature = "async")]
-            Object::Promise(_) => "promise",
         }
     }
 
@@ -610,6 +629,14 @@ impl Object {
                 }),
             },
             Object::Struct(st) => Ok(st.get_field(property).unwrap_or(Value::Null)),
+            // 宿主对象：字段直接落到宿主数据上（双向）。
+            Object::Host(host) => {
+                host.get_field(property)
+                    .ok_or_else(|| RuntimeError::MissingProperty {
+                        object: host.type_name().to_string(),
+                        property: property.to_string(),
+                    })
+            }
             _ => Err(RuntimeError::MissingProperty {
                 object: "Object".to_string(),
                 property: property.to_string(),
@@ -627,6 +654,17 @@ impl Object {
                 st.make_field(property.to_string(), value);
                 Ok(())
             }
+            // 宿主对象：写入直接落到宿主数据上（双向）。
+            Object::Host(host) => {
+                if host.set_field(property, value) {
+                    Ok(())
+                } else {
+                    Err(RuntimeError::MissingPropertySetter {
+                        object: host.type_name().to_string(),
+                        property: property.to_string(),
+                    })
+                }
+            }
             _ => Err(RuntimeError::MissingPropertySetter {
                 object: "Object".to_string(),
                 property: property.to_string(),
@@ -634,7 +672,7 @@ impl Object {
         }
     }
 
-    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value>>, RuntimeError> {
+    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value> + Send>, RuntimeError> {
         match self {
             Object::Array(arr) => {
                 let items: Vec<Value> = arr.iter().cloned().collect();
@@ -689,7 +727,7 @@ impl Object {
                         let chars: Vec<char> = s.as_str().chars().collect();
                         let (start, end) = r.get_range(chars.len())?;
                         let slice: String = chars[start..end].iter().collect();
-                        Ok(Value::String(Rc::from(slice)))
+                        Ok(Value::String(Arc::from(slice)))
                     }
                     _ => Err(RuntimeError::invalid_operation(
                         OperateKind::MakeSlice,
@@ -818,7 +856,7 @@ mod tests {
     #[test]
     fn object_string_wrapper() {
         let mut heap = Heap::new();
-        let s = StringObject::new(Rc::from("hello"));
+        let s = StringObject::new(Arc::from("hello"));
         let gc = heap.alloc(Object::String(s));
         if let Object::String(ref s) = *gc.borrow() {
             assert_eq!(s.as_str(), "hello");

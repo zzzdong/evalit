@@ -1,7 +1,8 @@
 //! VM 运行时：单栈 + 显式帧 + 精确 GC + 三档护栏。
 //!
 //! 设计要点：
-//! - `State.data_stack: [Value; STACK_MAX]`：值、实参、局部槽、寄存器备份统一存放
+//! - `State.data_stack: Box<[Value]>`：值、实参、局部槽、寄存器备份统一存放
+//!   （放堆上：`VM` 要能被廉价地移动，才能在 tokio 工作线程上跑）
 //! - `Value` 为 Copy 枚举，栈操作零开销
 //! - 控制信息收进 `Frame { return_pc, base }`，无独立 ctrl_stack
 //! - GC 安全点在指令边界：`gc_safepoint()` + 三档护栏（step/timeout/memory）
@@ -10,20 +11,24 @@
 pub mod builtin;
 pub mod gc;
 pub mod native;
+pub mod root;
+pub mod task;
 
 use std::{collections::HashMap, fmt, rc::Rc, sync::Arc, time::Instant};
 
-#[cfg(feature = "async")]
-use super::Promise;
 use super::{
     Enumerator, EnvVariable, Environment, NativeFunctionObject, Null, Object, Range, RuntimeError,
     UserFunction, Value,
+    environment::DeferredValue,
     gc::{Gc, Heap, Trace},
+    object::{ArrayObject, MapObject},
 };
 use crate::bytecode::{
     Bytecode, Constant, FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register,
 };
 use log::debug;
+use root::{Root, RootStack};
+use task::{TaskSlot, TaskTable};
 
 pub const STACK_MAX: usize = 0x0FFF;
 const GUARD_CHECK_INTERVAL: u64 = 1024;
@@ -35,6 +40,10 @@ pub struct VM {
     env: Environment,
     heap: Heap,
     global_object: Gc<Object>,
+    /// 任务表：挂起的宿主 future 与已完成的结果。
+    tasks: TaskTable,
+    /// 根栈：宿主异步函数用 `VM::root` 钉住的对象。
+    roots: RootStack,
     step_limit: Option<u64>,
     deadline: Option<Instant>,
     memory_limit_bytes: Option<usize>,
@@ -50,6 +59,8 @@ impl VM {
             env,
             heap,
             global_object: global_obj,
+            tasks: TaskTable::new(),
+            roots: root::new_root_stack(),
             step_limit: None,
             deadline: None,
             memory_limit_bytes: None,
@@ -75,9 +86,47 @@ impl VM {
     }
 
     /// 执行 VM，返回结果值。
-    #[cfg(feature = "async")]
-    pub async fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
+    ///
+    /// 这是**同步**入口：脚本里的 `await` 只能等待已经就绪的任务。
+    /// 碰到还没就绪的 future 会直接报错——同步上下文里没有事件循环，
+    /// 等待它就等于把工作线程堵死。
+    ///
+    /// 需要真正的异步等待时用 [`VM::run_async`]。
+    pub fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
+        // 用一次性 waker 驱动核心循环：没有 await 点时一次跑完；
+        // 有未就绪的 await 时核心循环返回 Pending，这里翻译成明确错误。
+        let mut core = Box::pin(self.run_core());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match core.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => Err(RuntimeError::RangeError(
+                "script awaits a pending promise; use run_async (or run_blocking)".into(),
+            )),
+        }
+    }
+
+    /// 异步执行 VM，返回结果值。
+    ///
+    /// 脚本 `await` 一个未就绪的 promise 时，本 future 会**挂起**并把控制权
+    /// 交还调度器（tokio 等），宿主 future 就绪后再继续执行。
+    ///
+    /// 返回的 future 是 `Send` 的（`VM` 是 `Send`），因此可以直接
+    /// `tokio::spawn`：
+    ///
+    /// ```ignore
+    /// let handle = tokio::spawn(async move { script.run().await });
+    /// ```
+    pub async fn run_async(&mut self) -> Result<Option<Value>, RuntimeError> {
+        self.run_core().await
+    }
+
+    /// 核心执行循环：同步与异步两个入口共用。
+    async fn run_core(&mut self) -> Result<Option<Value>, RuntimeError> {
         debug!("{}", self.program);
+
+        // 延迟值在这里物化：堆此刻才可用。
+        self.materialize_deferred()?;
 
         let mut steps = 0;
         let mut next_guard_check = GUARD_CHECK_INTERVAL;
@@ -121,17 +170,13 @@ impl VM {
                 }
 
                 Opcode::Await => {
-                    let promise = self.get_value(operands[1])?;
-                    let Value::Object(promise_obj) = promise else {
-                        return Err(RuntimeError::invalid_type::<Promise>(&promise));
-                    };
-                    match &*promise_obj.borrow() {
-                        #[cfg(feature = "async")]
-                        Object::Promise(_) => {
-                            return Err(RuntimeError::internal("await not yet implemented"));
-                        }
-                        _ => return Err(RuntimeError::internal("only can await promise")),
-                    }
+                    let awaited = self.get_value(operands[1])?;
+                    let value = self.await_value(awaited).await?;
+                    self.set_value(operands[0], value)?;
+                    // `run_instruction` 负责推进 pc，但这三个分支不走它：
+                    // `Halt` / 顶层 `Ret` 直接返回，`Await` 必须自己推进，
+                    // 否则会停在同一条指令上死循环。
+                    self.state.jump_offset(1);
                 }
 
                 _ => {
@@ -143,65 +188,143 @@ impl VM {
         Ok(None)
     }
 
-    /// 执行 VM（非 async 版本），返回结果值。
-    #[cfg(not(feature = "async"))]
-    pub fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
-        debug!("{}", self.program);
+    /// 等待一个值。
+    ///
+    /// - 非 promise 的值：按 JS 语义直接返回该值（`await 42` 得到 `42`）。
+    /// - 已完成的 promise：立即返回结果。
+    /// - 未完成的 promise：**挂起**本协程，把控制权交还调度器；
+    ///   future 就绪后从这里继续。
+    async fn await_value(&mut self, awaited: Value) -> Result<Value, RuntimeError> {
+        let Value::Promise(id) = awaited else {
+            return Ok(awaited);
+        };
 
-        let mut steps = 0;
-        let mut next_guard_check = GUARD_CHECK_INTERVAL;
+        let slot = self
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| RuntimeError::internal(format!("await on an unknown promise: {id}")))?;
 
-        while let Some(inst) = self.program.instructions.get(self.state.pc).cloned() {
-            // GC 安全点：指令边界
-            if self.heap.should_collect() {
-                self.gc_collect();
-            }
-
-            // 护栏检查（间隔化，避免热路径开销）
-            steps += 1;
-            if steps >= next_guard_check {
-                next_guard_check = steps + GUARD_CHECK_INTERVAL;
-                if self.step_limit.map_or(false, |lim| steps > lim) {
-                    return Err(RuntimeError::RangeError("step limit exceeded".into()));
-                }
-                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
-                    return Err(RuntimeError::RangeError("timeout".into()));
-                }
-                if self.memory_pressure() {
-                    return Err(RuntimeError::RangeError("memory limit exceeded".into()));
-                }
-            }
-
-            let Bytecode { opcode, operands } = inst;
-
-            match opcode {
-                Opcode::Halt => {
-                    // 无显式 return 的脚本自然结束，返回 null
-                    return Ok(Some(Value::Null));
-                }
-
-                Opcode::Ret => {
-                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方
-                    // 顶层（没有帧）返回即结束执行
-                    if !self.state.close_frame() {
-                        let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
-                        return Ok(Some(ret));
-                    }
-                }
-
-                Opcode::Await => {
-                    return Err(RuntimeError::internal(
-                        "await not supported without async feature",
-                    ));
-                }
-
-                _ => {
-                    self.run_instruction(&inst)?;
-                }
-            }
+        match slot {
+            TaskSlot::Ready(value) => return Ok(value.clone()),
+            TaskSlot::Failed(err) => return Err(err.clone()),
+            TaskSlot::Pending(_) => {}
         }
 
-        Ok(None)
+        // future 就地轮询：它已经在 `Pin<Box<..>>` 里，pin 是稳定的，
+        // 不需要把它从任务表里搬出来（搬出来会让「同一个 promise 被 await
+        // 两次」和「await 期间任务表被观察」变复杂）。
+        let outcome = {
+            let slot = self.tasks.get_mut(id).expect("slot checked above");
+            let TaskSlot::Pending(future) = slot else {
+                unreachable!("slot kind checked above")
+            };
+            future.as_mut().await
+        };
+
+        match outcome {
+            Ok(value) => {
+                *self.tasks.get_mut(id).expect("slot checked above") =
+                    TaskSlot::Ready(value.clone());
+                Ok(value)
+            }
+            Err(err) => {
+                *self.tasks.get_mut(id).expect("slot checked above") =
+                    TaskSlot::Failed(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// 登记一个挂起的宿主 future，返回脚本侧的 promise 句柄。
+    ///
+    /// 宿主函数用它把「异步操作」交给脚本：脚本拿到句柄后 `await` 它，
+    /// 引擎会在 future 就绪时恢复执行。
+    pub fn spawn_task(
+        &mut self,
+        future: impl std::future::Future<Output = Result<Value, RuntimeError>> + Send + 'static,
+    ) -> Value {
+        Value::Promise(self.tasks.spawn(future))
+    }
+
+    /// 任务表（供宿主查询任务状态）。
+    pub fn tasks(&self) -> &TaskTable {
+        &self.tasks
+    }
+
+    /// 把一个值钉成根，直到返回的守卫被 drop。
+    ///
+    /// 宿主注册的异步函数若捕获了 `Value`，必须用它在 future 存活期间保住对象
+    /// ——否则脚本在 `await` 之前继续执行时，GC 可能回收它。
+    pub fn root(&self, value: &Value) -> Option<Root> {
+        Root::new(value, Arc::clone(&self.roots))
+    }
+
+    /// 在堆上分配一个数组。
+    pub fn new_array(&mut self, items: Vec<Value>) -> Value {
+        let array = self
+            .heap
+            .alloc(Object::Array(ArrayObject::from_items(items)));
+        Value::Object(array)
+    }
+
+    /// 在堆上分配一个映射。
+    pub fn new_map(&mut self, entries: std::collections::BTreeMap<String, Value>) -> Value {
+        let map = self
+            .heap
+            .alloc(Object::Map(MapObject::from_entries(entries)));
+        Value::Object(map)
+    }
+
+    /// 在堆上分配一个普通对象（属性映射）。
+    pub fn new_object(&mut self, fields: std::collections::BTreeMap<String, Value>) -> Value {
+        let mut ordinary = super::object::OrdinaryObject::new();
+        for (key, value) in fields {
+            ordinary.set_property(key, value);
+        }
+        let object = self.heap.alloc(Object::Ordinary(ordinary));
+        Value::Object(object)
+    }
+
+    /// 在堆上分配一个宿主对象。
+    pub fn new_host_object(&mut self, host: super::host::HostObject) -> Value {
+        let object = self.heap.alloc(Object::Host(host));
+        Value::Object(object)
+    }
+
+    /// 调用宿主对象上的方法。
+    fn call_host_method(
+        &mut self,
+        receiver: Value,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        let Value::Object(gc) = receiver else {
+            return Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::PropertyCall,
+                format!("not callable: {receiver:?}"),
+            ));
+        };
+        let mut obj = gc.borrow_mut();
+        match &mut *obj {
+            Object::Host(host) => host.call_method(name, args),
+            other => Err(RuntimeError::MissingMethod {
+                object: other.type_name().to_string(),
+                method: name.to_string(),
+            }),
+        }
+    }
+
+    /// 把环境里的**延迟值**物化成真正的脚本值。
+    ///
+    /// 环境在 VM 之前就存在，而堆在 VM 构造时才诞生；因此需要堆分配的值
+    /// （数组、map、宿主对象）只能等到这一刻才算出来。
+    fn materialize_deferred(&mut self) -> Result<(), RuntimeError> {
+        let pending = self.env.take_deferred();
+        for (name, deferred) in pending {
+            let value = (deferred.factory())(self)?;
+            self.env.set_value(&name, value);
+        }
+        Ok(())
     }
 
     fn gc_collect(&mut self) {
@@ -212,14 +335,18 @@ impl VM {
             heap,
             global_object,
             env,
+            tasks,
+            roots,
             ..
         } = self;
-        let mut roots = VMRoots {
+        let mut roots_guard = VMRoots {
             state,
             global_object,
             env,
+            tasks,
+            roots,
         };
-        heap.collect(&mut roots);
+        heap.collect(&mut roots_guard);
     }
 
     fn memory_pressure(&self) -> bool {
@@ -478,6 +605,12 @@ impl VM {
                             let nf_gc = self.heap.alloc(Object::NativeFunction(nf_obj));
                             self.set_value(operands[0], Value::Object(nf_gc))?;
                         }
+                        // 延迟值在 VM 启动时已经物化；走到这里说明环境被改过了。
+                        Some(EnvVariable::Deferred(_)) => {
+                            return Err(RuntimeError::internal(
+                                "host value was not materialized before execution",
+                            ));
+                        }
                         None => {
                             return Err(RuntimeError::internal("undefined variable"));
                         }
@@ -645,14 +778,9 @@ impl VM {
             // Object Method Call
             Opcode::CallMethod => {
                 let object = self.get_value(operands[0])?;
-                // 方法名在编译期已经解析成 id：这里只做数组下标，不再有字符串匹配。
-                let method_index = operands[1].as_immd();
-                if method_index < 0 || method_index as usize >= builtin::BUILTIN_METHODS.len() {
-                    return Err(RuntimeError::internal(format!(
-                        "invalid builtin method id {method_index}"
-                    )));
-                }
-                let spec = builtin::BUILTIN_METHODS[method_index as usize].spec;
+                // 方法键：非负是内建方法 id（零名字分派），负数是宿主方法
+                // （编码的是常量池下标的补码）。
+                let method_key = operands[1].as_immd();
                 let arg_count = operands[2].as_immd() as usize;
                 // load args from stack
                 let mut args = Vec::with_capacity(arg_count);
@@ -660,9 +788,24 @@ impl VM {
                     let arg = self.state.call_arg(i, arg_count)?;
                     args.push(arg);
                 }
-                // NativeSpec 零名字分派：直接取静态入口。
-                let program = self.program.clone();
-                let ret = (spec.call)(self, object, &args, &program)?;
+
+                let ret = if method_key >= 0 {
+                    let index = method_key as usize;
+                    if index >= builtin::BUILTIN_METHODS.len() {
+                        return Err(RuntimeError::internal(format!(
+                            "invalid builtin method id {method_key}"
+                        )));
+                    }
+                    let spec = builtin::BUILTIN_METHODS[index].spec;
+                    // NativeSpec 零名字分派：直接取静态入口。
+                    let program = self.program.clone();
+                    (spec.call)(self, object, &args, &program)?
+                } else {
+                    // 宿主方法：按名字在**接收者**的方法表里找。
+                    let const_index = (-(method_key + 1)) as usize;
+                    let name = self.load_string(Operand::new_immd(const_index as isize))?;
+                    self.call_host_method(object, &name, &args)?
+                };
                 self.state.set_register(RETURN_REGISTER, ret)?;
             }
 
@@ -724,11 +867,11 @@ impl VM {
         }
     }
 
-    fn load_string(&self, operand: Operand) -> Result<Rc<str>, RuntimeError> {
+    fn load_string(&self, operand: Operand) -> Result<Arc<str>, RuntimeError> {
         let const_id = operand.as_immd();
         let name = &self.program.constants[const_id as usize];
         match name {
-            Constant::String(name) => Ok(Rc::from(name.as_str())),
+            Constant::String(name) => Ok(Arc::from(name.as_str())),
             Constant::Object(_) => Err(RuntimeError::internal("constant is not a string")),
         }
     }
@@ -740,9 +883,9 @@ impl VM {
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
-            (Value::String(a), Value::String(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
-            (Value::String(a), Value::Int(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
-            (Value::String(a), Value::Float(b)) => Ok(Value::String(Rc::from(format!("{a}{b}")))),
+            (Value::String(a), Value::String(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
+            (Value::String(a), Value::Int(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
+            (Value::String(a), Value::Float(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
             (Value::Object(obj), _) => obj.borrow().add(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Add,
@@ -886,6 +1029,8 @@ struct VMRoots<'a> {
     state: &'a mut State,
     global_object: &'a mut Gc<Object>,
     env: &'a Environment,
+    tasks: &'a TaskTable,
+    roots: &'a RootStack,
 }
 
 impl Trace for VMRoots<'_> {
@@ -912,6 +1057,22 @@ impl Trace for VMRoots<'_> {
                 }
             }
         }
+        // 已完成任务里存放的结果值：它们可能持有 Gc 句柄，必须是根。
+        for value in self.tasks.ready_values() {
+            if let Value::Object(gc) = value {
+                gc.trace(worklist);
+            }
+        }
+        // 宿主异步函数用 `VM::root` 钉住的对象。
+        {
+            let guard = self
+                .roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for gc in guard.iter() {
+                gc.trace(worklist);
+            }
+        }
     }
 }
 
@@ -927,7 +1088,13 @@ struct Frame {
 /// note: the stack is from bottom to top
 #[derive(Debug)]
 pub struct State {
-    pub data_stack: [Value; STACK_MAX],
+    /// 数据栈：值、实参、局部槽、寄存器备份统一存放。
+    ///
+    /// **放在堆上**（`Box<[Value]>` 而不是 `[Value; STACK_MAX]`）：这个数组有
+    /// 4095 个 `Value`，内联进 `State` 意味着 `VM` 有 ~100KB 大小——每移动一次
+    /// VM（`VM::new` 的返回值、`Script::build_vm`、异步 future 的状态机……）
+    /// 都要在栈上拷贝这么多，直接把 tokio 工作线程的 2MB 栈撑爆。
+    pub data_stack: Box<[Value]>,
     /// 16 个通用寄存器（R0..R15）；Rsp/Rbp 是栈寻址伪寄存器，不在寄存器文件里。
     pub registers: [Value; 16],
     frames: Vec<Frame>,
@@ -945,7 +1112,9 @@ impl Default for State {
 impl State {
     pub fn new() -> Self {
         Self {
-            data_stack: std::array::from_fn(|_| Value::Null),
+            // 用 `vec!` 而不是 `[Value::Null; STACK_MAX]`：前者直接在堆上建数组，
+            // 后者会先在栈上建好再搬进 Box。
+            data_stack: vec![Value::Null; STACK_MAX].into_boxed_slice(),
             registers: std::array::from_fn(|_| Value::Null),
             frames: Vec::new(),
             rsp: 0,

@@ -28,3 +28,5 @@ mod native;
 mod operators;
 mod structs;
 mod type_system;
+
+mod async_support;

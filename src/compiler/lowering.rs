@@ -4,7 +4,7 @@ use super::ast::syntax::*;
 use super::typing::{TypeContext, TypeDef};
 use crate::compiler::ir::{
     BlockId, FuncParam, FuncSignature, FunctionBuilder, InstBuilder, IrBuilder, IrFunction, IrUnit,
-    Name, Value,
+    Name, Value, instruction::MethodTarget,
 };
 use crate::compiler::symbol::SymbolTable;
 use crate::compiler::typing::{FunctionDef, StructDef};
@@ -505,13 +505,24 @@ impl<'a> ASTLower<'a> {
 
         let object = self.lower_expression(*object);
 
-        // 方法名在语义分析阶段已经校验过（未知方法名是编译错误），
-        // 这里解析成内建方法 id，IR 与字节码里都不再携带名字。
-        let method = crate::runtime::vm::builtin::builtin_method(&method).unwrap_or_else(|| {
-            unreachable!("method `{method}` should have been rejected by semantic analysis")
-        });
+        // 方法名在语义分析阶段已经校验过（未知方法名是编译错误）。
+        //
+        // - 内建方法：解析成 id，运行期**零名字分派**（按 id 取静态 spec）。
+        // - 宿主方法：名字放进常量池，运行期按**接收者**的方法表分派
+        //   （不同宿主类型可以有同名方法）。
+        let target = match crate::runtime::vm::builtin::builtin_method(&method) {
+            Some(method) => MethodTarget::Builtin(method),
+            None => {
+                // `make_constant` 返回的是 IR 的 `Value`（常量引用）。
+                let const_value = self.builder.make_constant(method.into());
+                let crate::compiler::ir::Value::Constant(const_id) = const_value else {
+                    unreachable!("make_constant must produce a constant")
+                };
+                MethodTarget::Host(const_id)
+            }
+        };
 
-        self.builder.call_method(object, method, args)
+        self.builder.call_method(object, target, args)
     }
 
     fn lower_call(&mut self, expr: CallExpression) -> Value {

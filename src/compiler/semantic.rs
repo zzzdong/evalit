@@ -55,6 +55,8 @@ pub struct SemanticAnalyzer<'a> {
     type_cx: &'a TypeContext,
     loop_depth: usize,
     symbol_table: SymbolTable<()>,
+    /// 宿主注册的方法名：它们和内建方法一样是合法的方法名。
+    host_method_names: std::collections::BTreeSet<String>,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -63,6 +65,7 @@ impl<'a> SemanticAnalyzer<'a> {
             type_cx,
             loop_depth: 0,
             symbol_table: SymbolTable::new(),
+            host_method_names: std::collections::BTreeSet::new(),
         }
     }
 
@@ -76,6 +79,8 @@ impl<'a> SemanticAnalyzer<'a> {
         for name in env.symbols.keys() {
             self.symbol_table.insert(name.clone(), ());
         }
+        // 宿主提供的方法名（宿主对象的方法表）。
+        self.host_method_names = env.host_method_names();
 
         // 第二阶段：分析所有语句
         for stmt in &program.stmts {
@@ -480,7 +485,12 @@ impl<'a> SemanticAnalyzer<'a> {
 
         // 方法名必须在编译期就解析成内建方法 id：运行期只按 id 取函数指针，
         // 名字匹配完全消失，所以这里解析不到就直接报编译错误。
-        if crate::runtime::vm::builtin::builtin_method(&expr.method).is_none() {
+        //
+        // 宿主注册的对象也可以提供方法：环境里登记了这些方法名，它们同样
+        // 是合法的（运行期再按接收者实际有没有这个方法来分派）。
+        if crate::runtime::vm::builtin::builtin_method(&expr.method).is_none()
+            && !self.host_method_names.contains(&expr.method)
+        {
             let span = expr
                 .args
                 .last()
@@ -489,10 +499,11 @@ impl<'a> SemanticAnalyzer<'a> {
             let available = crate::runtime::vm::builtin::builtin_method_names()
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(
-                ErrKind::UnknownMethod(format!("{} (available: {available})", expr.method))
-                    .with_span(span),
-            );
+            return Err(ErrKind::UnknownMethod(format!(
+                "{} (available: {available})",
+                expr.method
+            ))
+            .with_span(span));
         }
 
         Ok(())

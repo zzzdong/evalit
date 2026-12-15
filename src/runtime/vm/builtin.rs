@@ -13,7 +13,7 @@
 //! 一个 id 可以对应多个接收者类型（例如 `len` 对数组 / map / 字符串都存在）：
 //! 这种情况下 spec 内部按**接收者类型**分派，而不是按方法名分派。
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::{
     RuntimeError,
@@ -211,9 +211,12 @@ fn receiver_type(receiver: &Value) -> &'static str {
 }
 
 /// 接收者不是期望的类型时报错。
-fn wrong_receiver(receiver: &Value, expected: &str) -> RuntimeError {
+///
+/// `type_name` 必须在**取得可变借用之前**算好：可变借用期间再借用同一个
+/// `RefCell` 会 panic（"RefCell already mutably borrowed"）。
+fn wrong_receiver(type_name: &str, expected: &str) -> RuntimeError {
     RuntimeError::MissingMethod {
-        object: receiver_type(receiver).to_string(),
+        object: type_name.to_string(),
         method: expected.to_string(),
     }
 }
@@ -263,6 +266,7 @@ fn call_len(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_LEN;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     if let Some(len) = string_text(&receiver, |text| text.len() as i64) {
         return Ok(Value::Int(len));
     }
@@ -272,10 +276,10 @@ fn call_len(
             match &*obj {
                 Object::Array(arr) => Ok(Value::Int(arr.len() as i64)),
                 Object::Map(map) => Ok(Value::Int(map.len() as i64)),
-                _ => Err(wrong_receiver(&receiver, "len")),
+                _ => Err(wrong_receiver(type_name, "len")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "len")),
+        _ => Err(wrong_receiver(type_name, "len")),
     }
 }
 
@@ -287,6 +291,7 @@ fn call_clear(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_CLEAR;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let mut obj = gc.borrow_mut();
@@ -299,10 +304,10 @@ fn call_clear(
                     map.clear();
                     Ok(Value::Null)
                 }
-                _ => Err(wrong_receiver(&receiver, "clear")),
+                _ => Err(wrong_receiver(type_name, "clear")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "clear")),
+        _ => Err(wrong_receiver(type_name, "clear")),
     }
 }
 
@@ -314,6 +319,7 @@ fn call_push(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_PUSH;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let mut obj = gc.borrow_mut();
@@ -322,10 +328,10 @@ fn call_push(
                     arr.push(args[0].clone());
                     Ok(Value::Null)
                 }
-                _ => Err(wrong_receiver(&receiver, "push")),
+                _ => Err(wrong_receiver(type_name, "push")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "push")),
+        _ => Err(wrong_receiver(type_name, "push")),
     }
 }
 
@@ -337,15 +343,16 @@ fn call_pop(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_POP;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let mut obj = gc.borrow_mut();
             match &mut *obj {
                 Object::Array(arr) => Ok(arr.pop().unwrap_or(Value::Null)),
-                _ => Err(wrong_receiver(&receiver, "pop")),
+                _ => Err(wrong_receiver(type_name, "pop")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "pop")),
+        _ => Err(wrong_receiver(type_name, "pop")),
     }
 }
 
@@ -357,6 +364,7 @@ fn call_remove(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_REMOVE;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let mut obj = gc.borrow_mut();
@@ -383,10 +391,10 @@ fn call_remove(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(map.remove(key.as_ref()).unwrap_or(Value::Null))
                 }
-                _ => Err(wrong_receiver(&receiver, "remove")),
+                _ => Err(wrong_receiver(type_name, "remove")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "remove")),
+        _ => Err(wrong_receiver(type_name, "remove")),
     }
 }
 
@@ -398,6 +406,7 @@ fn call_get(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_GET;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let obj = gc.borrow();
@@ -408,10 +417,10 @@ fn call_get(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(map.get(key.as_ref()).unwrap_or(Value::Null))
                 }
-                _ => Err(wrong_receiver(&receiver, "get")),
+                _ => Err(wrong_receiver(type_name, "get")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "get")),
+        _ => Err(wrong_receiver(type_name, "get")),
     }
 }
 
@@ -423,6 +432,7 @@ fn call_set(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_SET;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let mut obj = gc.borrow_mut();
@@ -434,10 +444,10 @@ fn call_set(
                     map.set(key.to_string(), args[1].clone());
                     Ok(Value::Null)
                 }
-                _ => Err(wrong_receiver(&receiver, "set")),
+                _ => Err(wrong_receiver(type_name, "set")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "set")),
+        _ => Err(wrong_receiver(type_name, "set")),
     }
 }
 
@@ -449,6 +459,7 @@ fn call_has(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_HAS;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     match receiver {
         Value::Object(gc) => {
             let obj = gc.borrow();
@@ -459,10 +470,10 @@ fn call_has(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(Value::Bool(map.contains_key(key.as_ref())))
                 }
-                _ => Err(wrong_receiver(&receiver, "has")),
+                _ => Err(wrong_receiver(type_name, "has")),
             }
         }
-        _ => Err(wrong_receiver(&receiver, "has")),
+        _ => Err(wrong_receiver(type_name, "has")),
     }
 }
 
@@ -474,10 +485,11 @@ fn call_to_uppercase(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_TO_UPPERCASE;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     string_text(&receiver, |text| {
-        Value::String(Rc::from(text.to_uppercase()))
+        Value::String(Arc::from(text.to_uppercase()))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "to_uppercase"))
+    .ok_or_else(|| wrong_receiver(type_name, "to_uppercase"))
 }
 
 fn call_to_lowercase(
@@ -488,10 +500,11 @@ fn call_to_lowercase(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_TO_LOWERCASE;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     string_text(&receiver, |text| {
-        Value::String(Rc::from(text.to_lowercase()))
+        Value::String(Arc::from(text.to_lowercase()))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "to_lowercase"))
+    .ok_or_else(|| wrong_receiver(type_name, "to_lowercase"))
 }
 
 fn call_starts_with(
@@ -502,13 +515,14 @@ fn call_starts_with(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_STARTS_WITH;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     let prefix = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
     string_text(&receiver, |text| {
         Value::Bool(text.starts_with(prefix.as_ref()))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "starts_with"))
+    .ok_or_else(|| wrong_receiver(type_name, "starts_with"))
 }
 
 fn call_ends_with(
@@ -519,13 +533,14 @@ fn call_ends_with(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_ENDS_WITH;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     let suffix = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
     string_text(&receiver, |text| {
         Value::Bool(text.ends_with(suffix.as_ref()))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "ends_with"))
+    .ok_or_else(|| wrong_receiver(type_name, "ends_with"))
 }
 
 fn call_contains(
@@ -536,13 +551,14 @@ fn call_contains(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_CONTAINS;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     let substr = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
     string_text(&receiver, |text| {
         Value::Bool(text.contains(substr.as_ref()))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "contains"))
+    .ok_or_else(|| wrong_receiver(type_name, "contains"))
 }
 
 fn call_replace(
@@ -553,6 +569,7 @@ fn call_replace(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_REPLACE;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     let old = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
@@ -560,9 +577,9 @@ fn call_replace(
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(1, &args[1]))?;
     string_text(&receiver, |text| {
-        Value::String(Rc::from(text.replace(old.as_ref(), new.as_ref())))
+        Value::String(Arc::from(text.replace(old.as_ref(), new.as_ref())))
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "replace"))
+    .ok_or_else(|| wrong_receiver(type_name, "replace"))
 }
 
 fn call_split(
@@ -573,6 +590,7 @@ fn call_split(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_SPLIT;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     let delim = args[0]
         .as_string()
         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
@@ -581,7 +599,7 @@ fn call_split(
         let _ = delim;
         Value::Null
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "split"))
+    .ok_or_else(|| wrong_receiver(type_name, "split"))
 }
 
 fn call_trim(
@@ -592,8 +610,9 @@ fn call_trim(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_TRIM;
     check_arity(spec, args)?;
-    string_text(&receiver, |text| Value::String(Rc::from(text.trim())))
-        .ok_or_else(|| wrong_receiver(&receiver, "trim"))
+    let type_name = receiver_type(&receiver);
+    string_text(&receiver, |text| Value::String(Arc::from(text.trim())))
+        .ok_or_else(|| wrong_receiver(type_name, "trim"))
 }
 
 fn call_trim_start(
@@ -604,8 +623,11 @@ fn call_trim_start(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_TRIM_START;
     check_arity(spec, args)?;
-    string_text(&receiver, |text| Value::String(Rc::from(text.trim_start())))
-        .ok_or_else(|| wrong_receiver(&receiver, "trim_start"))
+    let type_name = receiver_type(&receiver);
+    string_text(&receiver, |text| {
+        Value::String(Arc::from(text.trim_start()))
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "trim_start"))
 }
 
 fn call_trim_end(
@@ -616,8 +638,9 @@ fn call_trim_end(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_TRIM_END;
     check_arity(spec, args)?;
-    string_text(&receiver, |text| Value::String(Rc::from(text.trim_end())))
-        .ok_or_else(|| wrong_receiver(&receiver, "trim_end"))
+    let type_name = receiver_type(&receiver);
+    string_text(&receiver, |text| Value::String(Arc::from(text.trim_end())))
+        .ok_or_else(|| wrong_receiver(type_name, "trim_end"))
 }
 
 fn call_chars(
@@ -628,11 +651,12 @@ fn call_chars(
 ) -> Result<Value, RuntimeError> {
     let spec = &SPEC_CHARS;
     check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
     string_text(&receiver, |_text| {
         // TODO: 需要 Heap 分配，暂时返回 null
         Value::Null
     })
-    .ok_or_else(|| wrong_receiver(&receiver, "chars"))
+    .ok_or_else(|| wrong_receiver(type_name, "chars"))
 }
 
 // ---------------------------------------------------------------------------

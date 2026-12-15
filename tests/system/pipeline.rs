@@ -91,29 +91,22 @@ fn module_exposes_a_consistent_snapshot() {
     assert_eq!(ret2, Value::from(7i64));
 }
 
-#[test]
-fn async_entry_matches_sync_entry() {
-    #[cfg(feature = "async")]
-    {
-        let script = "return 42;";
-        let env = Environment::new();
+#[tokio::test]
+async fn async_entry_matches_sync_entry() {
+    let script = "return 42;";
+    let env = Environment::new();
 
-        let module = compile(script, &env).unwrap();
-        let async_ret = futures::executor::block_on(async {
-            let mut vm = VM::new(module.clone(), env.clone());
-            vm.run().await.unwrap()
-        })
-        .unwrap();
-
-        let sync_ret = run_vm(module, env).unwrap();
-
-        assert_eq!(async_ret, Value::from(42i64));
-        assert_eq!(sync_ret, Value::from(42i64));
+    let module = compile(script, &env).unwrap();
+    let async_ret = {
+        let mut vm = VM::new(module.clone(), env.clone());
+        vm.run_async().await.unwrap()
     }
-    #[cfg(not(feature = "async"))]
-    {
-        // 非 async 模式下跳过此测试
-    }
+    .unwrap();
+
+    let sync_ret = run_vm(module, env).unwrap();
+
+    assert_eq!(async_ret, Value::from(42i64));
+    assert_eq!(sync_ret, Value::from(42i64));
 }
 
 #[test]

@@ -93,11 +93,11 @@ impl Codegen {
                     }
                     Instruction::MethodCall {
                         object,
-                        method,
+                        target,
                         args,
                         result,
                     } => {
-                        self.gen_method_call(object, method, &args, result);
+                        self.gen_method_call(object, target, &args, result);
                     }
 
                     // Load and Move Instructions
@@ -510,7 +510,7 @@ impl Codegen {
     fn gen_method_call(
         &mut self,
         object: Value,
-        method: crate::runtime::vm::builtin::BuiltinMethod,
+        target: crate::compiler::ir::instruction::MethodTarget,
         args: &[Value],
         result: Value,
     ) {
@@ -521,12 +521,21 @@ impl Codegen {
 
         self.spill_return_register();
         // 2. Call method on the object：实参按 rsp 相对读取。
-        //    操作数携带的是**内建方法 id**（编译期解析好的），不是方法名：
-        //    运行期直接按 id 取静态 spec，零名字分派。
+        //    操作数携带的是**方法键**：
+        //    - 非负：内建方法 id（运行期直接取静态 NativeSpec，零名字分派）
+        //    - 负数：宿主方法，编码的是常量池下标的补码
+        let method_key = match target {
+            crate::compiler::ir::instruction::MethodTarget::Builtin(method) => {
+                Operand::new_immd(method.as_usize() as isize)
+            }
+            crate::compiler::ir::instruction::MethodTarget::Host(const_id) => {
+                Operand::new_immd(-((const_id.as_usize() as isize) + 1))
+            }
+        };
         self.codes.push(Bytecode::triple(
             Opcode::CallMethod,
             callable,
-            Operand::new_immd(method.as_usize() as isize),
+            method_key,
             Operand::new_immd(args.len() as isize),
         ));
 

@@ -9,15 +9,7 @@ use crate::support::init_logger;
 
 fn run_vm(program: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
     let mut vm = VM::new(program, env);
-    #[cfg(not(feature = "async"))]
     let ret = vm.run().unwrap();
-
-    #[cfg(feature = "async")]
-    let ret = futures::executor::block_on(async {
-        let ret = vm.run().await;
-        ret.unwrap()
-    });
-
     Ok(ret.unwrap_or(Value::Null))
 }
 
@@ -150,7 +142,6 @@ fn test_rust_object_interop() {
     );
 }
 
-#[cfg(feature = "async")]
 mod async_embed {
     use evalit::{Environment, VM, Value, compile};
 
@@ -166,7 +157,7 @@ mod async_embed {
         let script = "return x * 2;";
         let program = compile(script, &env).unwrap();
         let mut vm = VM::new(program, env);
-        let retval = vm.run().await.unwrap().unwrap();
+        let retval = vm.run_async().await.unwrap().unwrap();
 
         assert_eq!(retval, Value::from(84i64));
     }
@@ -181,7 +172,7 @@ mod async_embed {
         let script = "return base + 1;";
         let program = compile(script, &env).unwrap();
         let mut vm = VM::new(program, env);
-        let retval = vm.run().await.unwrap().unwrap();
+        let retval = vm.run_async().await.unwrap().unwrap();
 
         assert_eq!(retval, Value::from(101i64));
     }

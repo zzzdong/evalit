@@ -594,7 +594,7 @@ impl<'a> SSABuilder<'a> {
             }
             Instruction::MethodCall {
                 object,
-                method: _,
+                target: _,
                 args,
                 result,
             } => {

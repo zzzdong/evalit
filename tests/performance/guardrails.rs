@@ -20,17 +20,9 @@ use crate::support::run_module;
 fn step_limit_stops_a_runaway_loop() {
     let module = compile("loop { }", &Environment::new()).expect("must compile");
 
-    #[cfg(not(feature = "async"))]
-    let result = {
-        let vm = evalit::VM::new(module, Environment::new()).with_step_limit(10_000);
-        let mut vm = vm;
-        vm.run()
-    };
-
-    #[cfg(feature = "async")]
     let result = {
         let mut vm = evalit::VM::new(module, Environment::new()).with_step_limit(10_000);
-        futures::executor::block_on(vm.run())
+        vm.run()
     };
 
     match result {
@@ -46,18 +38,10 @@ fn step_limit_stops_a_runaway_loop() {
 fn timeout_stops_a_runaway_loop() {
     let module = compile("loop { }", &Environment::new()).expect("must compile");
 
-    #[cfg(not(feature = "async"))]
     let result = {
         let mut vm =
             evalit::VM::new(module, Environment::new()).with_timeout(Duration::from_millis(50));
         vm.run()
-    };
-
-    #[cfg(feature = "async")]
-    let result = {
-        let mut vm =
-            evalit::VM::new(module, Environment::new()).with_timeout(Duration::from_millis(50));
-        futures::executor::block_on(vm.run())
     };
 
     match result {
@@ -83,16 +67,9 @@ fn memory_limit_stops_a_runaway_allocation() {
     "#;
     let module = compile(script, &Environment::new()).expect("must compile");
 
-    #[cfg(not(feature = "async"))]
     let result = {
         let mut vm = evalit::VM::new(module, Environment::new()).with_memory_limit(64 * 1024);
         vm.run()
-    };
-
-    #[cfg(feature = "async")]
-    let result = {
-        let mut vm = evalit::VM::new(module, Environment::new()).with_memory_limit(64 * 1024);
-        futures::executor::block_on(vm.run())
     };
 
     match result {

@@ -11,15 +11,7 @@ fn run_script(code: &str) -> Result<(), String> {
 
 fn run_vm(program: Arc<Module>, env: Environment) -> Value {
     let mut vm = VM::new(program, env);
-
-    #[cfg(not(feature = "async"))]
-    return vm.run().unwrap().unwrap();
-
-    #[cfg(feature = "async")]
-    {
-        use futures::executor::block_on;
-        return block_on(vm.run()).unwrap().unwrap();
-    }
+    vm.run().unwrap().unwrap()
 }
 
 fn bench_simple_math(c: &mut Criterion) {
