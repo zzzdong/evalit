@@ -303,3 +303,19 @@ fn test_deep_tail_recursion_completes() {
         .unwrap();
     assert_eq!(retval, 20100);
 }
+
+/// 非标识符可调用表达式此前会在 lowering 里直接 panic。
+#[test]
+fn test_immediately_invoked_closure() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        return (|x| { return x + 1; })(41);
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("immediate closure call failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 42);
+}

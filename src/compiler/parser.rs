@@ -182,6 +182,14 @@ fn parse_statement(pair: Pair<Rule>) -> Result<StatementNode> {
         }
         Rule::break_statement => Statement::Break,
         Rule::continue_statement => Statement::Continue,
+        // grammar 保留了 switch，但 AST/lowering/VM 尚未实现；
+        // 必须在解析层返回编译错误，不能让语法合法输入触发 panic。
+        Rule::switch_statement => {
+            return Err(ParseError::with_message(
+                pair.as_span(),
+                "switch statement is not supported yet",
+            ));
+        }
         _ => unreachable!("unknown statement: {pair:?}"),
     };
 

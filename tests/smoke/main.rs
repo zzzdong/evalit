@@ -183,6 +183,9 @@ fn invalid_scripts_never_panic() {
         "let f = |x| { return NoSuch{}; };", // 闭包体里的未定义结构体
         "for 1 in [1] {}",                   // literal pattern
         "enum E {}",                         // 空 enum 声明
+        "switch 1 { case 1: {} }",           // grammar 保留但尚未实现
+        "loop { let f = || { break; }; }",   // break 不能跨闭包边界
+        "loop { fn f() { break; } }",        // break 不能跨函数边界
     ];
 
     for script in BAD_SCRIPTS {

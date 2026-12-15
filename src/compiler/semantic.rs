@@ -145,12 +145,12 @@ impl<'a> SemanticAnalyzer<'a> {
         self.loop_depth += 1;
 
         // 分析循环体
-        self.analyze_block(&loop_stmt.body)?;
+        let result = self.analyze_block(&loop_stmt.body);
 
         // 减少循环深度
         self.loop_depth -= 1;
 
-        Ok(())
+        result
     }
 
     /// 分析While语句
@@ -165,12 +165,12 @@ impl<'a> SemanticAnalyzer<'a> {
         self.loop_depth += 1;
 
         // 分析循环体
-        self.analyze_block(&while_stmt.body)?;
+        let result = self.analyze_block(&while_stmt.body);
 
         // 减少循环深度
         self.loop_depth -= 1;
 
-        Ok(())
+        result
     }
 
     /// 分析For语句
@@ -178,24 +178,28 @@ impl<'a> SemanticAnalyzer<'a> {
         // 创建新的作用域
         self.symbol_table.enter_scope();
 
-        // 分析迭代器表达式
-        // self.analyze_expression(&mut for_stmt.iterable)?;
+        let result = (|| {
+            // 分析迭代器表达式
+            // self.analyze_expression(&mut for_stmt.iterable)?;
 
-        self.analyze_pattern(&for_stmt.pat, &for_stmt.iterable)?;
+            self.analyze_pattern(&for_stmt.pat, &for_stmt.iterable)?;
 
-        // 增加循环深度
-        self.loop_depth += 1;
+            // 增加循环深度
+            self.loop_depth += 1;
 
-        // 分析循环体
-        self.analyze_block(&for_stmt.body)?;
+            // 分析循环体
+            let result = self.analyze_block(&for_stmt.body);
 
-        // 减少循环深度
-        self.loop_depth -= 1;
+            // 减少循环深度
+            self.loop_depth -= 1;
+
+            result
+        })();
 
         // 恢复作用域
         self.symbol_table.leave_scope();
 
-        Ok(())
+        result
     }
 
     fn analyze_pattern(
@@ -271,7 +275,10 @@ impl<'a> SemanticAnalyzer<'a> {
 
     /// 分析函数定义
     fn analyze_function_item(&mut self, func: &FunctionItem) -> Result<(), SemanticError> {
-        // 创建新的作用域
+        // 函数体是新的控制流边界：外层循环的 break/continue 不能穿过函数。
+        // lowering 会为每个函数建立空的 loop_contexts，语义层必须同步。
+        let saved_loop_depth = self.loop_depth;
+        self.loop_depth = 0;
         self.symbol_table.enter_scope();
 
         // 添加参数到环境
@@ -280,12 +287,13 @@ impl<'a> SemanticAnalyzer<'a> {
         }
 
         // 分析函数体
-        self.analyze_block(&func.body)?;
+        let result = self.analyze_block(&func.body);
 
         // 恢复环境
         self.symbol_table.leave_scope();
+        self.loop_depth = saved_loop_depth;
 
-        Ok(())
+        result
     }
 
     fn analyze_struct_item(&mut self, _item: &StructItem) -> Result<(), SemanticError> {
@@ -515,12 +523,16 @@ impl<'a> SemanticAnalyzer<'a> {
         &mut self,
         closure: &ClosureExpression,
     ) -> Result<(), SemanticError> {
+        // 闭包也是新的控制流边界；外层循环的 loop_depth 不能泄漏进来。
+        let saved_loop_depth = self.loop_depth;
+        self.loop_depth = 0;
         self.symbol_table.enter_scope();
         for param in &closure.params {
             self.symbol_table.insert(&param.name, ());
         }
         let result = self.analyze_block(&closure.body);
         self.symbol_table.leave_scope();
+        self.loop_depth = saved_loop_depth;
         result
     }
 

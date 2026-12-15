@@ -537,33 +537,35 @@ impl<'a> ASTLower<'a> {
     fn lower_call(&mut self, expr: CallExpression) -> Value {
         let CallExpression { func, args } = expr;
 
-        let args: Vec<Value> = args
-            .into_iter()
-            .map(|arg| self.lower_expression(arg))
-            .collect();
-
-        match func.node {
-            Expression::Identifier(ident) => {
-                match self.builder.module().find_function(ident.name()) {
-                    Some(func) => self.builder.call_function(func.id, args),
-                    None => match self.symbols.lookup(ident.name()) {
-                        Some(var) => self.builder.make_call(var.0, args),
-                        // 环境变量既可能是 native 函数也可能是普通值：统一发
-                        // CallNative，由 VM 在运行时报 InvalidOperand，而不是
-                        // 在编译期 panic。名字不存在时 LoadEnv 也会报错。
-                        None => {
-                            let callable = self
-                                .builder
-                                .load_external_variable(ident.name().to_string());
-                            self.builder.make_call_native(callable, args)
-                        }
-                    },
-                }
+        if let Expression::Identifier(ident) = &func.node {
+            let name = ident.name().to_string();
+            if let Some(function) = self.builder.module().find_function(&name) {
+                let func_id = function.id;
+                let arg_vals = self.lower_args(args);
+                return self.builder.call_function(func_id, arg_vals);
             }
-            _ => {
-                unreachable!("call expression must be a member expression or identifier expression")
+            if let Some(var) = self.symbols.lookup(&name) {
+                let callable = var.0;
+                let arg_vals = self.lower_args(args);
+                return self.builder.make_call(callable, arg_vals);
             }
+            // 环境变量既可能是 native 函数也可能是普通值：统一发 CallNative，
+            // 由 VM 在运行时报 InvalidOperand，而不是在编译期 panic。
+            let callable = self.builder.load_external_variable(name);
+            let arg_vals = self.lower_args(args);
+            return self.builder.make_call_native(callable, arg_vals);
         }
+
+        // 任意可调用表达式：闭包字面量、调用结果等；VM 按值检查是否可调用。
+        let callable = self.lower_expression(*func);
+        let arg_vals = self.lower_args(args);
+        self.builder.make_call(callable, arg_vals)
+    }
+
+    fn lower_args(&mut self, args: Vec<ExpressionNode>) -> Vec<Value> {
+        args.into_iter()
+            .map(|arg| self.lower_expression(arg))
+            .collect()
     }
 
     fn lower_assign(&mut self, expr: AssignExpression) -> Value {
