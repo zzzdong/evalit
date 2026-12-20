@@ -227,9 +227,9 @@ fn string_stdlib_functions_under_load_are_exact() {
         total += s.len();
         total += s.to_uppercase().len();
         total += s.to_lowercase().len();
-        total += s.starts_with("he") as int;
-        total += s.ends_with("ld") as int;
-        total += s.contains("wor") as int;
+        if s.starts_with("he") { total += 1; }
+        if s.ends_with("ld") { total += 1; }
+        if s.contains("wor") { total += 1; }
     }
     return total;
     "#;
@@ -268,14 +268,14 @@ fn type_check_stdlib_functions_under_load_are_exact() {
     let script = r#"
     let total = 0;
     for i in 0..3000 {
-        total += is_int(i) as int;
-        total += is_float(3.14) as int;
-        total += is_string("x") as int;
+        if is_int(i) { total += 1; }
+        if is_float(3.14) { total += 1; }
+        if is_string("x") { total += 1; }
         total += to_string(i).len();
     }
     return total;
     "#;
-    // 每轮：1 + 1 + 1 + len(str(i))。i 从 0 到 2999
+    // 每轮：3 + len(str(i))。i 从 0 到 2999
     // 预期总计约 19890
     let result = eval_int(script);
     assert!(result > 0, "type check stdlib under load should produce positive result, got {result}");

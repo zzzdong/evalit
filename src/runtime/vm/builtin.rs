@@ -1377,6 +1377,9 @@ fn call_concat(
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
 
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+
     let mut items: Vec<Value> = match &receiver {
         Value::Object(gc) => {
             let obj = gc.borrow();
@@ -1401,7 +1404,18 @@ fn call_concat(
         }
     }
 
-    let result = vm.new_array(items);
+    // 先创建空数组并压栈作为 GC 根，避免在填充过程中被回收
+    let result = vm.new_array(Vec::new());
+    vm.state.push(result.clone())?;
+    let result_obj = result.as_object().unwrap();
+    let mut borrowed = result_obj.borrow_mut();
+    if let Object::Array(arr) = &mut *borrowed {
+        for v in items {
+            arr.push(v);
+        }
+    }
+    drop(borrowed);
+    let _ = vm.state.pop();
     Ok(result)
 }
 

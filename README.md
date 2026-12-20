@@ -6,7 +6,7 @@ A toy interpreter.
 # example
 
 ```rust
-use evalit::{Environment, Interpreter};
+use evalit::{Environment, Script};
 
 fn main() {
     let env = Environment::new();
@@ -25,7 +25,9 @@ fn main() {
     return sum;
     "#;
 
-    let ret = Interpreter::eval(script, env).expect("script should evaluate");
+    // 推荐用法：先编译，后执行（同一脚本可重复执行，可挂护栏）
+    let script = Script::compile(script, env)?;
+    let ret = script.run_blocking()?;
     println!("ret: {ret:?}");
     // ret: Some(Int(143))
 }

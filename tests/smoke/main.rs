@@ -270,8 +270,8 @@ fn core_case_expectations_match_actual_results() {
 #[test]
 fn new_stdlib_functions_are_callable() {
     let cases = [
-        ("print", "print('hello'); return 1;"),
-        ("println", "println('hello'); return 1;"),
+        ("print", r#"print("hello"); return 1;"#),
+        ("println", r#"println("hello"); return 1;"#),
         ("format", r#"return format("{}", 42);"#),
         ("max", "return max(1, 2);"),
         ("min", "return min(1, 2);"),
@@ -288,7 +288,7 @@ fn new_stdlib_functions_are_callable() {
         ("is_float", "return is_float(3.14);"),
         ("is_string", r#"return is_string("hi");"#),
         ("is_object", "return is_object([1]);"),
-        ("is_function", "return is_function(fn() { return 1; });"),
+        ("is_function", "fn f() { return 1; } return is_function(f);"),
         ("to_int", "return to_int(3.7);"),
         ("to_float", "return to_float(42);"),
         ("to_bool", "return to_bool(1);"),

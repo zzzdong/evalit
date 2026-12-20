@@ -12,16 +12,63 @@
 //! `Script` 就是为此准备的：它持有编译产物与环境，可以自由移动
 //! （`Send`），既能同步执行，也能异步执行。
 //!
-//! ```ignore
-//! // 网关里的典型用法
-//! let script = Script::compile(source, env)?;
+//! # 推荐用法：先编译，后执行
 //!
-//! // CPU 密集脚本：丢到阻塞线程池，工作线程不被占住
-//! let out = tokio::task::spawn_blocking(move || script.run_blocking()).await??;
+//! 这是 evalit 的**推荐用法**。先把源码编译成字节码 `Module`，得到
+//! `Script`，然后可以重复执行而无需重新编译：
 //!
-//! // 需要 await 宿主 I/O 的脚本：future 是 Send 的，可以直接 spawn
-//! let out = tokio::spawn(async move { script.run().await }).await??;
+//! ```rust
+//! use evalit::{Environment, Script};
+//!
+//! let env = Environment::new();
+//!
+//! // 1️⃣ 编译：源码 → 字节码 Module（一次即可，可缓存复用）
+//! let script = Script::compile(
+//!     "let s = 0; for i in 0..=100 { s += i; } return s;",
+//!     env.clone(),
+//! )?;
+//!
+//! // 2️⃣ 执行：字节码 → 值（可重复执行，可挂护栏）
+//! let ret = script.run_blocking()?;
+//! assert_eq!(ret, Some(evalit::Value::Int(5050)));
+//! # Ok::<_, evalit::Error<'static>>(())
 //! ```
+//!
+//! # 护栏：步数 / 超时 / 内存
+//!
+//! `Script::compile` 之后可以挂上执行护栏，防止脚本死循环或耗尽资源：
+//!
+//! ```rust
+//! # use evalit::{Environment, Script};
+//! # let env = Environment::new();
+//! let script = Script::compile("loop { }", env.clone())?
+//!     .with_step_limit(10_000)   // 最多执行 10 万步
+//!     .with_timeout(std::time::Duration::from_secs(1)); // 最多运行 1 秒
+//! # let _ = script;
+//! ```
+//!
+//! # 构造方式
+//!
+//! - [`Script::compile`]：从源码字符串编译，推荐方式；
+//! - [`Script::from_module`]：从已有的编译产物 `Arc<Module>` 构造，
+//!   适合跨线程共享同一份编译产物；
+//!
+//! # 执行方式
+//!
+//! - [`Script::run_blocking`]：同步阻塞执行，适合 CPU 密集脚本（配合
+//!   `tokio::task::spawn_blocking`）；
+//! - [`Script::run`]：异步执行，返回的 future 是 `Send` + `'static`，
+//!   可直接交给 `tokio::spawn`；
+//! - [`Script::run_blocking_as`] / [`Script::run_as`]：执行并把结果
+//!   转换成 Rust 类型 `T: FromValue`；
+//! - [`Script::run_blocking_serde`] / [`Script::run_serde`]：执行并用
+//!   serde 把结果反序列化为 `T: DeserializeOwned`。
+//!
+//! # 线程安全
+//!
+//! `Script` 实现 `Send` + `Sync`，可安全地在线程间传递和共享。
+//! 编译产物 `Module` 是 `Arc` 包装，多个 `Script` 可以共享同一份
+//! 字节码，每次执行会复制一份 `Environment`，互不干扰。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +78,9 @@ use crate::runtime::{Environment, VM};
 use crate::{Error, RuntimeError, Value};
 
 /// 一个已编译的脚本。
+///
+/// 持有编译产物 `Arc<Module>` 与执行环境 `Environment`，可独立移动
+///（`Send` + `Sync`）。既能同步执行，也能异步执行。
 #[derive(Debug, Clone)]
 pub struct Script {
     module: Arc<crate::bytecode::Module>,
@@ -45,6 +95,9 @@ impl Script {
     ///
     /// 编译阶段已经包含字节码验证（栈模拟、寄存器活跃、跳转目标、
     /// phi 参数、函数边界），不通过的话这里就会报错。
+    ///
+    /// 这是**推荐的入口**：先编译得到 `Script`，再通过
+    /// [`Script::run_blocking`] 或 [`Script::run`] 执行。
     pub fn compile(source: &str, env: Environment) -> Result<Self, Error<'_>> {
         let module = Compiler::new().compile(source, &env)?;
         Ok(Script {
@@ -54,6 +107,21 @@ impl Script {
             timeout: None,
             memory_limit: None,
         })
+    }
+
+    /// 从已有的编译产物 [`Module`] 构造 `Script`。
+    ///
+    /// 适合跨线程共享同一份编译产物，或在编译与执行分离的场景中
+    /// 使用（例如先在编译期把脚本编译成 `Module`，运行期再
+    /// 用不同的 `Environment` 执行）。
+    pub fn from_module(module: Arc<crate::bytecode::Module>, env: Environment) -> Self {
+        Script {
+            module,
+            env,
+            step_limit: None,
+            timeout: None,
+            memory_limit: None,
+        }
     }
 
     /// 限制执行步数（防止死循环）。
@@ -108,9 +176,9 @@ impl Script {
 
     /// **异步**执行。
     ///
-    /// 脚本 `await` 未就绪的 promise 时，本 future 会挂起并把控制权交还
-    /// 调度器。返回的 future 是 `Send` + `'static` 的，可以直接交给
-    /// `tokio::spawn`。
+    /// 脚本 `await` 未就绪的 promise 时，本 future 会挂起并把控制权
+    /// 交还调度器。返回的 future 是 `Send` + `'static` 的，可以直接
+    /// 交给 `tokio::spawn`。
     pub async fn run(self) -> Result<Option<Value>, Error<'static>> {
         let mut vm = self.build_vm();
         vm.run_async()
