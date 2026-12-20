@@ -675,6 +675,9 @@ impl<'a> SSABuilder<'a> {
             Instruction::MakeMap { dst } => {
                 SSABuilder::rename_definition(dst, new_versions);
             }
+            Instruction::MakeTable { dst } => {
+                SSABuilder::rename_definition(dst, new_versions);
+            }
             Instruction::IndexGet { dst, object, index } => {
                 SSABuilder::rename_definition(dst, new_versions);
                 SSABuilder::rename_use(object, stacks);

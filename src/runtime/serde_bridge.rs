@@ -664,6 +664,7 @@ struct ValueDeserializer<'v> {
 fn fields_of(obj: &Object) -> Result<Vec<(String, Value)>, RuntimeError> {
     match obj {
         Object::Map(map) => Ok(map.entries().collect()),
+        Object::Table(table) => Ok(table.string_entries()),
         Object::Ordinary(ordinary) => Ok(ordinary.properties()),
         Object::Struct(st) => Ok(st.entries().collect()),
         other => Err(RuntimeError::internal(format!(
@@ -709,7 +710,7 @@ impl<'de, 'v> Deserializer<'de> for ValueDeserializer<'v> {
                 match &*obj {
                     Object::Array(_) => visitor.visit_seq(SeqValues::new(items_of(&obj)?)),
                     Object::String(s) => visitor.visit_str(s.as_str()),
-                    Object::Map(_) | Object::Ordinary(_) | Object::Struct(_) => {
+                    Object::Map(_) | Object::Table(_) | Object::Ordinary(_) | Object::Struct(_) => {
                         visitor.visit_map(MapValues::new(fields_of(&obj)?))
                     }
                     other => Err(RuntimeError::internal(format!(
@@ -1053,6 +1054,14 @@ impl Serialize for Value {
                     Object::Map(map) => {
                         let mut map_ser = serializer.serialize_map(Some(map.len()))?;
                         for (key, item) in map.entries() {
+                            map_ser.serialize_entry(&key, &item)?;
+                        }
+                        map_ser.end()
+                    }
+                    Object::Table(table) => {
+                        let fields = table.string_entries();
+                        let mut map_ser = serializer.serialize_map(Some(fields.len()))?;
+                        for (key, item) in fields {
                             map_ser.serialize_entry(&key, &item)?;
                         }
                         map_ser.end()

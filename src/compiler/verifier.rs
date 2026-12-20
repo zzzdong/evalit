@@ -485,6 +485,7 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         // 算术 / 比较 / 逻辑：dst, src1, src2
         Opcode::Not
         | Opcode::Neg
+        | Opcode::Len
         | Opcode::Addx
         | Opcode::Subx
         | Opcode::Mulx
@@ -554,6 +555,7 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::MakeIter
         | Opcode::MakeArray
         | Opcode::MakeMap
+        | Opcode::MakeTable
         | Opcode::IndexGet
         | Opcode::MakeSlice
         | Opcode::MakeStruct

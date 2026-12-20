@@ -485,6 +485,7 @@ impl<'a> TypeChecker<'a> {
             Statement::Block(block) => self.check_block_statement(block),
             Statement::If(if_stmt) => self.check_if_statement(if_stmt),
             Statement::While(while_stmt) => self.check_while_statement(while_stmt),
+            Statement::Repeat(repeat_stmt) => self.check_repeat_statement(repeat_stmt),
             Statement::For(for_stmt) => self.check_for_statement(for_stmt),
             Statement::Loop(loop_stmt) => self.check_loop_statement(loop_stmt),
             Statement::Return(return_stmt) => self.check_return_statement(return_stmt),
@@ -540,6 +541,21 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.check_block_statement(&while_stmt.body)?;
+        Ok(())
+    }
+
+    fn check_repeat_statement(&mut self, repeat_stmt: &RepeatStatement) -> Result<(), TypeError> {
+        self.check_block_statement(&repeat_stmt.body)?;
+        let condition_type = self.check_expression(&repeat_stmt.condition)?;
+
+        if condition_type != Type::Boolean && condition_type != Type::Any {
+            return Err(ErrKind::TypeMismatch {
+                expected: Type::Boolean,
+                actual: condition_type,
+            }
+            .with_span(repeat_stmt.condition.span));
+        }
+
         Ok(())
     }
 
@@ -681,6 +697,7 @@ impl<'a> TypeChecker<'a> {
             Expression::Tuple(tuple) => self.check_tuple(tuple),
             Expression::Array(arr) => self.check_array(arr),
             Expression::Map(_map) => Ok(Type::Any), // 暂定Map类型为Any
+            Expression::Table(table) => self.check_table(table),
             Expression::Closure(closure) => self.check_closure(closure),
             Expression::Range(_range) => Ok(Type::Any), // 暂定Range类型为Any
             Expression::Slice(slice) => self.check_slice(slice),
@@ -726,6 +743,21 @@ impl<'a> TypeChecker<'a> {
     fn check_array(&mut self, _arr: &ArrayExpression) -> Result<Type, TypeError> {
         // 数组类型解析逻辑
         Ok(Type::Array)
+    }
+
+    fn check_table(&mut self, table: &TableExpression) -> Result<Type, TypeError> {
+        for entry in &table.entries {
+            match entry {
+                TableEntry::Positional(value) => {
+                    self.check_expression(value)?;
+                }
+                TableEntry::KeyValue { key, value } => {
+                    self.check_expression(key)?;
+                    self.check_expression(value)?;
+                }
+            }
+        }
+        Ok(Type::Any)
     }
 
     fn check_closure(&mut self, _closure: &ClosureExpression) -> Result<Type, TypeError> {
@@ -1530,6 +1562,17 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     Err(ErrKind::Message(format!(
                         "Cannot apply logical NOT to non-boolean type: {:?}",
+                        rhs_type
+                    ))
+                    .into())
+                }
+            }
+            PrefixOp::Len => {
+                if matches!(rhs_type, Type::String | Type::Array | Type::Any) {
+                    Ok(Type::Integer)
+                } else {
+                    Err(ErrKind::Message(format!(
+                        "Cannot take length of non-sized type: {:?}",
                         rhs_type
                     ))
                     .into())

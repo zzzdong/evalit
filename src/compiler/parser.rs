@@ -110,7 +110,9 @@ fn pratt_parser() -> &'static PrattParser<Rule> {
                 | Op::infix(Rule::div_operator, Assoc::Left)
                 | Op::infix(Rule::rem_operator, Assoc::Left))
             .op(Op::infix(Rule::pow_operator, Assoc::Right))
-            .op(Op::prefix(Rule::negative_operator) | Op::prefix(Rule::not_operator))
+            .op(Op::prefix(Rule::negative_operator)
+                | Op::prefix(Rule::not_operator)
+                | Op::prefix(Rule::length_operator))
             .op(Op::postfix(Rule::try_operator))
             .op(Op::infix(Rule::as_operator, Assoc::Left))
             .op(Op::infix(Rule::dot_operator, Assoc::Left))
@@ -167,6 +169,10 @@ fn parse_statement(pair: Pair<Rule>) -> Result<StatementNode> {
         Rule::while_statement => {
             let stat = parse_while_statement(pair)?;
             Statement::While(stat)
+        }
+        Rule::repeat_statement => {
+            let stat = parse_repeat_statement(pair)?;
+            Statement::Repeat(stat)
         }
         Rule::for_statement => {
             let stat = parse_for_statement(pair)?;
@@ -344,11 +350,27 @@ fn parse_while_statement(pair: Pair<Rule>) -> Result<WhileStatement> {
     Ok(WhileStatement { condition, body })
 }
 
+fn parse_repeat_statement(pair: Pair<Rule>) -> Result<RepeatStatement> {
+    let mut pairs = pair.into_inner();
+
+    let body = parse_block(pairs.next().unwrap())?;
+    let condition = parse_expression(pairs.next().unwrap())?;
+    Ok(RepeatStatement { body, condition })
+}
+
 fn parse_for_statement(pair: Pair<Rule>) -> Result<ForStatement> {
     let mut pairs = pair.into_inner();
 
     let pattern_pair = pairs.next().unwrap();
-    let pat = parse_pattern(pattern_pair)?;
+    let mut patterns = Vec::new();
+    for part in pattern_pair.into_inner() {
+        patterns.push(parse_pattern(part)?);
+    }
+    let pat = if patterns.len() == 1 {
+        patterns.pop().unwrap()
+    } else {
+        Pattern::Tuple(patterns)
+    };
     let iterable = parse_expression(pairs.next().unwrap())?;
     let body = parse_block(pairs.next().unwrap())?;
 
@@ -996,7 +1018,7 @@ fn parse_atom(pair: Pair<Rule>) -> Result<ExpressionNode> {
         Rule::literal => parse_literal(pair).map(Expression::Literal),
         Rule::tuple => parse_tuple(pair).map(Expression::Tuple),
         Rule::array => parse_array(pair).map(Expression::Array),
-        Rule::map => parse_map(pair).map(Expression::Map),
+        Rule::table_literal => parse_table_literal(pair),
         Rule::closure => parse_closure(pair).map(Expression::Closure),
         Rule::env => parse_env(pair).map(Expression::Environment),
         Rule::simple_path => parse_simple_path(pair).map(Expression::Path),
@@ -1154,30 +1176,58 @@ fn parse_array(pair: Pair<Rule>) -> Result<ArrayExpression> {
     Ok(ArrayExpression(elements?))
 }
 
-fn parse_map_item(pair: Pair<Rule>) -> Result<(ExpressionNode, ExpressionNode)> {
-    let mut pairs = pair.into_inner();
+fn parse_table_literal(pair: Pair<Rule>) -> Result<Expression> {
+    let mut entries = Vec::new();
+    let mut map_elements = Vec::new();
+    let mut all_map = true;
 
-    let key_pair = pairs.next().unwrap();
-    let key = parse_expression(key_pair.clone())?;
-    if !key.node().is_literal() {
-        return Err(ParseError::with_message(
-            key_pair.as_span(),
-            "map key must be literal".to_string(),
-        ));
+    for entry_pair in pair.into_inner() {
+        match entry_pair.as_rule() {
+            Rule::table_named_entry => {
+                all_map = false;
+                let mut parts = entry_pair.into_inner();
+                let name = parts.next().unwrap();
+                let name_span = Span::from_pair(&name);
+                let key = AstNode::new(
+                    Expression::Literal(LiteralExpression::String(name.as_str().to_string())),
+                    name_span,
+                );
+                let value = parse_expression(parts.next().unwrap())?;
+                entries.push(TableEntry::KeyValue { key, value });
+            }
+            Rule::table_indexed_entry => {
+                all_map = false;
+                let mut parts = entry_pair.into_inner();
+                let key = parse_expression(parts.next().unwrap())?;
+                let value = parse_expression(parts.next().unwrap())?;
+                entries.push(TableEntry::KeyValue { key, value });
+            }
+            Rule::table_colon_entry => {
+                let mut parts = entry_pair.into_inner();
+                let key = parse_expression(parts.next().unwrap())?;
+                let value = parse_expression(parts.next().unwrap())?;
+                if key.node().is_literal() && all_map {
+                    map_elements.push((key.clone(), value.clone()));
+                } else {
+                    all_map = false;
+                }
+                entries.push(TableEntry::KeyValue { key, value });
+            }
+            Rule::expression => {
+                all_map = false;
+                let value = parse_expression(entry_pair)?;
+                entries.push(TableEntry::Positional(value));
+            }
+            _ => unreachable!("unknown table entry: {entry_pair:?}"),
+        }
     }
 
-    let value = parse_expression(pairs.next().unwrap())?;
-
-    Ok((key, value))
-}
-
-fn parse_map(pair: Pair<Rule>) -> Result<MapExpression> {
-    let pairs = pair.into_inner();
-
-    let elements: Result<Vec<(ExpressionNode, ExpressionNode)>> =
-        pairs.map(parse_map_item).collect();
-
-    Ok(MapExpression(elements?))
+    let expr = if all_map {
+        Expression::Map(MapExpression(map_elements))
+    } else {
+        Expression::Table(TableExpression { entries })
+    };
+    Ok(expr)
 }
 
 fn parse_env(pair: Pair<Rule>) -> Result<EnvironmentExpression> {

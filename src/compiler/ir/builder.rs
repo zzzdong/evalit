@@ -267,10 +267,10 @@ pub trait InstBuilder {
         array
     }
 
-    fn make_map(&mut self) -> Value {
-        let map = self.alloc();
-        self.emit(Instruction::MakeMap { dst: map });
-        map
+    fn make_table(&mut self) -> Value {
+        let table = self.alloc();
+        self.emit(Instruction::MakeTable { dst: table });
+        table
     }
 
     fn index_get(&mut self, object: Value, index: Value) -> Value {

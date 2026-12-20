@@ -177,3 +177,36 @@ mod async_embed {
         assert_eq!(retval, Value::from(101i64));
     }
 }
+
+#[test]
+fn host_can_call_script_function_returned_by_script() {
+    init_logger();
+
+    let env = Environment::new();
+    let program = compile("let base = 10; return |x| { return x + base; };", &env).unwrap();
+    let mut vm = VM::new(program, env);
+    let func = vm.run().unwrap().expect("script returns a closure");
+
+    let result = vm.call_value(func.clone(), &[Value::from(5i64)]).unwrap();
+    assert_eq!(result, Value::from(15i64));
+
+    // 同一个函数可以重复调用，且闭包状态保持有效。
+    let result = vm.call_value(func, &[Value::from(7i64)]).unwrap();
+    assert_eq!(result, Value::from(17i64));
+}
+
+#[test]
+fn pcall_catches_host_function_errors() {
+    init_logger();
+
+    let env = Environment::new().with_function("boom", |_x: i64| -> Result<i64, RuntimeError> {
+        Err(RuntimeError::RangeError("host failure".into()))
+    });
+    let script = r#"
+    let outcome = pcall(boom, 1);
+    return !outcome[0] && outcome[1] == "Range error: host failure";
+    "#;
+    let program = compile(script, &env).unwrap();
+    let report = run_vm(program, env).unwrap();
+    assert_eq!(report, Value::from(true));
+}

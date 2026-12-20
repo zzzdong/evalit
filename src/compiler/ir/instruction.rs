@@ -298,6 +298,9 @@ pub enum Instruction {
     MakeMap {
         dst: Value,
     },
+    MakeTable {
+        dst: Value,
+    },
     MakeSlice {
         dst: Value,
         object: Value,
@@ -496,6 +499,7 @@ impl Instruction {
             Instruction::MakeArray { dst } => (vec![*dst], vec![]),
             Instruction::ArrayPush { array, value } => (vec![], vec![*array, *value]),
             Instruction::MakeMap { dst } => (vec![*dst], vec![]),
+            Instruction::MakeTable { dst } => (vec![*dst], vec![]),
             Instruction::IndexGet { dst, object, index } => (vec![*dst], vec![*object, *index]),
             Instruction::IndexSet {
                 object,
@@ -711,6 +715,9 @@ impl std::fmt::Display for Instruction {
             }
             Instruction::MakeMap { dst } => {
                 write!(f, "{dst} = make_map")
+            }
+            Instruction::MakeTable { dst } => {
+                write!(f, "{dst} = make_table")
             }
             Instruction::IndexGet { dst, object, index } => {
                 write!(f, "{dst} = index_get {object}[{index}]")

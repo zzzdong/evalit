@@ -105,6 +105,7 @@ pub enum Statement {
     For(ForStatement),
     While(WhileStatement),
     Loop(LoopStatement),
+    Repeat(RepeatStatement),
     If(IfStatement),
     Return(ReturnStatement),
     Expression(ExpressionNode),
@@ -185,6 +186,12 @@ pub struct WhileStatement {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RepeatStatement {
+    pub body: BlockStatement,
+    pub condition: ExpressionNode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ForStatement {
     pub pat: Pattern,
     pub iterable: ExpressionNode,
@@ -229,6 +236,7 @@ pub enum Expression {
     Tuple(TupleExpression),
     Array(ArrayExpression),
     Map(MapExpression),
+    Table(TableExpression),
     Closure(ClosureExpression),
     Range(RangeExpression),
     Slice(SliceExpression),
@@ -439,6 +447,8 @@ pub enum PrefixOp {
     Neg,
     /// !
     Not,
+    /// #
+    Len,
 }
 
 impl FromStr for PrefixOp {
@@ -448,6 +458,7 @@ impl FromStr for PrefixOp {
         match s {
             "-" => Ok(PrefixOp::Neg),
             "!" => Ok(PrefixOp::Not),
+            "#" => Ok(PrefixOp::Len),
             _ => Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!("Invalid unary op: {s}"),
@@ -505,6 +516,23 @@ pub struct ArrayExpression(pub Vec<ExpressionNode>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapExpression(pub Vec<(ExpressionNode, ExpressionNode)>);
+
+/// Lua 风格动态表字面量。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableExpression {
+    pub entries: Vec<TableEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableEntry {
+    /// 位置项：自动分配从 1 开始的整数键。
+    Positional(ExpressionNode),
+    /// `key: value` / `[key] = value` / `name = value`。
+    KeyValue {
+        key: ExpressionNode,
+        value: ExpressionNode,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnvironmentExpression(pub String);

@@ -134,6 +134,9 @@ impl<'a> ASTLower<'a> {
             Statement::While(while_stmt) => {
                 self.lower_while_stmt(while_stmt);
             }
+            Statement::Repeat(repeat_stmt) => {
+                self.lower_repeat_stmt(repeat_stmt);
+            }
             Statement::For(for_stmt) => {
                 self.lower_for_stmt(for_stmt);
             }
@@ -317,6 +320,29 @@ impl<'a> ASTLower<'a> {
 
         // 与 for/loop 一致地弹出循环上下文，否则后续 break/continue 会拿到
         // 已结束的 while 的目标块。
+        self.leave_loop_context();
+        self.builder.switch_to_block(after_blk);
+    }
+
+    fn lower_repeat_stmt(&mut self, repeat_stmt: RepeatStatement) {
+        let RepeatStatement { body, condition } = repeat_stmt;
+
+        let body_blk = self.create_block("repeat_body");
+        let cond_blk = self.create_block("repeat_condition");
+        let after_blk = self.create_block("repeat_after");
+
+        // continue 跳到条件判断；条件为真结束循环，为假回到循环体。
+        self.enter_loop_context(after_blk, cond_blk);
+
+        self.builder.jump(body_blk);
+        self.builder.switch_to_block(body_blk);
+        self.lower_block(body);
+        self.builder.jump(cond_blk);
+
+        self.builder.switch_to_block(cond_blk);
+        let cond = self.lower_expression(condition);
+        self.builder.br_if(cond, after_blk, body_blk);
+
         self.leave_loop_context();
         self.builder.switch_to_block(after_blk);
     }
@@ -690,6 +716,7 @@ impl<'a> ASTLower<'a> {
             Expression::Closure(closure) => self.lower_closure(closure),
             Expression::Array(array) => self.lower_array(array),
             Expression::Map(map) => self.lower_map(map),
+            Expression::Table(table) => self.lower_table(table),
             Expression::Slice(slice) => self.lower_slice(slice),
             Expression::Await(expr) => self.lower_await(*expr),
             Expression::Environment(env) => self.lower_environment(env),
@@ -946,15 +973,38 @@ impl<'a> ASTLower<'a> {
 
     fn lower_map(&mut self, expr: MapExpression) -> Value {
         let MapExpression(elements) = expr;
-        let map = self.builder.make_map();
+        let table = self.builder.make_table();
 
         for (key, value) in elements {
             let key = self.lower_literal(key.node.as_literal().unwrap());
             let elem = self.lower_expression(value);
-            self.builder.index_set(map, key, elem);
+            self.builder.index_set(table, key, elem);
         }
 
-        map
+        table
+    }
+
+    fn lower_table(&mut self, expr: TableExpression) -> Value {
+        let table = self.builder.make_table();
+        let mut positional = 1i64;
+
+        for entry in expr.entries {
+            match entry {
+                TableEntry::Positional(value) => {
+                    let value = self.lower_expression(value);
+                    let key = Value::Primitive(Primitive::Integer(positional));
+                    positional += 1;
+                    self.builder.index_set(table, key, value);
+                }
+                TableEntry::KeyValue { key, value } => {
+                    let key = self.lower_expression(key);
+                    let value = self.lower_expression(value);
+                    self.builder.index_set(table, key, value);
+                }
+            }
+        }
+
+        table
     }
 
     fn lower_await(&mut self, expr: ExpressionNode) -> Value {
@@ -1047,6 +1097,7 @@ impl<'a> ASTLower<'a> {
         match op {
             PrefixOp::Not => self.builder.unaryop(Opcode::Not, rhs),
             PrefixOp::Neg => self.builder.unaryop(Opcode::Neg, rhs),
+            PrefixOp::Len => self.builder.unaryop(Opcode::Len, rhs),
         }
     }
 

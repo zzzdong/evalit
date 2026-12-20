@@ -12,6 +12,7 @@ pub mod builtin;
 pub mod gc;
 pub mod native;
 pub mod root;
+pub mod stdlib;
 pub mod task;
 
 use std::{fmt, sync::Arc, time::Instant};
@@ -133,6 +134,164 @@ impl VM {
     /// ```
     pub async fn run_async(&mut self) -> Result<Option<Value>, RuntimeError> {
         self.run_core().await
+    }
+
+    /// 从宿主或内建函数同步调用一个脚本可调用值。
+    ///
+    /// 会完整保存/恢复寄存器、栈指针与 PC；脚本函数在独立帧中执行，
+    /// 执行期间的临时值都压在数据栈上，能被 GC 精确追踪。
+    /// 同步调用无法挂起未就绪的 promise：遇到 pending `await` 会返回错误。
+    pub fn call_value(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        let gc = match callable {
+            Value::Object(gc) => gc,
+            other => {
+                return Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Call,
+                    format!("value is not callable: {other:?}"),
+                ));
+            }
+        };
+        let script_id = {
+            let borrowed = gc.borrow();
+            match &*borrowed {
+                Object::Function(func) => Some(func.id),
+                Object::NativeFunction(_) => None,
+                other => {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Call,
+                        format!("{} is not callable", other.type_name()),
+                    ));
+                }
+            }
+        };
+
+        if let Some(func_id) = script_id {
+            return self.invoke_script_sync(gc, func_id, args);
+        }
+
+        let native = {
+            let borrowed = gc.borrow();
+            match &*borrowed {
+                Object::NativeFunction(nf) => nf.clone(),
+                _ => unreachable!("function kind checked above"),
+            }
+        };
+        let program = self.program.clone();
+        native.call(self, Value::Null, args, &program)
+    }
+
+    fn invoke_script_sync(
+        &mut self,
+        closure: Gc<Object>,
+        func_id: FunctionId,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        let entry =
+            *self
+                .program
+                .symtab
+                .get(&func_id)
+                .ok_or_else(|| RuntimeError::SymbolNotFound {
+                    name: format!("{func_id}"),
+                })?;
+
+        let saved_pc = self.state.pc;
+        let saved_rsp = self.state.rsp;
+        let saved_rbp = self.state.rbp;
+        let saved_registers = self.state.registers.clone();
+        let base_depth = self.state.frames.len();
+
+        // 把旧寄存器压进数据栈，作为嵌套执行期间的 GC 根。
+        for value in &saved_registers {
+            self.state.push(value.clone())?;
+        }
+        for arg in args.iter().rev() {
+            self.state.push(arg.clone())?;
+        }
+
+        let result = (|| -> Result<Value, RuntimeError> {
+            self.state.open_frame_with_closure(entry, Some(closure))?;
+            self.run_sync_until_depth(base_depth)
+        })();
+
+        self.state.frames.truncate(base_depth);
+        self.state.rsp = saved_rsp;
+        self.state.rbp = saved_rbp;
+        self.state.pc = saved_pc;
+        self.state.registers = saved_registers;
+
+        match result {
+            Ok(value) => {
+                // 结果也放进 R0：调用点会立即写入结果寄存器，在此之前
+                // 它是 GC 根（返回对象不会在分配时被误回收）。
+                let _ = self.state.set_register(RETURN_REGISTER, value.clone());
+                Ok(value)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 同步执行到帧深度回到 `base_depth`（供 `call_value` / `pcall` 使用）。
+    fn run_sync_until_depth(&mut self, base_depth: usize) -> Result<Value, RuntimeError> {
+        let mut steps = 0u64;
+        let mut next_guard_check = GUARD_CHECK_INTERVAL;
+
+        loop {
+            if self.gc_stress || self.heap.should_collect() {
+                self.gc_collect();
+            }
+            steps += 1;
+            if steps >= next_guard_check {
+                next_guard_check = steps + GUARD_CHECK_INTERVAL;
+                if self.step_limit.map_or(false, |lim| steps > lim) {
+                    return Err(RuntimeError::RangeError("step limit exceeded".into()));
+                }
+                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
+                    return Err(RuntimeError::RangeError("timeout".into()));
+                }
+                if self.memory_pressure() {
+                    return Err(RuntimeError::RangeError("memory limit exceeded".into()));
+                }
+            }
+
+            let inst = self
+                .program
+                .instructions
+                .get(self.state.pc)
+                .cloned()
+                .ok_or_else(|| RuntimeError::internal("pc out of bounds during nested call"))?;
+
+            match inst.opcode {
+                Opcode::Ret => {
+                    let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
+                    let closed = self.state.close_frame();
+                    if !closed || self.state.frames.len() <= base_depth {
+                        return Ok(ret);
+                    }
+                }
+                Opcode::Halt => {
+                    return Err(RuntimeError::internal("script halted during nested call"));
+                }
+                Opcode::Await => {
+                    let awaited = self.get_value(inst.operands[1])?;
+                    let value = match awaited {
+                        Value::Promise(id) => match self.tasks.get(id) {
+                            Some(TaskSlot::Ready(value)) => value.clone(),
+                            Some(TaskSlot::Failed(err)) => return Err(err.clone()),
+                            _ => {
+                                return Err(RuntimeError::RangeError(
+                                    "protected call cannot suspend on a pending promise".into(),
+                                ));
+                            }
+                        },
+                        other => other,
+                    };
+                    self.set_value(inst.operands[0], value)?;
+                    self.state.jump_offset(1);
+                }
+                _ => self.run_instruction(&inst)?,
+            }
+        }
     }
 
     /// 核心执行循环：同步与异步两个入口共用。
@@ -540,6 +699,11 @@ impl VM {
                 let value = self.negate_value(value)?;
                 self.set_value(operands[0], value)?;
             }
+            Opcode::Len => {
+                let value = self.get_value(operands[1])?;
+                let len = value.len()?;
+                self.set_value(operands[0], Value::Int(len))?;
+            }
             Opcode::And => {
                 let lhs = self.get_value(operands[1])?;
                 let rhs = self.get_value(operands[2])?;
@@ -713,6 +877,13 @@ impl VM {
                     .heap
                     .alloc(Object::Map(super::object::MapObject::new()));
                 self.set_value(operands[0], Value::Object(map))?;
+            }
+
+            Opcode::MakeTable => {
+                let table = self
+                    .heap
+                    .alloc(Object::Table(super::object::TableObject::new()));
+                self.set_value(operands[0], Value::Object(table))?;
             }
 
             Opcode::MakeSlice => {

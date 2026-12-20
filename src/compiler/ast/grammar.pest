@@ -13,6 +13,7 @@ statement = {
   | switch_statement
   | loop_statement
   | while_statement
+  | repeat_statement
   | for_statement
   | return_statement
   | continue_statement
@@ -100,8 +101,13 @@ loop_statement = { "loop" ~ block }
 /// While Statement
 while_statement = { "while" ~ expression ~ block }
 
+/// Repeat Statement
+repeat_statement = { "repeat" ~ block ~ "until" ~ expression ~ ";"? }
+
 /// For Statment
-for_statement = { "for" ~ pattern ~ "in" ~ expression ~ block }
+for_statement = { "for" ~ for_pattern ~ "in" ~ expression ~ block }
+
+for_pattern = { pattern ~ ("," ~ pattern)* }
 
 /// Return Statment
 return_statement = { "return" ~ expression? ~ ";" }
@@ -196,7 +202,7 @@ atom = {
   | identifier
   | tuple
   | array
-  | map
+  | table_literal
   | closure
   | env
 }
@@ -212,11 +218,16 @@ tuple = { "(" ~ (((expression ~ ",")+ ~ expression) | (expression ~ ",")) ~ ")" 
 /// Array
 array = { "[" ~ (expression ~ ("," ~ expression)*)? ~ ","? ~ "]" }
 
-/// map item
-map_item = { expression ~ ":" ~ expression }
+/// Lua-style table / map literal
+table_literal = { "{" ~ (table_entry ~ ("," ~ table_entry)* ~ ","?)? ~ "}" }
 
-/// map
-map = { "{" ~ (map_item ~ ("," ~ map_item)*)? ~ ","? ~ "}" }
+table_entry = _{ table_named_entry | table_indexed_entry | table_colon_entry | expression }
+
+table_named_entry = { identifier ~ "=" ~ expression }
+
+table_indexed_entry = { "[" ~ expression ~ "]" ~ "=" ~ expression }
+
+table_colon_entry = { expression ~ ":" ~ expression }
 
 /// Literal
 literal = { null | boolean | float | integer | string | character }
@@ -255,7 +266,7 @@ opening_brack = { "[" }
 closing_brack = { "]" }
 
 /// Possible predicates for a rule.
-prefix_operator = _{ not_operator | negative_operator }
+prefix_operator = _{ not_operator | negative_operator | length_operator }
 
 /// Branches or sequences.
 infix_operator = _{
@@ -326,6 +337,9 @@ not_operator = { "!" }
 
 /// A negative operator.
 negative_operator = { "-" }
+
+/// A length operator.
+length_operator = { "#" }
 
 /// A as cast
 as_operator = { "as" }
@@ -486,7 +500,6 @@ keywords = _{
   | "static"
   | "mut"
   | "use"
-  | "type"
   | "impl"
   | "as"
   | "pub"
@@ -504,6 +517,8 @@ keywords = _{
   | "for"
   | "in"
   | "while"
+  | "repeat"
+  | "until"
   | "loop"
   | "async"
   | "await"

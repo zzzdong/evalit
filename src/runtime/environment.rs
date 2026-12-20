@@ -76,10 +76,12 @@ impl Default for Environment {
 
 impl Environment {
     pub fn new() -> Self {
-        Environment {
+        let mut env = Environment {
             symbols: BTreeMap::new(),
             native_functions: BTreeMap::new(),
-        }
+        };
+        crate::runtime::vm::stdlib::install_builtins(&mut env);
+        env
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {

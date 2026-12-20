@@ -146,6 +146,8 @@ pub enum Opcode {
     Not,
     /// neg dst, src
     Neg,
+    /// len dst, src
+    Len,
     /// addx dst, src1, src2 (object addition)
     Addx,
     /// subx dst, src1, src2 (object subtraction)
@@ -200,6 +202,8 @@ pub enum Opcode {
     ArrayPush,
     /// make_map dst
     MakeMap,
+    /// make_table dst
+    MakeTable,
     /// index_get dst, obj, idx
     IndexGet,
     /// index_set obj, idx, value
@@ -256,6 +260,7 @@ impl fmt::Display for Opcode {
             Opcode::Mov => write!(f, "mov"),
             Opcode::Not => write!(f, "not"),
             Opcode::Neg => write!(f, "neg"),
+            Opcode::Len => write!(f, "len"),
             Opcode::Addx => write!(f, "addx"),
             Opcode::Subx => write!(f, "subx"),
             Opcode::Mulx => write!(f, "mulx"),
@@ -280,6 +285,7 @@ impl fmt::Display for Opcode {
             Opcode::MakeArray => write!(f, "make_array"),
             Opcode::ArrayPush => write!(f, "array_push"),
             Opcode::MakeMap => write!(f, "make_map"),
+            Opcode::MakeTable => write!(f, "make_table"),
             Opcode::IndexGet => write!(f, "index_get"),
             Opcode::IndexSet => write!(f, "index_set"),
             Opcode::MakeSlice => write!(f, "make_slice"),
@@ -491,6 +497,7 @@ pub enum OperateKind {
     Display,
     TypeCast,
     Await,
+    Length,
 }
 
 impl fmt::Display for OperateKind {
@@ -520,6 +527,7 @@ impl fmt::Display for OperateKind {
             OperateKind::Display => write!(f, "display"),
             OperateKind::TypeCast => write!(f, "type_cast"),
             OperateKind::Await => write!(f, "await"),
+            OperateKind::Length => write!(f, "length"),
         }
     }
 }

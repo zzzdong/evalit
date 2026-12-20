@@ -23,6 +23,7 @@ mod support;
 
 mod basic_types;
 mod control_flow;
+mod embedded;
 mod functions;
 mod match_and_enums;
 mod native;

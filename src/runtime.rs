@@ -78,6 +78,8 @@ pub enum RuntimeError {
         object: String,
         property: String,
     },
+    /// 脚本主动抛出的错误值（`error(value)` / `assert(false, msg)`）。
+    Thrown(Value),
 }
 
 impl RuntimeError {
@@ -219,6 +221,7 @@ impl std::fmt::Display for RuntimeError {
             RuntimeError::MissingPropertySetter { object, property } => {
                 write!(f, "Missing property setter: {property} for {object}")
             }
+            RuntimeError::Thrown(value) => write!(f, "Thrown: {value}"),
         }
     }
 }

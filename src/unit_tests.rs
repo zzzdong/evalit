@@ -532,14 +532,17 @@ mod environment {
             .with_variable("b", Value::from(2i64))
             .with_variable("a", Value::from(1i64));
         let keys: Vec<_> = env.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["a", "b"]);
-        assert_eq!(env.values().count(), 2);
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(keys.contains(&"a") && keys.contains(&"b"));
+        assert_eq!(env.values().count(), keys.len());
     }
 
     #[test]
     fn default_matches_new() {
         let env = Environment::default();
-        assert!(env.keys().next().is_none());
+        assert!(env.get("type").is_some());
+        assert!(env.get("pcall").is_some());
+        assert_eq!(env.keys().count(), Environment::new().keys().count());
     }
 }
 

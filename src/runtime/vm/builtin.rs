@@ -204,6 +204,8 @@ fn receiver_type(receiver: &Value) -> &'static str {
             Object::Ordinary(_) => "Object",
             Object::Function(_) => "Function",
             Object::Struct(_) => "Struct",
+            Object::Enum(_) => "Enum",
+            Object::Table(_) => "Table",
             _ => "Object",
         },
         _ => "Object",
@@ -276,6 +278,7 @@ fn call_len(
             match &*obj {
                 Object::Array(arr) => Ok(Value::Int(arr.len() as i64)),
                 Object::Map(map) => Ok(Value::Int(map.len() as i64)),
+                Object::Table(table) => Ok(Value::Int(table.len() as i64)),
                 _ => Err(wrong_receiver(type_name, "len")),
             }
         }
@@ -304,6 +307,10 @@ fn call_clear(
                     map.clear();
                     Ok(Value::Null)
                 }
+                Object::Table(table) => {
+                    table.clear();
+                    Ok(Value::Null)
+                }
                 _ => Err(wrong_receiver(type_name, "clear")),
             }
         }
@@ -328,6 +335,10 @@ fn call_push(
                     arr.push(args[0].clone());
                     Ok(Value::Null)
                 }
+                Object::Table(table) => {
+                    table.push_array(args[0].clone());
+                    Ok(Value::Null)
+                }
                 _ => Err(wrong_receiver(type_name, "push")),
             }
         }
@@ -349,6 +360,7 @@ fn call_pop(
             let mut obj = gc.borrow_mut();
             match &mut *obj {
                 Object::Array(arr) => Ok(arr.pop().unwrap_or(Value::Null)),
+                Object::Table(table) => Ok(table.pop_array()),
                 _ => Err(wrong_receiver(type_name, "pop")),
             }
         }
@@ -391,6 +403,7 @@ fn call_remove(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(map.remove(key.as_ref()).unwrap_or(Value::Null))
                 }
+                Object::Table(table) => table.remove(&args[0]),
                 _ => Err(wrong_receiver(type_name, "remove")),
             }
         }
@@ -417,6 +430,7 @@ fn call_get(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(map.get(key.as_ref()).unwrap_or(Value::Null))
                 }
+                Object::Table(table) => table.get(&args[0]),
                 _ => Err(wrong_receiver(type_name, "get")),
             }
         }
@@ -442,6 +456,10 @@ fn call_set(
                         .as_string()
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     map.set(key.to_string(), args[1].clone());
+                    Ok(Value::Null)
+                }
+                Object::Table(table) => {
+                    table.set(&args[0], args[1].clone())?;
                     Ok(Value::Null)
                 }
                 _ => Err(wrong_receiver(type_name, "set")),
@@ -470,6 +488,7 @@ fn call_has(
                         .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
                     Ok(Value::Bool(map.contains_key(key.as_ref())))
                 }
+                Object::Table(table) => table.contains(&args[0]).map(Value::Bool),
                 _ => Err(wrong_receiver(type_name, "has")),
             }
         }
@@ -646,7 +665,7 @@ fn call_trim_end(
 }
 
 fn call_chars(
-    _vm: &mut VM,
+    vm: &mut VM,
     receiver: Value,
     args: &[Value],
     _module: &Module,
@@ -654,9 +673,9 @@ fn call_chars(
     let spec = &SPEC_CHARS;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    string_text(&receiver, |_text| {
-        // TODO: 需要 Heap 分配，暂时返回 null
-        Value::Null
+    string_text(&receiver, |text| {
+        let chars = text.chars().map(Value::Char).collect();
+        vm.new_array(chars)
     })
     .ok_or_else(|| wrong_receiver(type_name, "chars"))
 }

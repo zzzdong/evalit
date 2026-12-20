@@ -226,6 +226,10 @@ impl Codegen {
                         let dst = self.gen_operand(dst);
                         self.codes.push(Bytecode::single(Opcode::MakeMap, dst));
                     }
+                    Instruction::MakeTable { dst } => {
+                        let dst = self.gen_operand(dst);
+                        self.codes.push(Bytecode::single(Opcode::MakeTable, dst));
+                    }
                     Instruction::IndexSet {
                         object,
                         index: idx,

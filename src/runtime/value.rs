@@ -124,6 +124,7 @@ impl Value {
         match self {
             Value::Object(gc) => match &*gc.borrow() {
                 Object::Map(map) => Some(map.entries().collect()),
+                Object::Table(table) => Some(table.string_entries()),
                 Object::Ordinary(obj) => Some(obj.properties()),
                 Object::Struct(st) => Some(st.entries().collect()),
                 _ => None,
@@ -292,6 +293,31 @@ impl PartialEq<crate::runtime::object::Null> for Value {
 }
 
 impl Value {
+    /// 长度：字符串按字符数，数组/映射/表/元组按元素数。
+    pub fn len(&self) -> Result<i64, RuntimeError> {
+        match self {
+            Value::String(text) => Ok(text.chars().count() as i64),
+            Value::Object(gc) => {
+                let obj = gc.borrow();
+                match &*obj {
+                    Object::Array(array) => Ok(array.len() as i64),
+                    Object::Map(map) => Ok(map.len() as i64),
+                    Object::Table(table) => Ok(table.len() as i64),
+                    Object::Tuple(tuple) => Ok(tuple.len() as i64),
+                    Object::String(text) => Ok(text.as_str().chars().count() as i64),
+                    other => Err(RuntimeError::invalid_operation(
+                        OperateKind::Length,
+                        format!("value of type `{}` has no length", other.type_name()),
+                    )),
+                }
+            }
+            other => Err(RuntimeError::invalid_operation(
+                OperateKind::Length,
+                format!("value of type `{}` has no length", other.type_name()),
+            )),
+        }
+    }
+
     /// 委派到底层 Object 的 index_get。
     pub fn index_get(&self, index: &Value) -> Result<Value, RuntimeError> {
         match self {

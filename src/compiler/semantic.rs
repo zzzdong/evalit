@@ -101,6 +101,7 @@ impl<'a> SemanticAnalyzer<'a> {
             Statement::If(if_stmt) => self.analyze_if_statement(if_stmt),
             Statement::Loop(loop_stmt) => self.analyze_loop_statement(loop_stmt),
             Statement::While(while_stmt) => self.analyze_while_statement(while_stmt),
+            Statement::Repeat(repeat_stmt) => self.analyze_repeat_statement(repeat_stmt),
             Statement::For(for_stmt) => self.analyze_for_statement(for_stmt),
             Statement::Return(return_stmt) => self.analyze_return_statement(return_stmt, span),
             Statement::Block(block) => self.analyze_block(block),
@@ -168,6 +169,19 @@ impl<'a> SemanticAnalyzer<'a> {
         let result = self.analyze_block(&while_stmt.body);
 
         // 减少循环深度
+        self.loop_depth -= 1;
+
+        result
+    }
+
+    fn analyze_repeat_statement(
+        &mut self,
+        repeat_stmt: &RepeatStatement,
+    ) -> Result<(), SemanticError> {
+        self.analyze_expression(&repeat_stmt.condition)?;
+
+        self.loop_depth += 1;
+        let result = self.analyze_block(&repeat_stmt.body);
         self.loop_depth -= 1;
 
         result
@@ -316,6 +330,7 @@ impl<'a> SemanticAnalyzer<'a> {
             Expression::Call(expr) => self.analyze_call_expression(expr),
             Expression::Array(expr) => self.analyze_array_expression(expr),
             Expression::Map(expr) => self.analyze_map_expression(expr),
+            Expression::Table(expr) => self.analyze_table_expression(expr),
             Expression::IndexGet(expr) => self.analyze_index_get_expression(expr),
             Expression::IndexSet(expr) => self.analyze_index_set_expression(expr),
             Expression::PropertyGet(expr) => self.analyze_property_get_expression(expr),
@@ -627,6 +642,19 @@ impl<'a> SemanticAnalyzer<'a> {
             self.analyze_expression(elem)?;
         }
 
+        Ok(())
+    }
+
+    fn analyze_table_expression(&mut self, expr: &TableExpression) -> Result<(), SemanticError> {
+        for entry in &expr.entries {
+            match entry {
+                TableEntry::Positional(value) => self.analyze_expression(value)?,
+                TableEntry::KeyValue { key, value } => {
+                    self.analyze_expression(key)?;
+                    self.analyze_expression(value)?;
+                }
+            }
+        }
         Ok(())
     }
 

@@ -20,6 +20,7 @@ mod function;
 mod null;
 mod range;
 mod structobject;
+mod tableobject;
 mod tuple;
 
 pub use enumobject::EnumObject;
@@ -27,6 +28,7 @@ pub use function::{AsyncCallable, AsyncFunction, Callable, Function};
 pub use null::Null;
 pub use range::Range;
 pub use structobject::StructObject;
+pub use tableobject::TableObject;
 
 /// 运行时对象具体枚举。
 ///
@@ -51,6 +53,8 @@ pub enum Object {
     Struct(StructObject),
     /// 枚举变体实例
     Enum(EnumObject),
+    /// 动态表（Lua 风格 table）
+    Table(TableObject),
     /// 元组
     Tuple(TupleObject),
     /// 映射
@@ -79,6 +83,7 @@ impl Trace for Object {
             Object::Range(obj) => obj.trace(worklist),
             Object::Struct(obj) => obj.trace(worklist),
             Object::Enum(obj) => obj.trace(worklist),
+            Object::Table(obj) => obj.trace(worklist),
             Object::Tuple(obj) => obj.trace(worklist),
             Object::Map(obj) => obj.trace(worklist),
             Object::Boolean(obj) => obj.trace(worklist),
@@ -101,6 +106,7 @@ impl fmt::Display for Object {
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Enum(obj) => write!(f, "{obj:?}"),
+            Object::Table(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
             Object::Map(obj) => write!(f, "{obj:?}"),
             Object::Boolean(obj) => write!(f, "{obj:?}"),
@@ -123,6 +129,7 @@ impl fmt::Debug for Object {
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
             Object::Enum(obj) => write!(f, "{obj:?}"),
+            Object::Table(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
             Object::Map(obj) => write!(f, "{obj:?}"),
             Object::Boolean(obj) => write!(f, "{obj:?}"),
@@ -485,6 +492,7 @@ impl Object {
             Object::Range(_) => "range",
             Object::Struct(_) => "struct",
             Object::Enum(_) => "enum",
+            Object::Table(_) => "table",
             Object::Tuple(_) => "tuple",
             Object::Map(_) => "map",
             Object::Boolean(_) => "boolean",
@@ -524,6 +532,7 @@ impl Object {
                     ))
                 }
             }
+            Object::Table(table) => table.get(index),
             Object::Tuple(tuple) => {
                 if let Some(idx) = index.as_int() {
                     if idx >= 0 && (idx as usize) < tuple.len() {
@@ -596,6 +605,7 @@ impl Object {
                     ))
                 }
             }
+            Object::Table(table) => table.set(index, value),
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::IndexSet,
                 "not indexable",
@@ -628,6 +638,7 @@ impl Object {
                 }),
             },
             Object::Struct(st) => Ok(st.get_field(property).unwrap_or(Value::Null)),
+            Object::Table(table) => Ok(table.get_string(property)),
             Object::Enum(_) => Err(RuntimeError::MissingProperty {
                 object: "Enum".to_string(),
                 property: property.to_string(),
@@ -657,6 +668,7 @@ impl Object {
                 st.make_field(property.to_string(), value);
                 Ok(())
             }
+            Object::Table(table) => table.set_string(property, value),
             Object::Enum(_) => Err(RuntimeError::MissingPropertySetter {
                 object: "Enum".to_string(),
                 property: property.to_string(),
@@ -714,6 +726,10 @@ impl Object {
                     .entries()
                     .map(|(key, _)| Value::String(Arc::from(key.as_str())))
                     .collect();
+                Ok(Box::new(keys.into_iter()))
+            }
+            Object::Table(table) => {
+                let keys = table.keys();
                 Ok(Box::new(keys.into_iter()))
             }
             _ => Err(RuntimeError::invalid_operation(
