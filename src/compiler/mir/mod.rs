@@ -15,11 +15,12 @@ pub mod ids;
 pub mod inst;
 pub mod module;
 pub mod lower;
+pub mod legacy;
 pub mod pass;
 pub mod verify;
 
 pub use ids::*;
 pub use inst::*;
-pub use module::*;
 pub use lower::*;
+pub use pass::*;
 pub use verify::*;
