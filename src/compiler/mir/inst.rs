@@ -689,3 +689,40 @@ pub fn mir_terminator_uses(term: &MirTerminator, used: &mut std::collections::BT
         MirTerminator::Unreachable => {}
     }
 }
+
+/// 返回非终止指令的 (def, use) 值集合，供寄存器分配的活跃性分析使用。
+pub fn mir_inst_defined_and_used(inst: &MirInst) -> (Vec<MirValueId>, Vec<MirValueId>) {
+    let mut defined = Vec::new();
+    if let Some(dst) = mir_inst_dst(inst) {
+        defined.push(dst);
+    }
+    (defined, mir_inst_uses(inst))
+}
+
+/// 返回终结符的 (def, use) 值集合。终结符不定义新值，只使用操作数。
+pub fn mir_terminator_defined_and_used(term: &MirTerminator) -> (Vec<MirValueId>, Vec<MirValueId>) {
+    let mut used = Vec::new();
+    match term {
+        MirTerminator::Jump { args, .. } => used.extend(args.iter().copied()),
+        MirTerminator::BrIf {
+            cond,
+            true_args,
+            false_args,
+            ..
+        } => {
+            used.push(*cond);
+            used.extend(true_args.iter().copied());
+            used.extend(false_args.iter().copied());
+        }
+        MirTerminator::Return { value } => {
+            if let Some(v) = value {
+                used.push(*v);
+            }
+        }
+        MirTerminator::Trap { message } => {
+            used.push(*message);
+        }
+        MirTerminator::Unreachable => {}
+    }
+    (Vec::new(), used)
+}
