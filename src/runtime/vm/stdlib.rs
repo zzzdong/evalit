@@ -24,6 +24,7 @@ pub fn install_builtins(env: &mut Environment) {
     env.define_builtin_function("error", &SPEC_ERROR);
     env.define_builtin_function("pcall", &SPEC_PCALL);
     env.define_builtin_function("pairs", &SPEC_PAIRS);
+    env.define_builtin_function("spawn", &SPEC_SPAWN);
 }
 
 static SPEC_TYPE: NativeSpec = NativeSpec::function("type", call_type as NativeCall, 1);
@@ -34,6 +35,7 @@ static SPEC_ASSERT: NativeSpec = NativeSpec::function("assert", call_assert as N
 static SPEC_ERROR: NativeSpec = NativeSpec::function("error", call_error as NativeCall, 0);
 static SPEC_PCALL: NativeSpec = NativeSpec::function("pcall", call_pcall as NativeCall, 0);
 static SPEC_PAIRS: NativeSpec = NativeSpec::function("pairs", call_pairs as NativeCall, 1);
+static SPEC_SPAWN: NativeSpec = NativeSpec::function("spawn", call_spawn as NativeCall, 0);
 
 fn expect_exact(args: &[Value], expected: usize) -> Result<(), RuntimeError> {
     if args.len() != expected {
@@ -180,6 +182,18 @@ fn call_pcall(
         Err(err) => vec![Value::Bool(false), error_value(err)],
     };
     Ok(vm.new_array(result))
+}
+
+fn call_spawn(
+    vm: &mut VM,
+    _receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let Some(callable) = args.first().cloned() else {
+        return Err(RuntimeError::invalid_argument_count(1, 0));
+    };
+    vm.spawn_script_call(callable, &args[1..])
 }
 
 fn call_pairs(

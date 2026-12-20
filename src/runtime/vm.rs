@@ -15,7 +15,14 @@ pub mod root;
 pub mod stdlib;
 pub mod task;
 
-use std::{fmt, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
 
 use super::{
     Enumerator, EnvVariable, Environment, Object, Range, RuntimeError, Value,
@@ -27,7 +34,7 @@ use crate::bytecode::{
 };
 use log::debug;
 use root::{Root, RootStack};
-use task::{TaskSlot, TaskTable};
+use task::{TaskId, TaskSlot, TaskTable};
 
 pub const STACK_MAX: usize = 0x0FFF;
 const GUARD_CHECK_INTERVAL: u64 = 1024;
@@ -41,6 +48,14 @@ fn guard_env_enabled(name: &str) -> bool {
         Ok(value) => !matches!(value.trim(), "" | "0" | "false" | "False" | "FALSE"),
         Err(_) => false,
     }
+}
+
+#[derive(Debug)]
+enum ActiveStop {
+    MainDone(Option<Value>),
+    TaskDone(Value),
+    Suspended,
+    TimeSlice,
 }
 
 #[derive(Debug)]
@@ -59,6 +74,20 @@ pub struct VM {
     memory_limit_bytes: Option<usize>,
     /// `EVALIT_GC_STRESS=1` 时在每条指令边界都尝试 GC。
     gc_stress: bool,
+    /// 调度器：当前正在执行的脚本任务；None 表示主任务。
+    current_task: Option<TaskId>,
+    /// 可运行脚本任务队列。
+    ready_tasks: VecDeque<TaskId>,
+    /// 主任务挂起时的执行上下文。
+    suspended_main: Option<State>,
+    main_waiting_on: Option<TaskId>,
+    main_ready: bool,
+    main_completed: bool,
+    scheduler_initialized: bool,
+    /// 切换上下文时复用的占位执行栈，避免每次切换都重新分配 100KB 栈。
+    spare_state: Option<State>,
+    guard_steps: u64,
+    next_guard_check: u64,
 }
 
 impl VM {
@@ -79,6 +108,16 @@ impl VM {
             memory_limit_bytes: guard_env_usize("EVALIT_MEMORY_MB")
                 .map(|mb| mb.saturating_mul(1024 * 1024)),
             gc_stress: guard_env_enabled("EVALIT_GC_STRESS"),
+            current_task: None,
+            ready_tasks: VecDeque::new(),
+            suspended_main: None,
+            main_waiting_on: None,
+            main_ready: false,
+            main_completed: false,
+            scheduler_initialized: false,
+            spare_state: None,
+            guard_steps: 0,
+            next_guard_check: GUARD_CHECK_INTERVAL,
         }
     }
 
@@ -295,26 +334,120 @@ impl VM {
     }
 
     /// 核心执行循环：同步与异步两个入口共用。
+    ///
+    /// 调度器管理多个脚本任务执行上下文；`poll_scheduler` 是同步状态机，
+    /// `poll_fn` 把宿主 future 的 waker 透传进来。
     async fn run_core(&mut self) -> Result<Option<Value>, RuntimeError> {
         debug!("{}", self.program);
+        std::future::poll_fn(|cx| self.poll_scheduler(cx)).await
+    }
 
-        // 延迟值在这里物化：堆此刻才可用。
-        self.materialize_deferred()?;
+    fn poll_scheduler(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Value>, RuntimeError>> {
+        if !self.scheduler_initialized {
+            if let Err(err) = self.materialize_deferred() {
+                return Poll::Ready(Err(err));
+            }
+            // 主任务栈先存进挂起槽，self.state 变成占位/活动槽。
+            self.spare_state = Some(State::new());
+            let placeholder = self.spare_state.take().unwrap();
+            self.suspended_main = Some(std::mem::replace(&mut self.state, placeholder));
+            self.main_ready = true;
+            self.scheduler_initialized = true;
+        }
 
-        let mut steps = 0;
-        let mut next_guard_check = GUARD_CHECK_INTERVAL;
+        loop {
+            if self.main_completed {
+                return Poll::Ready(Ok(None));
+            }
 
-        while let Some(inst) = self.program.instructions.get(self.state.pc).cloned() {
-            // GC 安全点：指令边界。`EVALIT_GC_STRESS=1` 下每次都触发以暴露 rooting 漏点。
+            if let Some(task_id) = self.ready_tasks.pop_front() {
+                let Some(state) = self.tasks.take_ready_script_state(task_id) else {
+                    continue;
+                };
+                self.load_active_state(state);
+                self.current_task = Some(task_id);
+
+                match self.run_active(cx) {
+                    Ok(ActiveStop::TaskDone(value)) => {
+                        self.finish_script_active();
+                        self.tasks.complete(task_id, Ok(value));
+                        self.wake_waiters(task_id);
+                    }
+                    Err(err) => {
+                        self.finish_script_active();
+                        self.tasks.complete(task_id, Err(err));
+                        self.wake_waiters(task_id);
+                    }
+                    Ok(ActiveStop::Suspended) | Ok(ActiveStop::TimeSlice) => {}
+                    Ok(ActiveStop::MainDone(_)) => {
+                        unreachable!("script task returned main outcome")
+                    }
+                }
+                continue;
+            }
+
+            if self.main_ready && self.suspended_main.is_some() {
+                self.main_ready = false;
+                self.current_task = None;
+                let state = self.suspended_main.take().unwrap();
+                self.load_active_state(state);
+
+                match self.run_active(cx) {
+                    Ok(ActiveStop::MainDone(value)) => {
+                        self.main_completed = true;
+                        self.cancel_remaining_scripts();
+                        return Poll::Ready(Ok(value));
+                    }
+                    Err(err) => {
+                        self.main_completed = true;
+                        self.cancel_remaining_scripts();
+                        return Poll::Ready(Err(err));
+                    }
+                    Ok(ActiveStop::Suspended) | Ok(ActiveStop::TimeSlice) => {}
+                    Ok(ActiveStop::TaskDone(_)) => unreachable!("main returned task outcome"),
+                }
+                continue;
+            }
+
+            let progressed = self.poll_waiting_host_tasks(cx);
+            if progressed {
+                continue;
+            }
+            if self.has_waiting_on_pending_host() {
+                return Poll::Pending;
+            }
+            if self.main_waiting_on.is_some() || self.tasks.has_waiting_script() {
+                return Poll::Ready(Err(RuntimeError::RangeError(
+                    "deadlock: all script tasks are suspended".into(),
+                )));
+            }
+            return Poll::Ready(Err(RuntimeError::internal(
+                "scheduler has no runnable task",
+            )));
+        }
+    }
+
+    fn run_active(&mut self, cx: &mut Context<'_>) -> Result<ActiveStop, RuntimeError> {
+        const TASK_QUANTUM: usize = 256;
+        let mut executed = 0usize;
+
+        loop {
+            if executed >= TASK_QUANTUM {
+                self.time_slice_active();
+                return Ok(ActiveStop::TimeSlice);
+            }
+
             if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect();
             }
 
-            // 护栏检查（间隔化，避免热路径开销）
-            steps += 1;
-            if steps >= next_guard_check {
-                next_guard_check = steps + GUARD_CHECK_INTERVAL;
-                if self.step_limit.map_or(false, |lim| steps > lim) {
+            self.guard_steps += 1;
+            if self.guard_steps >= self.next_guard_check {
+                self.next_guard_check = self.guard_steps + GUARD_CHECK_INTERVAL;
+                if self.step_limit.map_or(false, |lim| self.guard_steps > lim) {
                     return Err(RuntimeError::RangeError("step limit exceeded".into()));
                 }
                 if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
@@ -325,87 +458,183 @@ impl VM {
                 }
             }
 
-            let Bytecode { opcode, operands } = inst;
+            let Some(inst) = self.program.instructions.get(self.state.pc).cloned() else {
+                if self.current_task.is_none() {
+                    return Ok(ActiveStop::MainDone(None));
+                }
+                return Err(RuntimeError::internal("task pc out of bounds"));
+            };
+            executed += 1;
 
+            let Bytecode { opcode, operands } = inst;
             match opcode {
                 Opcode::Halt => {
-                    // 无显式 return 的脚本自然结束，返回 null
-                    return Ok(Some(Value::Null));
+                    if self.current_task.is_none() {
+                        return Ok(ActiveStop::MainDone(Some(Value::Null)));
+                    }
+                    return Err(RuntimeError::internal(
+                        "spawned task executed Halt instead of returning",
+                    ));
                 }
-
                 Opcode::Ret => {
-                    // close_frame 一次完成退帧：回退 rsp/rbp 并把 pc 指向调用方
-                    // 顶层（没有帧）返回即结束执行
-                    if !self.state.close_frame() {
-                        let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
-                        return Ok(Some(ret));
+                    let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
+                    let closed = self.state.close_frame();
+                    if self.current_task.is_none() {
+                        if !closed {
+                            return Ok(ActiveStop::MainDone(Some(ret)));
+                        }
+                    } else if self.state.frames.is_empty() {
+                        return Ok(ActiveStop::TaskDone(ret));
                     }
                 }
-
                 Opcode::Await => {
                     let awaited = self.get_value(operands[1])?;
-                    let value = self.await_value(awaited).await?;
-                    self.set_value(operands[0], value)?;
-                    // `run_instruction` 负责推进 pc，但这三个分支不走它：
-                    // `Halt` / 顶层 `Ret` 直接返回，`Await` 必须自己推进，
-                    // 否则会停在同一条指令上死循环。
-                    self.state.jump_offset(1);
+                    match awaited {
+                        Value::Promise(id) => match self.tasks.get(id) {
+                            Some(TaskSlot::Ready(value)) => {
+                                let value = value.clone();
+                                self.set_value(operands[0], value)?;
+                                self.state.jump_offset(1);
+                            }
+                            Some(TaskSlot::Failed(err)) => return Err(err.clone()),
+                            Some(TaskSlot::Pending(_)) | Some(TaskSlot::Script(_)) => {
+                                if self.current_task == Some(id) {
+                                    return Err(RuntimeError::RangeError(
+                                        "a script task cannot await itself".into(),
+                                    ));
+                                }
+                                self.suspend_active(Some(id));
+                                return Ok(ActiveStop::Suspended);
+                            }
+                            None => {
+                                return Err(RuntimeError::internal(format!(
+                                    "await on an unknown task: {id}"
+                                )));
+                            }
+                        },
+                        other => {
+                            self.set_value(operands[0], other)?;
+                            self.state.jump_offset(1);
+                        }
+                    }
                 }
-
-                _ => {
-                    self.run_instruction(&inst)?;
-                }
+                _ => self.run_instruction(&inst)?,
             }
         }
-
-        Ok(None)
     }
 
-    /// 等待一个值。
-    ///
-    /// - 非 promise 的值：按 JS 语义直接返回该值（`await 42` 得到 `42`）。
-    /// - 已完成的 promise：立即返回结果。
-    /// - 未完成的 promise：**挂起**本协程，把控制权交还调度器；
-    ///   future 就绪后从这里继续。
-    async fn await_value(&mut self, awaited: Value) -> Result<Value, RuntimeError> {
-        let Value::Promise(id) = awaited else {
-            return Ok(awaited);
-        };
+    fn load_active_state(&mut self, state: State) {
+        let placeholder = std::mem::replace(&mut self.state, state);
+        debug_assert!(self.spare_state.is_none());
+        self.spare_state = Some(placeholder);
+    }
 
-        let slot = self
-            .tasks
-            .get_mut(id)
-            .ok_or_else(|| RuntimeError::internal(format!("await on an unknown promise: {id}")))?;
+    fn take_active_state(&mut self) -> State {
+        let placeholder = self
+            .spare_state
+            .take()
+            .expect("active state placeholder missing");
+        std::mem::replace(&mut self.state, placeholder)
+    }
 
-        match slot {
-            TaskSlot::Ready(value) => return Ok(value.clone()),
-            TaskSlot::Failed(err) => return Err(err.clone()),
-            TaskSlot::Pending(_) => {}
+    fn suspend_active(&mut self, waiting_on: Option<TaskId>) {
+        if let Some(task_id) = self.current_task.take() {
+            let active = self.take_active_state();
+            self.tasks.put_script_state(task_id, active, waiting_on);
+        } else {
+            let active = self.take_active_state();
+            self.suspended_main = Some(active);
+            self.main_waiting_on = waiting_on;
+            self.main_ready = false;
         }
+    }
 
-        // future 就地轮询：它已经在 `Pin<Box<..>>` 里，pin 是稳定的，
-        // 不需要把它从任务表里搬出来（搬出来会让「同一个 promise 被 await
-        // 两次」和「await 期间任务表被观察」变复杂）。
-        let outcome = {
-            let slot = self.tasks.get_mut(id).expect("slot checked above");
-            let TaskSlot::Pending(future) = slot else {
-                unreachable!("slot kind checked above")
+    fn time_slice_active(&mut self) {
+        if let Some(task_id) = self.current_task.take() {
+            let active = self.take_active_state();
+            self.tasks.put_script_state(task_id, active, None);
+            self.ready_tasks.push_back(task_id);
+        } else {
+            let active = self.take_active_state();
+            self.suspended_main = Some(active);
+            self.main_waiting_on = None;
+            self.main_ready = true;
+        }
+    }
+
+    fn finish_script_active(&mut self) {
+        let placeholder = self
+            .spare_state
+            .take()
+            .expect("active state placeholder missing");
+        let finished = std::mem::replace(&mut self.state, placeholder);
+        drop(finished);
+        self.current_task = None;
+    }
+
+    fn cancel_remaining_scripts(&mut self) {
+        self.ready_tasks.clear();
+        self.tasks.cancel_scripts();
+        self.suspended_main = None;
+        self.main_waiting_on = None;
+    }
+
+    fn wake_waiters(&mut self, target: TaskId) {
+        if self.main_waiting_on == Some(target) {
+            self.main_waiting_on = None;
+            self.main_ready = true;
+        }
+        let waiting = self.tasks.waiting_scripts();
+        for (task_id, waiting_on) in waiting {
+            if waiting_on == target {
+                self.tasks.set_script_waiting(task_id, None);
+                self.ready_tasks.push_back(task_id);
+            }
+        }
+    }
+
+    fn waiting_targets(&self) -> std::collections::BTreeSet<TaskId> {
+        let mut targets = std::collections::BTreeSet::new();
+        if let Some(target) = self.main_waiting_on {
+            targets.insert(target);
+        }
+        for (_, target) in self.tasks.waiting_scripts() {
+            targets.insert(target);
+        }
+        targets
+    }
+
+    fn poll_waiting_host_tasks(&mut self, cx: &mut Context<'_>) -> bool {
+        let targets = self.waiting_targets();
+        let mut completed = Vec::new();
+
+        for id in targets {
+            let outcome = match self.tasks.get_mut(id) {
+                Some(TaskSlot::Pending(future)) => match future.as_mut().poll(cx) {
+                    Poll::Ready(Ok(value)) => Some(Ok(value)),
+                    Poll::Ready(Err(err)) => Some(Err(err)),
+                    Poll::Pending => None,
+                },
+                _ => None,
             };
-            future.as_mut().await
-        };
-
-        match outcome {
-            Ok(value) => {
-                *self.tasks.get_mut(id).expect("slot checked above") =
-                    TaskSlot::Ready(value.clone());
-                Ok(value)
-            }
-            Err(err) => {
-                *self.tasks.get_mut(id).expect("slot checked above") =
-                    TaskSlot::Failed(err.clone());
-                Err(err)
+            if let Some(result) = outcome {
+                self.tasks.complete(id, result);
+                completed.push(id);
             }
         }
+
+        let mut woke_any = false;
+        for id in completed {
+            woke_any = true;
+            self.wake_waiters(id);
+        }
+        woke_any
+    }
+
+    fn has_waiting_on_pending_host(&self) -> bool {
+        self.waiting_targets()
+            .iter()
+            .any(|id| matches!(self.tasks.get(*id), Some(TaskSlot::Pending(_))))
     }
 
     /// 登记一个挂起的宿主 future，返回脚本侧的 promise 句柄。
@@ -422,6 +651,72 @@ impl VM {
     /// 任务表（供宿主查询任务状态）。
     pub fn tasks(&self) -> &TaskTable {
         &self.tasks
+    }
+
+    /// 创建一个脚本任务并加入调度队列，返回可 `await` 的任务句柄。
+    ///
+    /// 脚本函数拥有独立执行上下文；native 可调用值会同步执行并包装成已完成任务。
+    pub fn spawn_script_call(
+        &mut self,
+        callable: Value,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        let gc = match callable {
+            Value::Object(gc) => gc,
+            other => {
+                return Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Call,
+                    format!("value is not callable: {other:?}"),
+                ));
+            }
+        };
+        let script_id = {
+            let borrowed = gc.borrow();
+            match &*borrowed {
+                Object::Function(func) => Some(func.id),
+                Object::NativeFunction(_) => None,
+                other => {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Call,
+                        format!("{} is not callable", other.type_name()),
+                    ));
+                }
+            }
+        };
+
+        if let Some(func_id) = script_id {
+            let entry =
+                *self
+                    .program
+                    .symtab
+                    .get(&func_id)
+                    .ok_or_else(|| RuntimeError::SymbolNotFound {
+                        name: format!("{func_id}"),
+                    })?;
+            let mut state = State::new();
+            for arg in args.iter().rev() {
+                state.push(arg.clone())?;
+            }
+            state.open_frame_with_closure(entry, Some(gc))?;
+            let task_id = self.tasks.spawn_script(state);
+            self.ready_tasks.push_back(task_id);
+            return Ok(Value::Promise(task_id));
+        }
+
+        let native = {
+            let borrowed = gc.borrow();
+            match &*borrowed {
+                Object::NativeFunction(nf) => nf.clone(),
+                _ => unreachable!("function kind checked above"),
+            }
+        };
+        let program = self.program.clone();
+        let value = native.call(self, Value::Null, args, &program)?;
+        if let Value::Promise(inner) = value {
+            return Ok(Value::Promise(inner));
+        }
+        let task_id = self.tasks.spawn_ready(value);
+        Ok(Value::Promise(task_id))
     }
 
     /// 把一个值钉成根，直到返回的守卫被 drop。
@@ -510,6 +805,7 @@ impl VM {
             env,
             tasks,
             roots,
+            suspended_main,
             ..
         } = self;
         let mut roots_guard = VMRoots {
@@ -518,6 +814,7 @@ impl VM {
             env,
             tasks,
             roots,
+            suspended_main,
         };
         heap.collect(&mut roots_guard);
     }
@@ -1350,29 +1647,16 @@ struct VMRoots<'a> {
     env: &'a Environment,
     tasks: &'a TaskTable,
     roots: &'a RootStack,
+    suspended_main: &'a Option<State>,
 }
 
 impl Trace for VMRoots<'_> {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
-        // 数据栈
-        for i in 0..self.state.rsp {
-            if let Value::Object(gc) = &self.state.data_stack[i] {
-                gc.trace(worklist);
-            }
+        self.state.trace_into(worklist);
+        if let Some(state) = self.suspended_main {
+            state.trace_into(worklist);
         }
-        // 寄存器
-        for reg in &self.state.registers {
-            if let Value::Object(gc) = reg {
-                gc.trace(worklist);
-            }
-        }
-        // 当前调用链的闭包对象：执行中的闭包不能被 GC 回收，
-        // 它的捕获值由 FunctionObject 自己的 Trace 实现继续追踪。
-        for frame in &self.state.frames {
-            if let Some(gc) = frame.closure {
-                gc.trace(worklist);
-            }
-        }
+        self.tasks.trace_suspended_states(worklist);
         // 全局对象
         self.global_object.trace(worklist);
         // 环境变量
@@ -1449,6 +1733,26 @@ impl State {
             rsp: 0,
             rbp: 0,
             pc: 0,
+        }
+    }
+
+    /// 把执行上下文中的 GC 根（数据栈/寄存器/闭包帧）加入 worklist。
+    pub(crate) fn trace_into(&self, worklist: &mut Vec<Gc<Object>>) {
+        let end = self.rsp.min(STACK_MAX);
+        for value in &self.data_stack[..end] {
+            if let Value::Object(gc) = value {
+                gc.trace(worklist);
+            }
+        }
+        for reg in &self.registers {
+            if let Value::Object(gc) = reg {
+                gc.trace(worklist);
+            }
+        }
+        for frame in &self.frames {
+            if let Some(gc) = frame.closure {
+                gc.trace(worklist);
+            }
         }
     }
 

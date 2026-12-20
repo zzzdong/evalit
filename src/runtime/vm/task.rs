@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use super::State;
 use crate::RuntimeError;
 use crate::runtime::Value;
 
@@ -37,10 +38,20 @@ impl std::fmt::Display for TaskId {
     }
 }
 
-/// 任务槽位：一个挂起的 future，或者已经完成的结果。
+/// 挂起中的脚本任务：持有自己的执行上下文（栈、寄存器、帧、pc）。
+#[derive(Debug)]
+pub struct ScriptTask {
+    pub(crate) state: Option<Box<State>>,
+    /// 正在等待的任务/promise；None 表示就绪（在 ready 队列里）。
+    pub(crate) waiting_on: Option<TaskId>,
+}
+
+/// 任务槽位：宿主 future、脚本任务，或者已经完成的结果。
 pub enum TaskSlot {
-    /// 尚未完成。
+    /// 宿主 future，尚未完成。
     Pending(Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'static>>),
+    /// 脚本任务（挂起或等待队列中）。
+    Script(ScriptTask),
     /// 已经完成：成功。
     Ready(Value),
     /// 已经完成：失败。
@@ -58,6 +69,7 @@ impl std::fmt::Debug for TaskSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TaskSlot::Pending(_) => f.write_str("Pending"),
+            TaskSlot::Script(task) => write!(f, "Script(waiting_on={:?})", task.waiting_on),
             TaskSlot::Ready(_) => f.write_str("Ready"),
             TaskSlot::Failed(_) => f.write_str("Failed"),
         }
@@ -75,13 +87,68 @@ impl TaskTable {
         Self::default()
     }
 
+    fn push_slot(&mut self, slot: TaskSlot) -> TaskId {
+        self.slots.push(slot);
+        TaskId((self.slots.len() - 1) as u32)
+    }
+
     /// 登记一个新的挂起任务，返回它的句柄。
     pub fn spawn(
         &mut self,
         future: impl Future<Output = Result<Value, RuntimeError>> + Send + 'static,
     ) -> TaskId {
-        self.slots.push(TaskSlot::Pending(Box::pin(future)));
-        TaskId((self.slots.len() - 1) as u32)
+        self.push_slot(TaskSlot::Pending(Box::pin(future)))
+    }
+
+    /// 登记一个脚本任务，返回它的句柄。
+    pub fn spawn_script(&mut self, state: State) -> TaskId {
+        self.push_slot(TaskSlot::Script(ScriptTask {
+            state: Some(Box::new(state)),
+            waiting_on: None,
+        }))
+    }
+
+    /// 登记一个已就绪任务（例如立即完成的 native 调用）。
+    pub fn spawn_ready(&mut self, value: Value) -> TaskId {
+        self.push_slot(TaskSlot::Ready(value))
+    }
+
+    /// 取出就绪脚本任务的执行上下文。
+    pub(crate) fn take_ready_script_state(&mut self, id: TaskId) -> Option<State> {
+        match self.get_mut(id)? {
+            TaskSlot::Script(task) if task.waiting_on.is_none() => {
+                task.state.take().map(|state| *state)
+            }
+            _ => None,
+        }
+    }
+
+    /// 把挂起脚本任务的执行上下文放回槽位。
+    pub(crate) fn put_script_state(
+        &mut self,
+        id: TaskId,
+        state: State,
+        waiting_on: Option<TaskId>,
+    ) {
+        if let Some(TaskSlot::Script(task)) = self.get_mut(id) {
+            task.state = Some(Box::new(state));
+            task.waiting_on = waiting_on;
+        }
+    }
+
+    pub(crate) fn set_script_waiting(&mut self, id: TaskId, waiting_on: Option<TaskId>) {
+        if let Some(TaskSlot::Script(task)) = self.get_mut(id) {
+            task.waiting_on = waiting_on;
+        }
+    }
+
+    pub(crate) fn complete(&mut self, id: TaskId, result: Result<Value, RuntimeError>) {
+        if let Some(slot) = self.get_mut(id) {
+            *slot = match result {
+                Ok(value) => TaskSlot::Ready(value),
+                Err(err) => TaskSlot::Failed(err),
+            };
+        }
     }
 
     /// 取得任务槽位。
@@ -107,7 +174,53 @@ impl TaskTable {
     pub fn ready_values(&self) -> impl Iterator<Item = &Value> {
         self.slots.iter().filter_map(|slot| match slot {
             TaskSlot::Ready(value) => Some(value),
+            TaskSlot::Failed(err) => err.thrown_value(),
             _ => None,
         })
+    }
+
+    pub(crate) fn has_waiting_script(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, TaskSlot::Script(task) if task.waiting_on.is_some()))
+    }
+
+    /// 取消所有尚未完成的脚本任务（主脚本结束时调用）。
+    pub(crate) fn cancel_scripts(&mut self) {
+        for slot in &mut self.slots {
+            if matches!(slot, TaskSlot::Script(_)) {
+                *slot = TaskSlot::Failed(RuntimeError::internal(
+                    "script task cancelled: main script finished",
+                ));
+            }
+        }
+    }
+
+    /// 追踪挂起脚本任务的执行上下文（数据栈/寄存器/闭包帧）。
+    pub(crate) fn trace_suspended_states(
+        &self,
+        worklist: &mut Vec<crate::runtime::gc::Gc<crate::runtime::Object>>,
+    ) {
+        for slot in &self.slots {
+            if let TaskSlot::Script(task) = slot
+                && let Some(state) = &task.state
+            {
+                state.trace_into(worklist);
+            }
+        }
+    }
+
+    /// 所有挂起脚本任务当前等待的目标。
+    pub(crate) fn waiting_scripts(&self) -> Vec<(TaskId, TaskId)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| match slot {
+                TaskSlot::Script(task) => {
+                    task.waiting_on.map(|target| (TaskId(index as u32), target))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }

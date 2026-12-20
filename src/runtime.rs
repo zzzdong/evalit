@@ -83,6 +83,13 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
+    pub(crate) fn thrown_value(&self) -> Option<&Value> {
+        match self {
+            RuntimeError::Thrown(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn invalid_operation(kind: OperateKind, message: impl Into<String>) -> Self {
         RuntimeError::InvalidOperation {
             kind,
