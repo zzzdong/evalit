@@ -2,6 +2,7 @@ mod ast;
 mod codegen;
 mod ir;
 mod lowering;
+mod mir;
 mod parser;
 mod regalloc;
 mod semantic;
