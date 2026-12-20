@@ -60,23 +60,23 @@ README.md 的示例已过时：它用 `Interpreter::eval_script`、`Evaluator`�
 
 ### 编译流水线
 
-`src/compiler.rs::compile_inner` 是一条固定顺序的流水线，改动任一阶段都要意识到下游依赖：pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analyze_program` → `TypeChecker::check_program` → `ASTLower::lower_program` 产出 `IrUnit`（一个主 CFG + 每个函数一个 CFG）→ **主 CFG 与每个函数 CFG 各跑一次** `SSABuilder::convert_to_ssa` → `mir::lower_ir_unit` 产出 `MirModule` → `verify_mir` → `mir::optimize_mir`（const_fold / cfg_simplify / dce 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` → 字节码 `verifier::verify`。
+`src/compiler.rs::compile_inner` 是一条固定顺序的流水线，改动任一阶段都要意识到下游依赖：pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analyze_program` → `TypeChecker::check_program` → `ASTLower::lower_program` 通过 `MirBuilder` **直接构造 MIR**（唯一 IR）→ `mir::ssa::convert_module_to_ssa`（MIR 上的支配树版本化 / block params phi / 边实参 / 参数与 flags）→ `verify_mir` → `mir::optimize_mir`（const_fold / cfg_simplify / dce 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` → 字节码 `verifier::verify`。
 
-`src/compiler/mir/` 是新主线：`inst.rs`（`MirOperand` 支持 SSA 值/内联常量/函数引用，静态名字使用 `MirConstantId`）、`lower.rs`（HIR/SSA→MIR，`MirValueId` 复用旧 `Variable` 编号，裁剪首个终结符后的死指令）、`verify.rs`（支配性/phi/引用/效果/flags）、`pass/`、`codegen.rs`（`MirCodegen` 直接生成字节码并组装 `Module`）、`legacy.rs`（保留转换辅助，供 liveness 临时 CFG 与 debug 信息复用）。旧 `src/compiler/codegen.rs` 仅作参考保留（已不在生产路径）。
+**单一 IR 约定**：旧的 `compiler/ir*`、旧 `compiler/codegen.rs`、MIR→legacy 桥接与 `verify_phi_arguments` 已全部移除；不要再引入 HIR/SSA 旧类型或让 bytecode 后端造第二套 Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 SSA 值/内联常量/函数引用，静态名字使用 `MirConstantId`）、`module.rs`、`builder.rs`（AST lowering 直接写的 MIR builder；终结符后自动封块）、`cfg.rs`（MIR 纯分析：前驱/可达/支配/块布局，不是 IR）、`ssa.rs`（MIR SSA pass）、`verify.rs`、`pass/`、`codegen.rs`（`MirCodegen` 直接消费 MIR 生成字节码并组装 `Module`；`RegAlloc` 也直接消费 MIR）、`aot.rs`（MIR→Cranelift 预留接口与能力校验）。
 
-`Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId`（即 `unit.functions`）顺序追加；`symtab` 记录每个函数的起始 pc（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 用 `func_offset` 重定位后再追加。这个「先主后函数」的布局是 `compile_inner` 与 `Module::Display`（排序后输出 symtab）共同约定的，也是字节码 golden 快照的比对基础：`tests/test_bytecode_golden.rs` 只 dump constants / symtab / instructions，IR 克隆不进快照。MIR 主线上线后 bytecode golden 已随常量折叠/DCE/CFG 简化与死指令裁剪有意更新。
+`Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab` 记录每个函数的起始 pc（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。这个「先主后函数」的布局是 `compile_inner` 与 `Module::Display`（排序后输出 symtab）共同约定的，也是字节码 golden 快照的比对基础：`tests/test_bytecode_golden.rs` 只 dump constants / symtab / instructions，调试文本不进快照。MIR 主线上线后 bytecode golden 已随常量折叠/DCE/CFG 简化与死指令裁剪有意更新。
 
-IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配边界 + RPO 布局，`Instruction::defined_and_used_vars` 是活跃性分析的依据。SSA 阶段刻意全部使用有序容器并排序 phi 放置点、`handle_jump_args` 的实参与块参数顺序对齐——`HashSet` 迭代顺序会让同一份源码跨进程生成不同字节码，golden 会假失败。新增一条 IR 指令要同步 `defined_and_used`、`Display`、codegen 的 match 和 `Opcode` 四处。
+MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf.args`），`mir::ssa` + `mir::cfg` 用有序容器并排序 phi 放置点、`handle_jump_args` 的实参与块参数顺序对齐——`HashSet` 迭代顺序会让同一份源码跨进程生成不同字节码，golden 会假失败。新增 MIR 指令要同步 `mir_inst_defs`/`mir_inst_uses`（以及 `_mut` helpers）、`Display`、`codegen` match 与对应 bytecode `Opcode`。
 
 ### 寄存器分配与调用约定（reg + stack，为 AOT 保留）
 
 用户已明确裁决：**保留寄存器分配与 reg+stack 混合模式，不走 biujs 的 `FrameSlots` 全内存驻留**，因为后续要做 AOT。不要「顺手简化」成纯栈帧。
 
-`src/compiler/regalloc.rs` 的契约（文件头有完整不变量说明）：每个变量一个永不变更的固定栈槽，栈槽是跨块权威值；寄存器只是块内加速副本。块入口 `begin_block()` 清空 `reg_set`，块出口 `spill_all_bound()` 全量落栈，phi 由 `store_jump_args` 每条边写槽并 `invalidate` 旧副本——单趟按布局顺序的 codegen 无法知道真正走的是哪条前驱，编译期 `reg_set` 在块入口不可信。`alloc` 返回**按序**的 `Vec<Action>`（先 Spill 被驱逐者、再 Restore 目标），`codegen.emit_actions` 必须全部发射；同一条 IR 指令内已生成的操作数寄存器进入 `locked`，驱逐与固定寄存器分配都不得抢占。活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠而非整体 start/end。
+`src/compiler/regalloc.rs` 直接消费 `MirFunction` + `mir::cfg::MirBlockLayout` 计算 liveness（不再经旧 CFG）。契约（文件头有完整不变量说明）：每个 MIR 值一个永不变更的固定栈槽，栈槽是跨块权威值；寄存器只是块内加速副本。块入口 `begin_block()` 清空 `reg_set`，块出口 `spill_all_bound()` 全量落栈，phi 由 `store_jump_args` 每条边写槽并 `invalidate` 旧副本——单趟按布局顺序的 codegen 无法知道真正走的是哪条前驱，编译期 `reg_set` 在块入口不可信。`alloc` 返回**按序**的 `Vec<Action>`（先 Spill 被驱逐者、再 Restore 目标），`codegen.emit_actions` 必须全部发射；同一条 IR 指令内已生成的操作数寄存器进入 `locked`，驱逐与固定寄存器分配都不得抢占。活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠而非整体 start/end。
 
 寄存器模型向真实机器靠拢：`Register::general()` 是 16 个虚拟通用寄存器 R0..R15，`RETURN_REGISTER = Register::R0`（类比 x86-64 RAX / AArch64 x0），**没有专用 Rv**；`Rsp`/`Rbp` 是栈寻址伪寄存器，不在 16 槽寄存器文件里。`Return` 无论有无值都写 R0（无值写 `Primitive::Null`），顶层 `Ret` 从 R0 取结果，`Halt` 返回 null。R0 是 caller-clobbered：调用点 `spill_return_register()` 把它上面的活跃值落槽，`in_use_registers()` 排除 R0 以免 `Pop` 备份时覆盖返回值，result 目标走 `alloc_def()` 避免 Restore 抢先覆写 R0。四类调用序列（`gen_call`/`gen_call_ex`/`gen_call_native`/`gen_prop_call`）共享这套约定。
 
-预留但**不要实现**：`regalloc.rs` 头部注明 AOT 阶段把寄存器/栈槽抽象成 `Location`；异常边引入后 handler 入口复用「清空 reg_set + 从栈槽 Restore」。
+预留但**不要实现**：`regalloc.rs` 头部注明 AOT 阶段把寄存器/栈槽抽象成 `Location`；异常边引入后 handler 入口复用「清空 reg_set + 从栈槽 Restore」。Cranelift 路线只预留了 `src/compiler/mir/aot.rs`（`AotCapabilities`/`validate_aot_subset`/`AotBackend`/`CraneliftBackend` 占位与错误类型）；MIR 保持后端无关（effects/flags/常量/操作数），未来直接消费 MIR 降 CLIF，不复用 regalloc/bytecode 约定。
 
 ### 运行时：单栈 + 显式帧 (Phase 1 重构中)
 
@@ -98,7 +98,7 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 ### 零名字分派与字节码验证器 (Phase 2)
 
 **方法调用**：方法名在**语义分析**阶段就解析成 `runtime::vm::builtin::BuiltinMethod` id，
-解析不到是编译错误（`ErrKind::UnknownMethod`）。IR 指令是 `Instruction::MethodCall`
+解析不到是编译错误（`ErrKind::UnknownMethod`）。MIR 指令是 `MirInstKind::CallMethod`
 （方法名不进 IR、不进常量池），字节码 `call_method` 的操作数携带**方法 id**，VM 按 id
 取静态 `NativeSpec` 直接调用——运行期没有任何名字匹配。新增内建方法要同时改
 `builtin.rs` 的 `BuiltinMethod` 枚举、`BUILTIN_METHODS` 静态表与对应的 spec 实现。
@@ -108,18 +108,18 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 `&'static NativeSpec`，因此宿主函数保留一条 trait 分派路径；`Callable`/`Function` 的
 `&mut self` 已改为 `&self`，以便用 `Rc` 共享。
 
-**字节码验证器**：`src/compiler/verifier.rs`。`verify(&Module)` 做字节码层的四类检查
-（栈模拟、寄存器活跃、跳转目标、函数边界）；第 5 类「phi 参数」需要 CFG 里的块参数
-个数（字节码里没有记录），由 IR 层的 `verify_phi_arguments` 单独检查。两者都在
-`compile_inner` 里接上了，CLI 是 `examples/verify.rs`。**改动 codegen / SSA 时要保证
-验证器不报新的错**——它抓到过两个真实缺陷（幽灵 CFG 边、多余的 phi）。
+**MIR / 字节码验证器**：`mir::verify_mir` 在 MIR 层检查支配性、终结符使用、phi/调用
+参数、函数/常量引用、Effects、flags；`src/compiler/verifier.rs` 的 `verify(&Module)`
+做字节码层检查（栈模拟、寄存器活跃、跳转目标、函数边界）。两者都在 `compile_inner`
+里接上了，CLI 是 `examples/verify.rs`。`mir::ssa` 会在不可达块裁剪、
+phi/pruned SSA、边实参缺失时报错（不再静默 `filter_map` 丢实参）。**改动 codegen / SSA
+时要保证验证器不报新的错**。
 
-**SSA 的两个坑**（Phase 2 修掉，不要改回去）：
-- `Block::emit` 会丢弃已 seal 块里的指令（`break`/`continue` 之后的自然回边），
-  `ControlFlowGraph::emit` 必须**同步不记录 CFG 边**，否则同一前驱会出现两次，
-  SSA 阶段给同一条跳转边追加两份 phi 实参。
-- phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）。多余的 phi
-  会让某条入边提供不出实参，而 `handle_jump_args` 的 `filter_map` 会把实参悄悄丢掉。
+**SSA 的两个坑**（不要改回去）：
+- `MirBuilder` 在终结符后自动封块（丢弃后续死指令）；`mir::ssa` 先 `compact_reachable`
+  删除不可达块，再在 MIR 上插入 phi/重命名，避免给同一条边追加重复实参。
+- phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）；`handle_jump_args`
+  找不到前驱版本时要明确报错，不能静默丢实参。
 
 ### 异步模型（无 feature 分叉）
 
@@ -187,7 +187,7 @@ IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配�
 | 回归 | `regression` | `tests/regression/` | 架构契约护栏：`abi` / `regalloc` / `stack` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载下的结果精确性（`workloads`）与步数/超时/内存护栏（`guardrails`） |
 
-另外：`src/unit_tests.rs` 按模块分组测 crate 内可见的纯函数（它用 `#[path]` 挂在 `compiler` 模块下，因为 `ir`/`ast`/`symbol` 是私有子模块，不要为此放宽生产代码可见性）；`vm.rs`/`regalloc.rs` 内的模块内测试覆盖私有状态；`tests/golden/bytecode/` 下 8 份字节码快照防止编译产物非确定性变化。
+另外：`src/unit_tests.rs` 按模块分组测 crate 内可见的纯函数（它用 `#[path]` 挂在 `compiler` 模块下，因为 `mir`/`ast`/`symbol` 是私有子模块，不要为此放宽生产代码可见性）；`vm.rs`/`regalloc.rs` 内的模块内测试覆盖私有状态；`tests/golden/bytecode/` 下 8 份字节码快照防止编译产物非确定性变化。
 
 各组件的断言深度是递进的：冒烟只看「值对不对」，特性深入到类型规则与边界值，正确性/回归直接检查产物结构与架构契约，性能断言负载下的**精确数值**（不是耗时，因此不会有 CI 抖动）。完整说明见 `docs/TESTING.md`。
 

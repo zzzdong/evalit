@@ -1,7 +1,4 @@
 mod ast;
-#[allow(dead_code)]
-mod codegen;
-mod ir;
 mod lowering;
 mod mir;
 mod parser;
@@ -18,23 +15,22 @@ mod unit_tests;
 
 use std::sync::Arc;
 
-use ir::IrUnit;
-use ir::builder::{InstBuilder, IrBuilder};
 use log::debug;
 use typing::{TypeChecker, TypeContext, TypeError};
 
 use crate::Environment;
 use crate::bytecode::Module;
 use crate::compiler::ast::syntax::Span;
+use crate::compiler::mir::builder::MirBuilder;
+use crate::compiler::mir::ids::MirFunctionId;
+use crate::compiler::mir::module::{MirFunction, MirModule};
 use crate::compiler::symbol::SymbolTable;
 use parser::ParseError;
 
 use lowering::ASTLower;
 use semantic::{SemanticAnalyzer, SemanticError};
 
-pub(crate) use ir::Instruction;
-
-pub use verifier::{VerifyError, verify, verify_phi_arguments};
+pub use verifier::{VerifyError, verify};
 
 pub fn compile<'i>(
     script: &'i str,
@@ -205,34 +201,44 @@ impl Compiler {
         let mut checker = TypeChecker::new(&type_cx);
         checker.check_program(&ast, env)?;
 
-        // IR生成, AST -> IR
-        let mut unit = IrUnit::new();
-        let builder: &mut dyn InstBuilder = &mut IrBuilder::new(&mut unit);
-        let mut lower = ASTLower::new(builder, SymbolTable::new(), env, &type_cx);
-        lower.lower_program(ast);
+        // AST -> MIR：唯一的中间表示。AST lowering 直接写 MirModule；
+        // SSA 构造、验证与优化全部在 MIR 上进行，没有旧 HIR/SSA 层。
+        let mut module = MirModule::new();
+        let main_id = module.ensure_main_placeholder();
+        let mut main_func = MirFunction::new(main_id, None, 0);
+        {
+            let mut builder = MirBuilder::new(&mut module, &mut main_func);
+            let mut lower = ASTLower::new(&mut builder, SymbolTable::new(), env, &type_cx);
+            lower.lower_program(ast);
+        }
+        main_func.name = Some("main".to_string());
+        main_func.signature.name = Some("main".to_string());
+        module.define_function(main_id, main_func);
 
-        // println!("before SSA:\n{}", unit.control_flow_graph);
+        mir::ssa::convert_module_to_ssa(&mut module)
+            .map_err(|e| ErrorKind::Verify(format!("MIR SSA: {e}")))?;
 
-        // AST -> SSA：主 CFG 与下面的每个函数 CFG 都要转换（phi 用块参数表达）。
-        let mut ssa_builder = ir::SSABuilder::new(&mut unit.control_flow_graph);
-        ssa_builder.convert_to_ssa();
-        for func in unit.functions.iter_mut() {
-            let mut ssa_builder = ir::SSABuilder::new(&mut func.control_flow_graph);
-            ssa_builder.convert_to_ssa();
+        let symbols: Vec<(MirFunctionId, String)> = module
+            .functions
+            .iter()
+            .filter_map(|f| {
+                let name = if f.id == MirFunctionId::new(0) {
+                    "main".to_string()
+                } else {
+                    f.name.clone()?
+                };
+                Some((f.id, name))
+            })
+            .collect();
+        for (id, name) in symbols {
+            module.function_symbols.insert(id, name);
         }
 
-        // phi 参数个数检查必须在 codegen 之前：字节码里没有记录实参个数，
-        // 数量不一致时 `store_jump_args` 的 zip 会静默截断。
-        verifier::verify_phi_arguments(&unit).map_err(|e| ErrorKind::Verify(format!("{e}")))?;
-
-        // HIR/SSA -> MIR -> MIR verifier -> MIR 优化 -> bytecode 后端。
-        let mut mir_module =
-            mir::lower_ir_unit(&unit).map_err(|e| ErrorKind::Verify(format!("MIR lower: {e}")))?;
-        mir::verify_mir(&mir_module).map_err(|e| ErrorKind::Verify(format!("MIR verify: {e}")))?;
-        mir::optimize_mir(&mut mir_module)
+        mir::verify_mir(&module).map_err(|e| ErrorKind::Verify(format!("MIR verify: {e}")))?;
+        mir::optimize_mir(&mut module)
             .map_err(|e| ErrorKind::Verify(format!("MIR optimize: {e}")))?;
 
-        let module = mir::codegen::compile_module(&mir_module)
+        let module = mir::codegen::compile_module(&module)
             .map_err(|e| ErrorKind::Verify(format!("MIR codegen: {e}")))?;
 
         // 字节码验证：在编译产出后对 Module 进行静态检查

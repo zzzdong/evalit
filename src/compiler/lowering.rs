@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::syntax::*;
 use super::typing::{TypeContext, VariantFieldTypes};
-use crate::compiler::ir::{
-    BlockId, FuncParam, FuncSignature, FunctionBuilder, InstBuilder, IrBuilder, IrFunction, IrUnit,
-    Name, Value, instruction::MethodTarget,
+use crate::Environment;
+use crate::compiler::mir::builder::{InstBuilder, MirBuilder};
+use crate::compiler::mir::ids::{MirBlockId as BlockId, MirFunctionId as FunctionId};
+use crate::compiler::mir::inst::{
+    MirBinaryOp, MirMethodTarget, MirOperand as Value, MirRangeOp, MirUnaryOp,
 };
+use crate::compiler::mir::module::{MirConstant, MirFunction};
 use crate::compiler::symbol::SymbolTable;
 use crate::compiler::typing::FunctionDef;
-use crate::{
-    Environment,
-    bytecode::{FunctionId, Opcode, Primitive},
-};
+use crate::runtime::vm::builtin::builtin_method;
 
 struct LoopContext {
     pub(crate) break_point: BlockId,
@@ -71,15 +71,8 @@ impl<'a> ASTLower<'a> {
         std::mem::take(&mut self.discovered_captures)
     }
 
-    pub fn lower_program(&mut self, prog: Program) -> IrUnit {
-        let mut unit = IrUnit::new();
-
-        let builder: &mut dyn InstBuilder = &mut IrBuilder::new(&mut unit);
-
-        let entry = builder.create_block("__entry".into());
-        builder.switch_to_block(entry);
-
-        // declare functions
+    pub fn lower_program(&mut self, prog: Program) {
+        // 先声明所有具名函数，保证前向引用能找到 MirFunctionId。
         for func in self.type_cx.functions() {
             self.declare_function(func);
         }
@@ -95,7 +88,7 @@ impl<'a> ASTLower<'a> {
                     self.lower_function_item(func);
                 }
                 Statement::Item(_) => {
-                    // unimplemented!("unsupported item statement")
+                    // unsupported item statement
                 }
                 Statement::Empty => {}
                 _ => {
@@ -104,10 +97,8 @@ impl<'a> ASTLower<'a> {
             }
         }
 
-        // FIXME: This is a hack to make block not empty.
+        // 保证主脚本块以终结符收尾。
         self.builder.make_halt();
-
-        unit
     }
 
     fn lower_statement(&mut self, statement: StatementNode) {
@@ -162,7 +153,7 @@ impl<'a> ASTLower<'a> {
             Some(value) => self.lower_expression(value),
             // 未初始化变量（`let x;` / `let x: int;`）取 null；显式定义
             // 使 SSA/MIR 中所有使用都有支配定义。
-            None => Value::Primitive(Primitive::Null),
+            None => self.builder.constant_operand(MirConstant::Null),
         };
         self.builder.assign(dst, value);
 
@@ -217,7 +208,7 @@ impl<'a> ASTLower<'a> {
 
             Pattern::Tuple(pats) => {
                 for (i, pat) in pats.iter().enumerate() {
-                    let index = Value::Primitive(Primitive::Integer(i as i64));
+                    let index = self.builder.constant_operand(MirConstant::Int(i as i64));
                     let field = self.builder.index_get(value, index);
                     self.lower_pattern(pat.clone(), field);
                 }
@@ -303,7 +294,7 @@ impl<'a> ASTLower<'a> {
 
         let cond_blk = self.create_block("while_condition");
         let body_blk = self.create_block("while_body");
-        let after_blk = self.create_block(None);
+        let after_blk = self.create_block("while_after");
 
         // continue 必须回到条件块重新求值；指到 body_blk 会让条件永远不再
         // 被检查，`while i < 3 { i += 1; continue; }` 直接死循环。
@@ -378,8 +369,8 @@ impl<'a> ASTLower<'a> {
         let result = self.builder.alloc();
 
         if arms.is_empty() {
-            self.builder
-                .assign(result, Value::Primitive(Primitive::Null));
+            let null_value = self.builder.constant_operand(MirConstant::Null);
+            self.builder.assign(result, null_value);
             return result;
         }
 
@@ -449,7 +440,7 @@ impl<'a> ASTLower<'a> {
                     }
                 }
                 self.symbols.leave_scope();
-                result.unwrap_or(Value::Primitive(Primitive::Null))
+                result.unwrap_or(self.builder.constant_operand(MirConstant::Null))
             }
         }
     }
@@ -476,20 +467,22 @@ impl<'a> ASTLower<'a> {
             }
             Pattern::Literal(literal) => {
                 let literal_value = self.lower_literal(literal.clone());
-                let condition = self.builder.binop(Opcode::Equal, value, literal_value);
+                let condition = self.builder.binop(MirBinaryOp::Equal, value, literal_value);
                 self.lower_condition_or_fail(condition, fail);
             }
             Pattern::Tuple(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    let index = Value::Primitive(Primitive::Integer(index as i64));
+                    let index = self
+                        .builder
+                        .constant_operand(MirConstant::Int(index as i64));
                     let field = self.builder.index_get(value, index);
                     self.lower_pattern_tests(item, field, bindings, fail);
                 }
             }
             Pattern::Struct(pattern) => {
-                let expected = self.builder.load_constant(pattern.name.clone().into());
+                let expected = self.builder.load_constant_string(&pattern.name);
                 let actual = self.builder.type_tag(value);
-                let condition = self.builder.binop(Opcode::Equal, actual, expected);
+                let condition = self.builder.binop(MirBinaryOp::Equal, actual, expected);
                 self.lower_condition_or_fail(condition, fail);
                 for field in &pattern.fields {
                     let field_value = self.builder.get_property(value, &field.name);
@@ -510,9 +503,9 @@ impl<'a> ASTLower<'a> {
                     )
                 };
                 let tag = format!("{enum_name}::{variant_name}");
-                let expected = self.builder.load_constant(tag.into());
+                let expected = self.builder.load_constant_string(&tag);
                 let actual = self.builder.type_tag(value);
-                let condition = self.builder.binop(Opcode::Equal, actual, expected);
+                let condition = self.builder.binop(MirBinaryOp::Equal, actual, expected);
                 self.lower_condition_or_fail(condition, fail);
 
                 match (&pattern.fields, &variant_fields) {
@@ -573,13 +566,7 @@ impl<'a> ASTLower<'a> {
         params: Vec<FunctionParam>,
         body: BlockStatement,
     ) -> Value {
-        let func_sig = FuncSignature::new(
-            name.clone(),
-            params
-                .iter()
-                .map(|p| FuncParam::new(p.name.clone()))
-                .collect(),
-        );
+        let param_count = params.len();
 
         let mut outer = self.symbols.clone();
         if let Some(parent_outer) = &self.outer_symbols {
@@ -590,10 +577,10 @@ impl<'a> ASTLower<'a> {
             }
         }
 
-        // 捕获发现阶段：只降低到临时 CFG，不向 Module 声明任何函数。
+        // 捕获发现阶段：只降低到临时 MirFunction，不向 Module 声明任何函数。
         if self.discover_only {
-            let mut func = IrFunction::new(FunctionId::new(u32::MAX), func_sig);
-            let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
+            let mut func = MirFunction::new(FunctionId::new(u32::MAX), name.clone(), param_count);
+            let mut func_builder = MirBuilder::new(self.builder.module_mut(), &mut func);
             let mut func_lower = ASTLower::new(
                 &mut func_builder,
                 SymbolTable::new(),
@@ -602,7 +589,7 @@ impl<'a> ASTLower<'a> {
             )
             .with_outer_symbols(outer);
 
-            let entry = func_lower.create_block(name);
+            let entry = func_lower.create_block("fn");
             func_lower.builder.set_entry(entry);
             func_lower.builder.switch_to_block(entry);
             for (idx, param) in params.iter().enumerate() {
@@ -641,8 +628,8 @@ impl<'a> ASTLower<'a> {
 
         // 第一趟：发现自由变量，顺序即捕获索引。
         let captures = {
-            let mut func = IrFunction::new(FunctionId::new(u32::MAX), func_sig.clone());
-            let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
+            let mut func = MirFunction::new(FunctionId::new(u32::MAX), name.clone(), param_count);
+            let mut func_builder = MirBuilder::new(self.builder.module_mut(), &mut func);
             let mut func_lower = ASTLower::new(
                 &mut func_builder,
                 SymbolTable::new(),
@@ -651,7 +638,7 @@ impl<'a> ASTLower<'a> {
             )
             .with_outer_symbols(outer);
 
-            let entry = func_lower.create_block(name.clone());
+            let entry = func_lower.create_block("fn");
             func_lower.builder.set_entry(entry);
             func_lower.builder.switch_to_block(entry);
             for (idx, param) in params.iter().enumerate() {
@@ -666,9 +653,12 @@ impl<'a> ASTLower<'a> {
         };
 
         // 第二趟：正式生成函数，入口处预加载所有捕获值。
-        let func_id = self.builder.module_mut().declare_function(func_sig.clone());
-        let mut func = IrFunction::new(func_id, func_sig);
-        let mut func_builder = FunctionBuilder::new(self.builder.module_mut(), &mut func);
+        let func_id = self
+            .builder
+            .module_mut()
+            .declare_function(name.clone(), param_count);
+        let mut func = MirFunction::new(func_id, name, param_count);
+        let mut func_builder = MirBuilder::new(self.builder.module_mut(), &mut func);
         let mut func_lower = ASTLower::new(
             &mut func_builder,
             SymbolTable::new(),
@@ -676,7 +666,7 @@ impl<'a> ASTLower<'a> {
             self.type_cx,
         );
 
-        let entry = func_lower.create_block(name);
+        let entry = func_lower.create_block("fn");
         func_lower.builder.set_entry(entry);
         func_lower.builder.switch_to_block(entry);
 
@@ -813,14 +803,10 @@ impl<'a> ASTLower<'a> {
             for field in decl_fields {
                 if !positions.contains_key(&field) {
                     positions.insert(field.clone(), ordered.len());
-                    ordered.push((field, Value::Primitive(Primitive::Null)));
+                    ordered.push((field, self.builder.constant_operand(MirConstant::Null)));
                 }
             }
-            let fields = ordered
-                .into_iter()
-                .map(|(name, value)| (self.builder.make_constant(name.into()), value))
-                .collect();
-            return self.builder.make_struct(&struct_name, fields);
+            return self.builder.make_struct(&struct_name, ordered);
         }
 
         let (enum_name, variant_name, field_names): (String, String, Vec<String>) =
@@ -841,7 +827,7 @@ impl<'a> ASTLower<'a> {
                 positions
                     .get(&field)
                     .map(|&index| ordered[index].1)
-                    .unwrap_or(Value::Primitive(Primitive::Null))
+                    .unwrap_or(self.builder.constant_operand(MirConstant::Null))
             })
             .collect();
         let tag = format!("{enum_name}::{variant_name}");
@@ -881,16 +867,9 @@ impl<'a> ASTLower<'a> {
         // - 内建方法：解析成 id，运行期**零名字分派**（按 id 取静态 spec）。
         // - 宿主方法：名字放进常量池，运行期按**接收者**的方法表分派
         //   （不同宿主类型可以有同名方法）。
-        let target = match crate::runtime::vm::builtin::builtin_method(&method) {
-            Some(method) => MethodTarget::Builtin(method),
-            None => {
-                // `make_constant` 返回的是 IR 的 `Value`（常量引用）。
-                let const_value = self.builder.make_constant(method.into());
-                let crate::compiler::ir::Value::Constant(const_id) = const_value else {
-                    unreachable!("make_constant must produce a constant")
-                };
-                MethodTarget::Host(const_id)
-            }
+        let target = match builtin_method(&method) {
+            Some(method) => MirMethodTarget::Builtin(method.as_usize() as u32),
+            None => MirMethodTarget::Host(self.builder.name_constant(&method)),
         };
 
         self.builder.call_method(object, target, args)
@@ -917,7 +896,7 @@ impl<'a> ASTLower<'a> {
 
         if let Expression::Identifier(ident) = &func.node {
             let name = ident.name().to_string();
-            if let Some(function) = self.builder.module().find_function(&name) {
+            if let Some(function) = self.builder.module().find_function_by_name(&name) {
                 let func_id = function.id;
                 let arg_vals = self.lower_args(args);
                 return self.builder.call_function(func_id, arg_vals);
@@ -995,7 +974,7 @@ impl<'a> ASTLower<'a> {
             match entry {
                 TableEntry::Positional(value) => {
                     let value = self.lower_expression(value);
-                    let key = Value::Primitive(Primitive::Integer(positional));
+                    let key = self.builder.constant_operand(MirConstant::Int(positional));
                     positional += 1;
                     self.builder.index_set(table, key, value);
                 }
@@ -1023,8 +1002,8 @@ impl<'a> ASTLower<'a> {
         let end = end.map(|expr| self.lower_expression(*expr));
 
         let op = match op {
-            BinOp::Range => Opcode::Range,
-            BinOp::RangeInclusive => Opcode::RangeInclusive,
+            BinOp::Range => MirRangeOp::Range,
+            BinOp::RangeInclusive => MirRangeOp::RangeInclusive,
             _ => unreachable!("invalid range op"),
         };
 
@@ -1043,12 +1022,14 @@ impl<'a> ASTLower<'a> {
 
     fn lower_literal(&mut self, literal: LiteralExpression) -> Value {
         match literal {
-            LiteralExpression::Null => Primitive::Null.into(),
-            LiteralExpression::Boolean(b) => Primitive::Boolean(b).into(),
-            LiteralExpression::Integer(i) => Primitive::Integer(i).into(),
-            LiteralExpression::Float(f) => Primitive::Float(f).into(),
-            LiteralExpression::Char(c) => Primitive::Char(c).into(),
-            LiteralExpression::String(s) => self.builder.load_constant(s.into()),
+            LiteralExpression::Null => self.builder.constant_operand(MirConstant::Null),
+            LiteralExpression::Boolean(b) => self.builder.constant_operand(MirConstant::Bool(b)),
+            LiteralExpression::Integer(i) => self.builder.constant_operand(MirConstant::Int(i)),
+            LiteralExpression::Float(f) => self
+                .builder
+                .constant_operand(MirConstant::Float(f.to_bits())),
+            LiteralExpression::Char(c) => self.builder.constant_operand(MirConstant::Char(c)),
+            LiteralExpression::String(s) => self.builder.load_constant_string(&s),
         }
     }
 
@@ -1084,7 +1065,11 @@ impl<'a> ASTLower<'a> {
                 // 函数在 lower_program 开头统一声明（TypeContext 先收集了全部
                 // 定义），因此 `let g = f; fn f() {}` 这类前向引用在这里能找到
                 // FunctionId，不需要等 lower_function_item 填 symbols。
-                if let Some(func) = self.builder.module().find_function(identifier.name()) {
+                if let Some(func) = self
+                    .builder
+                    .module()
+                    .find_function_by_name(identifier.name())
+                {
                     return Value::Function(func.id);
                 }
                 panic!("Undefined identifier: {}", identifier.name())
@@ -1098,9 +1083,9 @@ impl<'a> ASTLower<'a> {
         let rhs = self.lower_expression(*rhs);
 
         match op {
-            PrefixOp::Not => self.builder.unaryop(Opcode::Not, rhs),
-            PrefixOp::Neg => self.builder.unaryop(Opcode::Neg, rhs),
-            PrefixOp::Len => self.builder.unaryop(Opcode::Len, rhs),
+            PrefixOp::Not => self.builder.unaryop(MirUnaryOp::Not, rhs),
+            PrefixOp::Neg => self.builder.unaryop(MirUnaryOp::Neg, rhs),
+            PrefixOp::Len => self.builder.unaryop(MirUnaryOp::Len, rhs),
         }
     }
 
@@ -1117,23 +1102,25 @@ impl<'a> ASTLower<'a> {
         let rhs = self.lower_expression(*rhs);
 
         match op {
-            BinOp::Add => self.builder.binop(Opcode::Addx, lhs, rhs),
-            BinOp::Sub => self.builder.binop(Opcode::Subx, lhs, rhs),
-            BinOp::Mul => self.builder.binop(Opcode::Mulx, lhs, rhs),
-            BinOp::Div => self.builder.binop(Opcode::Divx, lhs, rhs),
-            BinOp::Rem => self.builder.binop(Opcode::Remx, lhs, rhs),
+            BinOp::Add => self.builder.binop(MirBinaryOp::Add, lhs, rhs),
+            BinOp::Sub => self.builder.binop(MirBinaryOp::Sub, lhs, rhs),
+            BinOp::Mul => self.builder.binop(MirBinaryOp::Mul, lhs, rhs),
+            BinOp::Div => self.builder.binop(MirBinaryOp::Div, lhs, rhs),
+            BinOp::Rem => self.builder.binop(MirBinaryOp::Rem, lhs, rhs),
 
-            BinOp::Equal => self.builder.binop(Opcode::Equal, lhs, rhs),
-            BinOp::NotEqual => self.builder.binop(Opcode::NotEqual, lhs, rhs),
-            BinOp::Greater => self.builder.binop(Opcode::Greater, lhs, rhs),
-            BinOp::GreaterEqual => self.builder.binop(Opcode::GreaterEqual, lhs, rhs),
-            BinOp::Less => self.builder.binop(Opcode::Less, lhs, rhs),
-            BinOp::LessEqual => self.builder.binop(Opcode::LessEqual, lhs, rhs),
+            BinOp::Equal => self.builder.binop(MirBinaryOp::Equal, lhs, rhs),
+            BinOp::NotEqual => self.builder.binop(MirBinaryOp::NotEqual, lhs, rhs),
+            BinOp::Greater => self.builder.binop(MirBinaryOp::Greater, lhs, rhs),
+            BinOp::GreaterEqual => self.builder.binop(MirBinaryOp::GreaterEqual, lhs, rhs),
+            BinOp::Less => self.builder.binop(MirBinaryOp::Less, lhs, rhs),
+            BinOp::LessEqual => self.builder.binop(MirBinaryOp::LessEqual, lhs, rhs),
 
-            BinOp::Range => self.builder.make_range(Opcode::Range, Some(lhs), Some(rhs)),
+            BinOp::Range => self
+                .builder
+                .make_range(MirRangeOp::Range, Some(lhs), Some(rhs)),
             BinOp::RangeInclusive => {
                 self.builder
-                    .make_range(Opcode::RangeInclusive, Some(lhs), Some(rhs))
+                    .make_range(MirRangeOp::RangeInclusive, Some(lhs), Some(rhs))
             }
 
             _ => unimplemented!("{:?}", op),
@@ -1177,14 +1164,18 @@ impl<'a> ASTLower<'a> {
         // 保留 Opcode::And/Or 的运行时类型检查：Any 值（如 null）参与逻辑
         // 运算必须被拒绝，不能直接把 rhs 当成结果。此时 cond 已经是 bool
         // （BrIf 检查过），所以结果就是 rhs 本身，但类型错误仍会报出来。
-        let rhs_op = if is_or { Opcode::Or } else { Opcode::And };
+        let rhs_op = if is_or {
+            MirBinaryOp::Or
+        } else {
+            MirBinaryOp::And
+        };
         let value = self.builder.binop(rhs_op, cond, rhs);
         self.builder.assign(result, value);
         self.builder.jump(merge_blk);
 
         self.builder.switch_to_block(short_blk);
-        self.builder
-            .assign(result, Value::Primitive(Primitive::Boolean(is_or)));
+        let short_value = self.builder.constant_operand(MirConstant::Bool(is_or));
+        self.builder.assign(result, short_value);
         self.builder.jump(merge_blk);
 
         self.builder.switch_to_block(merge_blk);
@@ -1193,19 +1184,13 @@ impl<'a> ASTLower<'a> {
 
     fn declare_function(&mut self, func: &FunctionDef) -> FunctionId {
         let FunctionDef { name, params, .. } = func;
-
-        let func_sig = FuncSignature::new(
-            name.clone(),
-            params
-                .iter()
-                .map(|(name, _ty)| FuncParam::new(name.clone()))
-                .collect(),
-        );
-        self.builder.module_mut().declare_function(func_sig.clone())
+        self.builder
+            .module_mut()
+            .declare_function(Some(name.clone()), params.len())
     }
 
-    fn create_block(&mut self, label: impl Into<Name>) -> BlockId {
-        self.builder.create_block(label.into())
+    fn create_block(&mut self, label: &str) -> BlockId {
+        self.builder.create_block(label)
     }
 
     fn loop_context(&self) -> &LoopContext {

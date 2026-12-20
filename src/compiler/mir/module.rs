@@ -1,7 +1,8 @@
 //! MIR 的模块级数据结构：MirModule、MirFunction、MirBlock、MirConstant、MirType 等。
 //!
-//! MIR 不出现 bytecode::Opcode / Operand / Register / Rsp / Rbp 等后端概念，
-//! 所有值均为 SSA 形式（函数参数、块参数、指令结果）。
+//! MIR 不出现 bytecode::Opcode / Operand / Register / Rsp / Rbp 等后端概念；
+//! AST lowering 期间 `MirBuilder` 可临时用同一 `MirValueId` 表示可重复赋值的
+//! 变量，经 `mir::ssa` 版本化后即为最终 SSA 形式（函数参数、块参数、指令结果）。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,6 +17,7 @@ use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
 pub enum MirConstant {
     Null,
     Bool(bool),
+    #[allow(dead_code)]
     Byte(u8),
     Int(i64),
     Float(u64),
@@ -150,6 +152,21 @@ pub struct MirFunction {
     pub flags: MirFunctionFlags,
 }
 
+impl MirFunction {
+    /// 构造一个尚未填充块的 MIR 函数（前端 builder / 占位声明使用）。
+    pub fn new(id: MirFunctionId, name: Option<String>, param_count: usize) -> Self {
+        Self {
+            id,
+            name: name.clone(),
+            signature: MirSignature { name, param_count },
+            params: Vec::new(),
+            blocks: Vec::new(),
+            entry: MirBlockId::new(0),
+            flags: MirFunctionFlags::default(),
+        }
+    }
+}
+
 /// MIR 模块：主函数 + 所有普通函数 + 常量池。
 #[derive(Debug, Clone)]
 pub struct MirModule {
@@ -185,11 +202,52 @@ impl MirModule {
         id
     }
 
-    #[allow(dead_code)]
     pub fn find_function_by_name(&self, name: &str) -> Option<&MirFunction> {
         self.functions
             .iter()
             .find(|f| f.name.as_deref() == Some(name))
+    }
+
+    /// 前端用：预留 main 函数占位（id 固定为 0，name 暂为 None，避免与
+    /// 用户函数名冲突，等 main 构造完再 `define_function` 填入）。
+    pub fn ensure_main_placeholder(&mut self) -> MirFunctionId {
+        if self.functions.is_empty() {
+            let id = MirFunctionId::new(0);
+            self.functions.push(MirFunction::new(id, None, 0));
+            self.main = id;
+            id
+        } else {
+            MirFunctionId::new(0)
+        }
+    }
+
+    /// 前端用：声明函数。具名函数按 (name, param_count) 去重；匿名闭包
+    /// 各自分配独立 id。返回的 id 可在定义前被引用。
+    pub fn declare_function(&mut self, name: Option<String>, param_count: usize) -> MirFunctionId {
+        if let Some(ref name) = name {
+            if let Some(existing) = self.functions.iter().find(|f| {
+                f.name.as_deref() == Some(name.as_str()) && f.signature.param_count == param_count
+            }) {
+                return existing.id;
+            }
+        }
+        let id = MirFunctionId::new(self.functions.len() as u32);
+        self.functions.push(MirFunction::new(id, name, param_count));
+        id
+    }
+
+    /// 前端用：把构造好的函数体写入模块。
+    pub fn define_function(&mut self, id: MirFunctionId, func: MirFunction) {
+        let index = id.as_usize();
+        if index < self.functions.len() {
+            self.functions[index] = func;
+        } else {
+            while self.functions.len() < index {
+                let hole_id = MirFunctionId::new(self.functions.len() as u32);
+                self.functions.push(MirFunction::new(hole_id, None, 0));
+            }
+            self.functions.push(func);
+        }
     }
 }
 

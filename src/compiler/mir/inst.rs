@@ -157,6 +157,7 @@ impl fmt::Display for MirBinaryOp {
 }
 
 /// 范围构造操作。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MirRangeOp {
     Range,            // begin..end
@@ -333,7 +334,8 @@ pub enum MirInstKind {
         array: MirOperand,
         value: MirOperand,
     },
-    /// dst = make_map
+    /// dst = make_map（保留给语言/后端映射，当前 Table/Map 语法统一降为 MakeTable）
+    #[allow(dead_code)]
     MakeMap { dst: MirValueId },
     /// dst = make_table
     MakeTable { dst: MirValueId },
@@ -394,8 +396,6 @@ pub enum MirInstKind {
         promise: MirOperand,
         dst: MirValueId,
     },
-    /// trap message（message 是常量池里的名字）
-    Trap { message: MirConstantId },
 }
 
 impl fmt::Display for MirInstKind {
@@ -531,7 +531,6 @@ impl fmt::Display for MirInstKind {
                 has_next,
                 iter,
             } => write!(f, "{item}, {has_next} = iterate_next {iter}"),
-            MirInstKind::Trap { message } => write!(f, "trap c{message}"),
         }
     }
 }
@@ -666,8 +665,7 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         MirInstKind::MakeStructField { .. }
         | MirInstKind::PropertySet { .. }
         | MirInstKind::IndexSet { .. }
-        | MirInstKind::ArrayPush { .. }
-        | MirInstKind::Trap { .. } => Vec::new(),
+        | MirInstKind::ArrayPush { .. } => Vec::new(),
     }
 }
 
@@ -688,8 +686,7 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::MakeArray { .. }
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
-        | MirInstKind::MakeStruct { .. }
-        | MirInstKind::Trap { .. } => {}
+        | MirInstKind::MakeStruct { .. } => {}
         MirInstKind::MakeClosure { captures, .. } => {
             for capture in captures {
                 push_operand_use(&mut used, capture);
@@ -843,4 +840,176 @@ pub fn mir_terminator_uses_vec(term: &MirTerminator) -> Vec<MirValueId> {
         MirTerminator::Halt | MirTerminator::Trap { .. } | MirTerminator::Unreachable => {}
     }
     values
+}
+
+/// 对指令定义的所有 SSA 值调用 `f`（供 SSA 版本化改写使用）。
+pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F) {
+    match &mut inst.kind {
+        MirInstKind::LoadArg { dst, .. }
+        | MirInstKind::LoadConst { dst, .. }
+        | MirInstKind::LoadEnv { dst, .. }
+        | MirInstKind::LoadCapture { dst, .. }
+        | MirInstKind::MakeClosure { dst, .. }
+        | MirInstKind::Move { dst, .. }
+        | MirInstKind::Unary { dst, .. }
+        | MirInstKind::Binary { dst, .. }
+        | MirInstKind::Await { dst, .. }
+        | MirInstKind::CallDirect { dst, .. }
+        | MirInstKind::CallIndirect { dst, .. }
+        | MirInstKind::CallNative { dst, .. }
+        | MirInstKind::CallMethod { dst, .. }
+        | MirInstKind::PropertyGet { dst, .. }
+        | MirInstKind::IndexGet { dst, .. }
+        | MirInstKind::MakeArray { dst, .. }
+        | MirInstKind::MakeMap { dst, .. }
+        | MirInstKind::MakeTable { dst, .. }
+        | MirInstKind::MakeSlice { dst, .. }
+        | MirInstKind::MakeStruct { dst, .. }
+        | MirInstKind::MakeEnum { dst, .. }
+        | MirInstKind::TypeTag { dst, .. }
+        | MirInstKind::EnumField { dst, .. }
+        | MirInstKind::MakeRange { dst, .. }
+        | MirInstKind::MakeIterator { dst, .. } => f(dst),
+        MirInstKind::IterateNext { item, has_next, .. } => {
+            f(item);
+            f(has_next);
+        }
+        MirInstKind::PropertySet { .. }
+        | MirInstKind::IndexSet { .. }
+        | MirInstKind::ArrayPush { .. }
+        | MirInstKind::MakeStructField { .. } => {}
+    }
+}
+
+fn visit_operand<F: FnMut(&mut MirOperand)>(f: &mut F, operand: &mut MirOperand) {
+    if matches!(operand, MirOperand::Value(_)) {
+        f(operand);
+    }
+}
+
+/// 对指令使用的所有值操作数调用 `f`（常量/函数引用不进入 SSA 版本栈）。
+pub fn mir_inst_operands_mut<F: FnMut(&mut MirOperand)>(inst: &mut MirInst, mut f: F) {
+    match &mut inst.kind {
+        MirInstKind::LoadArg { .. }
+        | MirInstKind::LoadConst { .. }
+        | MirInstKind::LoadEnv { .. }
+        | MirInstKind::LoadCapture { .. }
+        | MirInstKind::MakeArray { .. }
+        | MirInstKind::MakeMap { .. }
+        | MirInstKind::MakeTable { .. }
+        | MirInstKind::MakeStruct { .. } => {}
+        MirInstKind::MakeClosure { captures, .. } => {
+            for capture in captures {
+                visit_operand(&mut f, capture);
+            }
+        }
+        MirInstKind::Move { src, .. } => visit_operand(&mut f, src),
+        MirInstKind::Unary { src, .. } => visit_operand(&mut f, src),
+        MirInstKind::Binary { lhs, rhs, .. } => {
+            visit_operand(&mut f, lhs);
+            visit_operand(&mut f, rhs);
+        }
+        MirInstKind::Await { promise, .. } => visit_operand(&mut f, promise),
+        MirInstKind::CallDirect { args, .. } => {
+            for arg in args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirInstKind::CallIndirect { callable, args, .. } => {
+            visit_operand(&mut f, callable);
+            for arg in args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirInstKind::CallNative { func, args, .. } => {
+            visit_operand(&mut f, func);
+            for arg in args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirInstKind::CallMethod { object, args, .. } => {
+            visit_operand(&mut f, object);
+            for arg in args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirInstKind::PropertyGet { object, .. } => visit_operand(&mut f, object),
+        MirInstKind::PropertySet { object, value, .. } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, value);
+        }
+        MirInstKind::IndexGet { object, index, .. } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, index);
+        }
+        MirInstKind::IndexSet {
+            object,
+            index,
+            value,
+        } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, index);
+            visit_operand(&mut f, value);
+        }
+        MirInstKind::ArrayPush { array, value } => {
+            visit_operand(&mut f, array);
+            visit_operand(&mut f, value);
+        }
+        MirInstKind::MakeSlice { object, range, .. } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, range);
+        }
+        MirInstKind::MakeStructField { object, value, .. } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, value);
+        }
+        MirInstKind::MakeEnum { fields, .. } => {
+            for field in fields {
+                visit_operand(&mut f, field);
+            }
+        }
+        MirInstKind::TypeTag { object, .. } => visit_operand(&mut f, object),
+        MirInstKind::EnumField { object, .. } => visit_operand(&mut f, object),
+        MirInstKind::MakeRange { begin, end, .. } => {
+            if let Some(begin) = begin {
+                visit_operand(&mut f, begin);
+            }
+            if let Some(end) = end {
+                visit_operand(&mut f, end);
+            }
+        }
+        MirInstKind::MakeIterator { src, .. } => visit_operand(&mut f, src),
+        MirInstKind::IterateNext { iter, .. } => visit_operand(&mut f, iter),
+    }
+}
+
+/// 对终结符使用的所有值操作数调用 `f`。
+pub fn mir_terminator_operands_mut<F: FnMut(&mut MirOperand)>(term: &mut MirTerminator, mut f: F) {
+    match term {
+        MirTerminator::Jump { args, .. } => {
+            for arg in args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirTerminator::BrIf {
+            cond,
+            true_args,
+            false_args,
+            ..
+        } => {
+            visit_operand(&mut f, cond);
+            for arg in true_args {
+                visit_operand(&mut f, arg);
+            }
+            for arg in false_args {
+                visit_operand(&mut f, arg);
+            }
+        }
+        MirTerminator::Return { value } => {
+            if let Some(value) = value {
+                visit_operand(&mut f, value);
+            }
+        }
+        MirTerminator::Halt | MirTerminator::Trap { .. } | MirTerminator::Unreachable => {}
+    }
 }

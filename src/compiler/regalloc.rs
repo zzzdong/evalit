@@ -21,10 +21,14 @@ use std::{
 
 use log::trace;
 
-use super::ir::{BlockId, ControlFlowGraph};
 use crate::{
     bytecode::{MIN_REQUIRED_REGISTER, RETURN_REGISTER, Register},
-    compiler::ir::{cfg::BlockLayout, instruction::Variable},
+    compiler::mir::{
+        cfg::MirBlockLayout,
+        ids::{MirBlockId, MirValueId},
+        inst::{mir_inst_defs, mir_inst_uses, mir_terminator_uses_vec},
+        module::MirFunction,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +39,7 @@ pub struct LiveRange {
 
 #[derive(Debug, Clone)]
 pub struct LiveInterval {
-    var: Variable,
+    var: MirValueId,
     start: usize,
     end: usize,
     ranges: Vec<LiveRange>,
@@ -44,7 +48,7 @@ pub struct LiveInterval {
 }
 
 impl LiveInterval {
-    fn new(var: Variable) -> Self {
+    fn new(var: MirValueId) -> Self {
         LiveInterval {
             var,
             start: usize::MAX,
@@ -93,18 +97,18 @@ impl LiveInterval {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Liveness {
-    intervals: BTreeMap<Variable, LiveInterval>,
+    intervals: BTreeMap<MirValueId, LiveInterval>,
     next_stack: usize,
 }
 
 impl Liveness {
-    fn interval_mut(&mut self, var: Variable) -> &mut LiveInterval {
+    fn interval_mut(&mut self, var: MirValueId) -> &mut LiveInterval {
         self.intervals
             .entry(var)
             .or_insert_with(|| LiveInterval::new(var))
     }
 
-    fn vars(&self) -> Vec<Variable> {
+    fn vars(&self) -> Vec<MirValueId> {
         self.intervals.keys().copied().collect()
     }
 
@@ -112,16 +116,16 @@ impl Liveness {
         self.intervals.values().cloned().collect()
     }
 
-    fn set_register(&mut self, var: Variable, reg: Register) {
+    fn set_register(&mut self, var: MirValueId, reg: Register) {
         self.interval_mut(var).reg = Some(reg);
     }
 
-    fn stack(&self, var: Variable) -> Option<usize> {
+    fn stack(&self, var: MirValueId) -> Option<usize> {
         self.intervals.get(&var).and_then(|interval| interval.stack)
     }
 
     /// 槽位一经分配永不变更：同一条指令流里读写必须落在同一个槽上。
-    fn ensure_stack(&mut self, var: Variable) -> usize {
+    fn ensure_stack(&mut self, var: MirValueId) -> usize {
         if let Some(slot) = self.stack(var) {
             return slot;
         }
@@ -138,16 +142,16 @@ impl Liveness {
 
 /// 块索引区间 + 每个块的 live_out 集合。
 type LivenessSets = (
-    BTreeMap<BlockId, (usize, usize)>,
-    BTreeMap<BlockId, BTreeSet<Variable>>,
+    BTreeMap<MirBlockId, (usize, usize)>,
+    BTreeMap<MirBlockId, BTreeSet<MirValueId>>,
 );
 
 pub struct LiveIntervalAnalyzer;
 
 impl LiveIntervalAnalyzer {
-    pub fn scan(cfg: &ControlFlowGraph, layout: &BlockLayout) -> Liveness {
-        let (block_ranges, live_out) = Self::compute_liveness_sets(cfg, layout);
-        Self::build_intervals(cfg, layout, &block_ranges, &live_out)
+    pub fn scan(function: &MirFunction, layout: &MirBlockLayout) -> Liveness {
+        let (block_ranges, live_out) = Self::compute_liveness_sets(function, layout);
+        Self::build_intervals(function, layout, &block_ranges, &live_out)
     }
 
     /// 标准块级数据流：`live_out[b] = ∪ live_in[succ]`，
@@ -155,38 +159,43 @@ impl LiveIntervalAnalyzer {
     ///
     /// 旧实现把反向扫描后的集合同时写进 `live_in` 和 `live_out`，导致
     /// 「live_out」里存的其实是 live_in；这里分开保存。
-    fn compute_liveness_sets(cfg: &ControlFlowGraph, layout: &BlockLayout) -> LivenessSets {
+    fn compute_liveness_sets(function: &MirFunction, layout: &MirBlockLayout) -> LivenessSets {
         let mut block_ranges = BTreeMap::new();
         let mut index = 0;
-        for block in layout.iter(cfg) {
+        for block in layout.iter(function) {
             let start = index;
-            index += block.instructions().len();
-            block_ranges.insert(block.id(), (start, index));
+            index += block.insts.len() + 1;
+            block_ranges.insert(block.id, (start, index));
         }
 
-        let mut live_in: BTreeMap<BlockId, BTreeSet<Variable>> = BTreeMap::new();
-        let mut live_out: BTreeMap<BlockId, BTreeSet<Variable>> = BTreeMap::new();
-        for block in layout.iter(cfg) {
-            live_in.insert(block.id(), BTreeSet::new());
-            live_out.insert(block.id(), BTreeSet::new());
+        let mut live_in: BTreeMap<MirBlockId, BTreeSet<MirValueId>> = BTreeMap::new();
+        let mut live_out: BTreeMap<MirBlockId, BTreeSet<MirValueId>> = BTreeMap::new();
+        for block in layout.iter(function) {
+            live_in.insert(block.id, BTreeSet::new());
+            live_out.insert(block.id, BTreeSet::new());
         }
 
         loop {
             let mut changed = false;
-            for block in layout.iter_rev(cfg) {
+            for block in layout.iter_rev(function) {
                 let mut out = BTreeSet::new();
-                for &succ in cfg.get_successors(block.id()) {
+                for succ in block.terminator.successors() {
                     if let Some(set) = live_in.get(&succ) {
                         out.extend(set.iter().copied());
                     }
                 }
-                for param in block.params() {
+                for param in &block.params {
                     out.remove(param);
                 }
 
                 let mut cur = out.clone();
-                for inst in block.instructions().iter().rev() {
-                    let (defined, used) = inst.defined_and_used_vars();
+                // 终结符视为块内最后一条指令：只使用操作数，不定义值。
+                for used in mir_terminator_uses_vec(&block.terminator) {
+                    cur.insert(used);
+                }
+                for inst in block.insts.iter().rev() {
+                    let defined = mir_inst_defs(inst);
+                    let used = mir_inst_uses(inst);
                     for var in defined {
                         cur.remove(&var);
                     }
@@ -194,16 +203,16 @@ impl LiveIntervalAnalyzer {
                         cur.insert(var);
                     }
                 }
-                for param in block.params() {
+                for param in &block.params {
                     cur.remove(param);
                 }
 
-                if live_in.get(&block.id()) != Some(&cur) {
-                    live_in.insert(block.id(), cur);
+                if live_in.get(&block.id) != Some(&cur) {
+                    live_in.insert(block.id, cur);
                     changed = true;
                 }
-                if live_out.get(&block.id()) != Some(&out) {
-                    live_out.insert(block.id(), out);
+                if live_out.get(&block.id) != Some(&out) {
+                    live_out.insert(block.id, out);
                     changed = true;
                 }
             }
@@ -218,19 +227,29 @@ impl LiveIntervalAnalyzer {
     /// 逐块后向存活扫描：以 `live_out` 为种子，把变量在**真正活跃的每条
     /// 指令索引**上都记录下来，再合并成连续区间。
     fn build_intervals(
-        cfg: &ControlFlowGraph,
-        layout: &BlockLayout,
-        block_ranges: &BTreeMap<BlockId, (usize, usize)>,
-        live_out: &BTreeMap<BlockId, BTreeSet<Variable>>,
+        function: &MirFunction,
+        layout: &MirBlockLayout,
+        block_ranges: &BTreeMap<MirBlockId, (usize, usize)>,
+        live_out: &BTreeMap<MirBlockId, BTreeSet<MirValueId>>,
     ) -> Liveness {
-        let mut active: BTreeMap<Variable, BTreeSet<usize>> = BTreeMap::new();
+        let mut active: BTreeMap<MirValueId, BTreeSet<usize>> = BTreeMap::new();
 
-        for block in layout.iter(cfg) {
-            let (start, _) = block_ranges[&block.id()];
-            let mut live = live_out.get(&block.id()).cloned().unwrap_or_default();
+        for block in layout.iter(function) {
+            let (start, _) = block_ranges[&block.id];
+            let mut live = live_out.get(&block.id).cloned().unwrap_or_default();
 
-            for (i, inst) in block.instructions().iter().enumerate().rev() {
-                let (defined, used) = inst.defined_and_used_vars();
+            // 终结符位于块内指令最后的位置。
+            let term_index = start + block.insts.len();
+            for used in mir_terminator_uses_vec(&block.terminator) {
+                live.insert(used);
+            }
+            for var in &live {
+                active.entry(*var).or_default().insert(term_index);
+            }
+
+            for (i, inst) in block.insts.iter().enumerate().rev() {
+                let defined = mir_inst_defs(inst);
+                let used = mir_inst_uses(inst);
                 for var in defined {
                     live.remove(&var);
                 }
@@ -243,7 +262,7 @@ impl LiveIntervalAnalyzer {
             }
 
             // 块参数与入口活跃值在块首即活跃（空块也要有区间）。
-            for param in block.params() {
+            for param in &block.params {
                 active.entry(*param).or_default().insert(start);
             }
             for var in live {
@@ -296,7 +315,7 @@ impl RegAlloc {
     }
 
     /// 变量的固定栈槽；缺失时按需分配，绝不 unwrap。
-    pub fn stack_slot(&mut self, var: Variable) -> usize {
+    pub fn stack_slot(&mut self, var: MirValueId) -> usize {
         self.liveness.ensure_stack(var)
     }
 
@@ -306,7 +325,7 @@ impl RegAlloc {
     }
 
     /// 块参数（phi）已经由某条边写入栈槽，寄存器里的旧副本作废。
-    pub fn invalidate(&mut self, var: Variable) {
+    pub fn invalidate(&mut self, var: MirValueId) {
         self.reg_set.release(var);
     }
 
@@ -341,19 +360,19 @@ impl RegAlloc {
 
     /// 分配寄存器，返回**按序**执行的动作：先 Spill 被驱逐者，再 Restore 目标。
     /// `locked` 是本条 IR 指令已经生成的操作数寄存器，驱逐时必须跳过。
-    pub fn alloc(&mut self, var: Variable, locked: &[Register]) -> (Register, Vec<Action>) {
+    pub fn alloc(&mut self, var: MirValueId, locked: &[Register]) -> (Register, Vec<Action>) {
         self.alloc_inner(var, locked, true)
     }
 
     /// 定义位置：值马上会被覆盖，只分配位置与必要的驱逐动作，不发 Restore。
     /// 调用返回值的目标必须走这里，否则 Restore 会抢先覆写 R0 里的返回值。
-    pub fn alloc_def(&mut self, var: Variable, locked: &[Register]) -> (Register, Vec<Action>) {
+    pub fn alloc_def(&mut self, var: MirValueId, locked: &[Register]) -> (Register, Vec<Action>) {
         self.alloc_inner(var, locked, false)
     }
 
     fn alloc_inner(
         &mut self,
-        var: Variable,
+        var: MirValueId,
         locked: &[Register],
         restore: bool,
     ) -> (Register, Vec<Action>) {
@@ -424,10 +443,10 @@ impl RegAlloc {
         (register, actions)
     }
 
-    pub fn arrange(&mut self, cfg: &ControlFlowGraph, block_layout: &BlockLayout) {
-        self.liveness = LiveIntervalAnalyzer::scan(cfg, block_layout);
+    pub fn arrange(&mut self, function: &MirFunction, block_layout: &MirBlockLayout) {
+        self.liveness = LiveIntervalAnalyzer::scan(function, block_layout);
 
-        // 1. 每个变量一个固定栈槽，按 Variable id 升序，确定性。
+        // 1. 每个变量一个固定栈槽，按 MirValueId id 升序，确定性。
         for var in self.liveness.vars() {
             self.liveness.ensure_stack(var);
         }
@@ -442,7 +461,7 @@ impl RegAlloc {
 
         let mut intervals = self.liveness.intervals();
         intervals.retain(|interval| !interval.ranges.is_empty());
-        intervals.sort_by_key(|interval| (interval.start, interval.var.id()));
+        intervals.sort_by_key(|interval| (interval.start, interval.var.as_u32()));
 
         let mut groups: Vec<Vec<LiveInterval>> = Vec::new();
         for interval in intervals {
@@ -463,7 +482,7 @@ impl RegAlloc {
             groups.sort_by(|a, b| {
                 let a_ranges: usize = a.iter().map(|interval| interval.ranges.len()).sum();
                 let b_ranges: usize = b.iter().map(|interval| interval.ranges.len()).sum();
-                (b_ranges, a[0].var.id()).cmp(&(a_ranges, b[0].var.id()))
+                (b_ranges, a[0].var.as_u32()).cmp(&(a_ranges, b[0].var.as_u32()))
             });
             &registers[MIN_REQUIRED_REGISTER..]
         };
@@ -502,21 +521,21 @@ impl RegisterSet {
         }
     }
 
-    fn find(&self, variable: Variable) -> Option<Register> {
+    fn find(&self, variable: MirValueId) -> Option<Register> {
         self.registers
             .iter()
             .find(|hold| hold.variable == Some(variable))
             .map(|hold| hold.register)
     }
 
-    fn holder(&self, register: Register) -> Option<Variable> {
+    fn holder(&self, register: Register) -> Option<MirValueId> {
         self.registers
             .iter()
             .find(|hold| hold.register == register)
             .and_then(|hold| hold.variable)
     }
 
-    fn bind(&mut self, register: Register, variable: Variable, is_fixed: bool) {
+    fn bind(&mut self, register: Register, variable: MirValueId, is_fixed: bool) {
         for hold in &mut self.registers {
             if hold.register == register {
                 hold.variable = Some(variable);
@@ -526,7 +545,7 @@ impl RegisterSet {
         }
     }
 
-    fn release(&mut self, variable: Variable) -> Option<Register> {
+    fn release(&mut self, variable: MirValueId) -> Option<Register> {
         match self
             .registers
             .iter_mut()
@@ -574,7 +593,7 @@ impl fmt::Display for RegisterSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RegisterHold {
     register: Register,
-    variable: Option<Variable>,
+    variable: Option<MirValueId>,
     is_fixed: bool,
 }
 
@@ -600,7 +619,7 @@ mod tests {
 
     #[test]
     fn rebuilt_intervals_have_no_holes() {
-        let mut interval = LiveInterval::new(Variable::new(0));
+        let mut interval = LiveInterval::new(MirValueId::new(0));
         interval.rebuild(&[0, 1, 2, 5, 6].into_iter().collect());
         assert_eq!(interval.ranges.len(), 2);
         assert_eq!((interval.start, interval.end), (0, 6));
@@ -608,11 +627,11 @@ mod tests {
         assert_eq!((interval.ranges[1].start, interval.ranges[1].end), (5, 6));
 
         // 空洞 [3,4] 不与任何精确区间相交；旧的整体 [0,6] 判定会误报冲突。
-        let mut hole = LiveInterval::new(Variable::new(1));
+        let mut hole = LiveInterval::new(MirValueId::new(1));
         hole.rebuild(&[3, 4].into_iter().collect());
         assert!(!interval.overlaps(&hole));
 
-        let mut crossing = LiveInterval::new(Variable::new(2));
+        let mut crossing = LiveInterval::new(MirValueId::new(2));
         crossing.rebuild(&[2, 3, 4].into_iter().collect());
         assert!(interval.overlaps(&crossing));
     }
@@ -620,8 +639,8 @@ mod tests {
     #[test]
     fn alloc_emits_spill_before_restore() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = Variable::new(0);
-        let v1 = Variable::new(1);
+        let v0 = MirValueId::new(0);
+        let v1 = MirValueId::new(1);
         ra.stack_slot(v0);
         ra.stack_slot(v1);
         ra.liveness.set_register(v0, Register::R0);
@@ -641,8 +660,8 @@ mod tests {
     #[test]
     fn fixed_register_does_not_steal_a_locked_operand() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = Variable::new(0);
-        let v1 = Variable::new(1);
+        let v0 = MirValueId::new(0);
+        let v1 = MirValueId::new(1);
         ra.stack_slot(v0);
         ra.stack_slot(v1);
         ra.liveness.set_register(v0, Register::R0);
@@ -658,7 +677,7 @@ mod tests {
     #[test]
     fn spill_return_register_saves_the_live_value() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = Variable::new(0);
+        let v0 = MirValueId::new(0);
         ra.stack_slot(v0);
         ra.liveness.set_register(v0, RETURN_REGISTER);
 
@@ -676,7 +695,7 @@ mod tests {
     #[test]
     fn alloc_def_does_not_restore() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = Variable::new(0);
+        let v0 = MirValueId::new(0);
         ra.stack_slot(v0);
         let (_, actions) = ra.alloc(v0, &[]);
         assert!(
@@ -685,7 +704,7 @@ mod tests {
                 .any(|action| matches!(action, Action::Restore { .. }))
         );
 
-        let v1 = Variable::new(1);
+        let v1 = MirValueId::new(1);
         ra.stack_slot(v1);
         let (_, actions) = ra.alloc_def(v1, &[]);
         assert!(
@@ -698,8 +717,8 @@ mod tests {
     #[test]
     fn stack_slots_are_stable_and_monotonic() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let a = Variable::new(3);
-        let b = Variable::new(7);
+        let a = MirValueId::new(3);
+        let b = MirValueId::new(7);
         assert_eq!(ra.stack_slot(a), 0);
         assert_eq!(ra.stack_slot(b), 1);
         assert_eq!(ra.stack_slot(a), 0);
@@ -709,8 +728,8 @@ mod tests {
     #[test]
     fn backup_list_excludes_the_return_register() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = Variable::new(0);
-        let v1 = Variable::new(1);
+        let v0 = MirValueId::new(0);
+        let v1 = MirValueId::new(1);
         ra.stack_slot(v0);
         ra.stack_slot(v1);
         ra.liveness.set_register(v0, RETURN_REGISTER);
@@ -725,14 +744,14 @@ mod tests {
 
     #[test]
     fn empty_live_interval_never_overlaps() {
-        let mut empty = LiveInterval::new(Variable::new(0));
+        let mut empty = LiveInterval::new(MirValueId::new(0));
         let empty_set: std::collections::BTreeSet<usize> = Default::default();
         empty.rebuild(&empty_set);
         assert!(empty.ranges.is_empty());
         assert_eq!(empty.start, usize::MAX);
         assert_eq!(empty.end, 0);
 
-        let mut other = LiveInterval::new(Variable::new(1));
+        let mut other = LiveInterval::new(MirValueId::new(1));
         other.rebuild(&[0, 1].into_iter().collect());
         assert!(!empty.overlaps(&other));
         assert!(!other.overlaps(&empty));

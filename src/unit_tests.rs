@@ -109,316 +109,41 @@ mod bytecode {
     }
 }
 
-mod ir_instruction {
-    use crate::bytecode::{ConstantId, FunctionId, Opcode, Operand, Primitive};
-    use crate::compiler::ir::instruction::{BlockId, Instruction, Value as IrValue, Variable};
-
-    fn var(id: usize) -> IrValue {
-        IrValue::Variable(Variable::new(id))
-    }
-
-    #[test]
-    fn value_conversions_are_consistent() {
-        let v = var(7);
-        assert!(v.is_var());
-        assert_eq!(v.as_variable(), Some(Variable::new(7)));
-        assert_eq!(v.to_variable(), Variable::new(7));
-        assert_eq!(v.as_block(), None);
-        assert_eq!(v.as_function(), None);
-        assert_eq!(v.as_constant(), None);
-
-        let block = IrValue::Block(BlockId::new(3));
-        assert_eq!(block.as_block(), Some(BlockId::new(3)));
-        assert_eq!(block.to_block(), BlockId::new(3));
-
-        let func = IrValue::Function(FunctionId::new(2));
-        assert_eq!(func.as_function(), Some(FunctionId::new(2)));
-        let constant = IrValue::Constant(ConstantId::new(5));
-        assert_eq!(constant.as_constant(), Some(ConstantId::new(5)));
-        assert_eq!(constant.to_operand(), Operand::new_immd(5));
-        assert_eq!(
-            IrValue::Primitive(Primitive::Integer(9)).to_operand(),
-            Operand::new_primitive(Primitive::Integer(9))
-        );
-        assert_eq!(IrValue::new(Variable::new(1)), var(1));
-    }
-
-    #[test]
-    #[should_panic(expected = "to_operand")]
-    fn to_operand_rejects_non_value() {
-        var(0).to_operand();
-    }
-
-    #[test]
-    fn value_display_is_stable() {
-        assert_eq!(var(2).to_string(), "v2");
-        assert_eq!(IrValue::Block(BlockId::new(4)).to_string(), "block4");
-        assert_eq!(
-            IrValue::Function(FunctionId::new(4)).to_string(),
-            "function4"
-        );
-        assert_eq!(IrValue::Constant(ConstantId::new(4)).to_string(), "const4");
-        assert_eq!(
-            IrValue::Primitive(Primitive::Boolean(true)).to_string(),
-            "true"
-        );
-    }
-
-    #[test]
-    fn terminator_and_call_classification() {
-        let terminators = vec![
-            Instruction::Halt,
-            Instruction::Return { value: None },
-            Instruction::Jump {
-                dst: IrValue::Block(BlockId::new(1)),
-                args: vec![],
-            },
-            Instruction::BrIf {
-                condition: var(0),
-                true_blk: IrValue::Block(BlockId::new(1)),
-                false_blk: IrValue::Block(BlockId::new(2)),
-                true_args: vec![],
-                false_args: vec![],
-            },
-        ];
-        for inst in &terminators {
-            assert!(inst.is_terminator(), "{inst:?}");
-            assert!(!inst.is_call(), "{inst:?}");
-        }
-
-        let calls = vec![
-            Instruction::Call {
-                func: IrValue::Function(FunctionId::new(0)),
-                args: vec![],
-                result: var(1),
-            },
-            Instruction::CallEx {
-                callable: var(0),
-                args: vec![],
-                result: var(1),
-            },
-            Instruction::CallNative {
-                func: var(0),
-                args: vec![],
-                result: var(1),
-            },
-            Instruction::MethodCall {
-                object: var(0),
-                target: crate::compiler::ir::instruction::MethodTarget::Builtin(
-                    crate::runtime::vm::builtin::BuiltinMethod::Len,
-                ),
-                args: vec![],
-                result: var(2),
-            },
-        ];
-        for inst in &calls {
-            assert!(inst.is_call(), "{inst:?}");
-            assert!(!inst.is_terminator(), "{inst:?}");
-        }
-
-        let ordinary = Instruction::Move {
-            dst: var(0),
-            src: var(1),
-        };
-        assert!(!ordinary.is_terminator());
-        assert!(!ordinary.is_call());
-    }
-
-    #[test]
-    fn def_use_sets_match_each_instruction_shape() {
-        let (defined, used) = Instruction::Move {
-            dst: var(0),
-            src: var(1),
-        }
-        .defined_and_used_vars();
-        assert_eq!(defined, vec![Variable::new(0)]);
-        assert_eq!(used, vec![Variable::new(1)]);
-
-        let (defined, used) = Instruction::BinaryOp {
-            op: Opcode::Addx,
-            dst: var(0),
-            lhs: var(1),
-            rhs: var(2),
-        }
-        .defined_and_used_vars();
-        assert_eq!(defined, vec![Variable::new(0)]);
-        assert_eq!(used, vec![Variable::new(1), Variable::new(2)]);
-
-        let (defined, used) = Instruction::PropertySet {
-            object: var(0),
-            property: var(1),
-            value: var(2),
-        }
-        .defined_and_used_vars();
-        assert!(defined.is_empty());
-        assert_eq!(
-            used,
-            vec![Variable::new(0), Variable::new(1), Variable::new(2)]
-        );
-
-        // Jump 的目标块不是变量，只有跳转实参计入 use。
-        let (defined, used) = Instruction::Jump {
-            dst: IrValue::Block(BlockId::new(1)),
-            args: vec![var(3)],
-        }
-        .defined_and_used_vars();
-        assert!(defined.is_empty());
-        assert_eq!(used, vec![Variable::new(3)]);
-
-        let (defined, used) = Instruction::Return {
-            value: Some(var(4)),
-        }
-        .defined_and_used_vars();
-        assert!(defined.is_empty());
-        assert_eq!(used, vec![Variable::new(4)]);
-
-        let (defined, used) = Instruction::Halt.defined_and_used_vars();
-        assert!(defined.is_empty() && used.is_empty());
-    }
-}
-
-mod ir_cfg {
-    use std::collections::BTreeMap;
-
-    use crate::compiler::ir::cfg::{Block, BlockLayout, ControlFlowGraph};
-    use crate::compiler::ir::instruction::{BlockId, Instruction, Value as IrValue, Variable};
-
-    #[test]
-    fn block_params_and_seal() {
-        let mut block = Block::new(BlockId::new(0), "entry");
-        assert_eq!(block.id(), BlockId::new(0));
-        assert!(block.params().is_empty());
-        block.append_block_param(Variable::new(1));
-        block.append_block_param(Variable::new(2));
-        assert_eq!(block.params(), &[Variable::new(1), Variable::new(2)]);
-
-        block.emit(Instruction::Halt);
-        assert_eq!(block.instructions().len(), 1);
-        block.seal();
-        block.emit(Instruction::Halt);
-        assert_eq!(block.instructions().len(), 1, "sealed block drops emits");
-
-        block.set_block_params(vec![Variable::new(9)]);
-        assert_eq!(block.params(), &[Variable::new(9)]);
-    }
-
-    #[test]
-    fn cfg_ids_are_monotonic_and_jump_edges_are_recorded() {
-        let mut cfg = ControlFlowGraph::new();
-        let entry = cfg.create_block("entry");
-        let other = cfg.create_block("other");
-        assert_eq!(entry.as_usize(), 0);
-        assert_eq!(other.as_usize(), 1);
-
-        cfg.set_entry(entry);
-        assert_eq!(cfg.entry(), Some(entry));
-        cfg.switch_to_block(entry);
-        assert_eq!(cfg.current_block(), Some(entry));
-
-        assert_eq!(cfg.create_variable().as_variable(), Some(Variable::new(0)));
-        assert_eq!(cfg.create_variable().as_variable(), Some(Variable::new(1)));
-
-        cfg.emit(Instruction::Jump {
-            dst: IrValue::Block(other),
-            args: vec![],
-        });
-        assert_eq!(cfg.get_successors(entry), &vec![other]);
-        assert_eq!(cfg.get_precedences(other), &vec![entry]);
-        assert_eq!(cfg.get_block(entry).unwrap().instructions().len(), 1);
-    }
-
-    #[test]
-    fn br_if_records_two_successors() {
-        let mut cfg = ControlFlowGraph::new();
-        let entry = cfg.create_block("entry");
-        let t = cfg.create_block("true");
-        let f = cfg.create_block("false");
-        cfg.set_entry(entry);
-        cfg.switch_to_block(entry);
-        cfg.emit(Instruction::BrIf {
-            condition: IrValue::Variable(Variable::new(0)),
-            true_blk: IrValue::Block(t),
-            false_blk: IrValue::Block(f),
-            true_args: vec![],
-            false_args: vec![],
-        });
-        assert_eq!(cfg.get_successors(entry), &vec![t, f]);
-        assert_eq!(cfg.get_precedences(t), &vec![entry]);
-        assert_eq!(cfg.get_precedences(f), &vec![entry]);
-    }
-
-    #[test]
-    fn block_layout_iter_rev_and_positions() {
-        let mut cfg = ControlFlowGraph::new();
-        let a = cfg.create_block("a");
-        let b = cfg.create_block("b");
-        let layout = BlockLayout::new(vec![a, b], BTreeMap::from([(a, 0usize), (b, 1usize)]));
-        let forward: Vec<_> = layout.iter(&cfg).map(|block| block.id()).collect();
-        let backward: Vec<_> = layout.iter_rev(&cfg).map(|block| block.id()).collect();
-        assert_eq!(forward, vec![a, b]);
-        assert_eq!(backward, vec![b, a]);
-        assert_eq!(layout.get_block_pos(a), 0);
-        assert_eq!(layout.get_block_pos(b), 1);
-        assert_eq!(layout.blocks(), &[a, b]);
-    }
-}
-
-mod ir_unit {
-    use crate::bytecode::{Constant, FunctionId};
-    use crate::compiler::ir::{ControlFlowGraph, FuncParam, FuncSignature, IrUnit, Name};
+mod mir {
+    use crate::compiler::mir::ids::MirFunctionId;
+    use crate::compiler::mir::module::{MirConstant, MirModule};
 
     #[test]
     fn constants_are_deduplicated_with_stable_ids() {
-        let mut unit = IrUnit::new();
-        let a = unit.make_constant(Constant::from("a"));
+        let mut module = MirModule::new();
+        let a = module.intern_constant(MirConstant::String("a".into()));
         assert_eq!(a.as_usize(), 0);
-        assert_eq!(unit.make_constant(Constant::from("a")), a);
-        let b = unit.make_constant(Constant::from("b"));
+        assert_eq!(module.intern_constant(MirConstant::String("a".into())), a);
+        let b = module.intern_constant(MirConstant::String("b".into()));
         assert_eq!(b.as_usize(), 1);
-        assert_eq!(unit.constants.len(), 2);
+        assert_eq!(module.constants.len(), 2);
     }
 
     #[test]
-    fn function_signatures_are_deduplicated() {
-        let mut unit = IrUnit::new();
-        let sig = FuncSignature::new("f", vec![FuncParam::new("x")]);
-        let first = unit.declare_function(sig.clone());
-        assert_eq!(first, FunctionId::new(0));
-        assert_eq!(unit.declare_function(sig.clone()), first);
-        assert_eq!(unit.functions.len(), 1);
-
-        let other = FuncSignature::new("g", vec![FuncParam::new("x")]);
-        let second = unit.declare_function(other);
-        assert_eq!(second, FunctionId::new(1));
-        assert_eq!(unit.functions.len(), 2);
+    fn named_functions_are_deduplicated_by_name_and_arity() {
+        let mut module = MirModule::new();
+        module.ensure_main_placeholder();
+        let first = module.declare_function(Some("f".into()), 1);
+        assert_eq!(first, MirFunctionId::new(1));
+        assert_eq!(module.declare_function(Some("f".into()), 1), first);
+        let other = module.declare_function(Some("g".into()), 1);
+        assert_eq!(other, MirFunctionId::new(2));
+        assert_eq!(module.functions.len(), 3);
+        assert_eq!(module.find_function_by_name("f").unwrap().id, first);
+        assert!(module.find_function_by_name("missing").is_none());
     }
 
     #[test]
-    fn anonymous_closures_with_identical_signatures_get_distinct_ids() {
-        let mut unit = IrUnit::new();
-        let sig = FuncSignature::new(Name::anonymous(), vec![FuncParam::new("x")]);
-        let first = unit.declare_function(sig.clone());
-        let second = unit.declare_function(sig);
-        assert_ne!(first, second, "两个闭包不能共用同一份函数体");
-        assert_eq!(unit.functions.len(), 2);
-    }
-
-    #[test]
-    fn function_lookup_by_id_and_name() {
-        let mut unit = IrUnit::new();
-        let id = unit.declare_function(FuncSignature::new("f", vec![]));
-        assert_eq!(unit.get_function(id).unwrap().id, id);
-        assert_eq!(unit.find_function("f").unwrap().id, id);
-        assert!(unit.find_function("missing").is_none());
-        assert!(unit.get_function(FunctionId::new(99)).is_none());
-    }
-
-    #[test]
-    fn control_flow_graph_can_be_replaced() {
-        let unit = IrUnit::new();
-        assert_eq!(unit.control_flow_graph.blocks().len(), 0);
-        let replaced = unit.with_control_flow_graph(ControlFlowGraph::new());
-        assert_eq!(replaced.control_flow_graph.blocks().len(), 0);
+    fn anonymous_functions_get_distinct_ids() {
+        let mut module = MirModule::new();
+        let a = module.declare_function(None, 1);
+        let b = module.declare_function(None, 1);
+        assert_ne!(a, b);
     }
 }
 

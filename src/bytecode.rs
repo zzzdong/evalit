@@ -14,7 +14,8 @@ pub struct Module {
     pub constants: Vec<Constant>,
     pub symtab: BTreeMap<FunctionId, usize>,
     pub instructions: Vec<Bytecode>,
-    pub debug_instructions: BTreeMap<usize, crate::compiler::Instruction>,
+    /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
+    pub debug_instructions: BTreeMap<usize, String>,
 }
 
 impl Module {
@@ -528,6 +529,21 @@ impl fmt::Display for OperateKind {
             OperateKind::TypeCast => write!(f, "type_cast"),
             OperateKind::Await => write!(f, "await"),
             OperateKind::Length => write!(f, "length"),
+        }
+    }
+}
+
+impl Eq for Primitive {}
+
+impl std::hash::Hash for Primitive {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Primitive::Boolean(b) => b.hash(state),
+            Primitive::Byte(b) => b.hash(state),
+            Primitive::Integer(i) => i.hash(state),
+            Primitive::Float(f) => f.to_bits().hash(state),
+            Primitive::Char(c) => c.hash(state),
+            Primitive::Null => 1.hash(state),
         }
     }
 }

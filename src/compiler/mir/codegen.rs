@@ -1,17 +1,16 @@
 //! MIR 直接消费的 bytecode 后端（新编译主线）。
 //!
-//! `MirCodegen` 直接从 `MirFunction` 生成 `Vec<Bytecode>`，不再经过 legacy
-//! `Instruction`。寄存器分配仍复用 `RegAlloc`（通过构建一份临时
-//! `ControlFlowGraph` 供 `arrange` 计算 liveness，Variable 编号与
-//! `MirValueId` 编号一致），保持现有 regalloc 契约不变：
+//! `MirCodegen` 直接从 `MirFunction` 生成 `Vec<Bytecode>`，不再经过任何
+//! 二次 IR：块布局与 liveness 由 `mir::cfg` / `RegAlloc` 直接分析 MIR。
+//! 保持现有 regalloc 契约不变：
 //! - 每个变量一个固定栈槽；寄存器只是块内副本；
 //! - 块入口 `begin_block()` 清空，块出口 `spill_all_bound()` 全量落栈；
 //! - phi 由 `store_jump_args` 每条边写槽 + `invalidate` 完成；
 //! - `alloc` 返回按序动作，全部发射；
 //! - 同一条指令内已生成的操作数寄存器进入 `locked`。
 //!
-//! 字节码布局/指令选择与旧 `Codegen` 逐条对齐，以保证 golden 快照与
-//! regalloc/ABI 契约不因后端迁移而变化。
+//! 字节码布局/指令选择保持与历史实现一致的栈帧/调用约定，以保证
+//! regalloc/ABI 契约稳定。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,17 +19,18 @@ use crate::bytecode::{
     Bytecode, Constant, ConstantId, FunctionId, Module, Opcode, Operand, Primitive,
     RETURN_REGISTER, Register,
 };
-use crate::compiler::ir::Name;
-use crate::compiler::ir::cfg::{BlockLayout, ControlFlowGraph};
-use crate::compiler::ir::instruction::{BlockId, Instruction, Variable};
 use crate::compiler::regalloc::{Action, RegAlloc};
 
+use super::cfg::MirBlockLayout;
 use super::ids::*;
 use super::inst::{MirInst, MirInstKind, MirMethodTarget, MirOperand, MirRangeOp, MirTerminator};
-use super::legacy::{
-    BridgeCtx, mir_inst_to_legacy_instruction, mir_terminator_to_legacy_instruction,
-};
 use super::module::{MirConstant, MirFunction, MirModule};
+
+/// 常量池与 bytecode 常量下标映射视图（非 IR）。
+struct MirCodegenCtx<'a> {
+    module: &'a MirModule,
+    const_map: &'a BTreeMap<u32, ConstantId>,
+}
 
 /// MIR 函数 id → 旧 bytecode `FunctionId`。
 ///
@@ -62,8 +62,8 @@ pub struct MirCodegen {
     locked: Vec<Register>,
     /// 待回填的跳转偏移闭包（目标块可能尚未生成，须延后 patch）。
     patches: Vec<Box<dyn Fn(&mut Self)>>,
-    /// pc → legacy Instruction（仅用于 Module::Display 调试信息）。
-    debug: BTreeMap<usize, Instruction>,
+    /// pc → MIR 文本调试信息（用于 Module::Display）。
+    debug: BTreeMap<usize, String>,
 }
 
 impl MirCodegen {
@@ -78,7 +78,7 @@ impl MirCodegen {
         }
     }
 
-    pub fn debug_insts(&self) -> &BTreeMap<usize, Instruction> {
+    pub fn debug_insts(&self) -> &BTreeMap<usize, String> {
         &self.debug
     }
 
@@ -115,7 +115,7 @@ impl MirCodegen {
     fn constant_operand(
         &self,
         constant: MirConstantId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<Operand, String> {
         let const_id = *ctx
             .const_map
@@ -127,7 +127,7 @@ impl MirCodegen {
     fn gen_const_operand(
         &self,
         constant: MirConstantId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<Operand, String> {
         let Some(value) = ctx.module.constants.get(constant.as_usize()) else {
             return Err(format!("constant id {constant} out of range"));
@@ -143,12 +143,11 @@ impl MirCodegen {
     fn gen_operand(
         &mut self,
         operand: &MirOperand,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<Operand, String> {
         match operand {
             MirOperand::Value(v) => {
-                let var = Variable::new(v.as_usize());
-                let (register, actions) = self.reg_alloc.alloc(var, &self.locked);
+                let (register, actions) = self.reg_alloc.alloc(*v, &self.locked);
                 self.emit_actions(&actions);
                 self.locked.push(register);
                 Ok(Operand::new_register(register))
@@ -173,8 +172,7 @@ impl MirCodegen {
     /// 定义位置：与旧 `Codegen::gen_operand_def` 对齐。只有调用结果需要
     /// 避免 Restore 抢先覆写 R0；其他定义仍走 `gen_operand` 保持字节码一致。
     fn gen_operand_def(&mut self, value: MirValueId) -> Result<Operand, String> {
-        let var = Variable::new(value.as_usize());
-        let (register, actions) = self.reg_alloc.alloc_def(var, &self.locked);
+        let (register, actions) = self.reg_alloc.alloc_def(value, &self.locked);
         self.emit_actions(&actions);
         self.locked.push(register);
         Ok(Operand::new_register(register))
@@ -183,7 +181,7 @@ impl MirCodegen {
     fn gen_value_operand(
         &mut self,
         value: MirValueId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<Operand, String> {
         self.gen_operand(&MirOperand::Value(value), ctx)
     }
@@ -194,58 +192,19 @@ impl MirCodegen {
         &mut self,
         params: &[MirValueId],
         args: &[MirOperand],
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         for (param, arg) in params.iter().zip(args.iter()) {
             let arg_op = self.gen_operand(arg, ctx)?;
-            let param_var = Variable::new(param.as_usize());
-            let slot = self.reg_alloc.stack_slot(param_var);
+            let slot = self.reg_alloc.stack_slot(*param);
             self.codes.push(Bytecode::double(
                 Opcode::Mov,
                 Operand::Stack(slot as isize),
                 arg_op,
             ));
-            self.reg_alloc.invalidate(param_var);
+            self.reg_alloc.invalidate(*param);
         }
         Ok(())
-    }
-
-    /// 构建临时 CFG（仅供 regalloc 计算 liveness，不参与字节码生成）。
-    fn build_temp_cfg(
-        &mut self,
-        func: &MirFunction,
-        ctx: &BridgeCtx<'_>,
-    ) -> Result<ControlFlowGraph, String> {
-        let mut cfg = ControlFlowGraph::new();
-        for block in &func.blocks {
-            let created = cfg.create_block(Name::new(format!("block{}", block.id.as_u32())));
-            if created.as_usize() != block.id.as_usize() {
-                return Err(format!(
-                    "MIR block id {} is not dense (got {created:?})",
-                    block.id
-                ));
-            }
-            let params: Vec<Variable> = block
-                .params
-                .iter()
-                .map(|v| Variable::new(v.as_usize()))
-                .collect();
-            cfg.set_block_params(created, params);
-        }
-        cfg.set_entry(BlockId::new(func.entry.as_usize()));
-
-        for block in &func.blocks {
-            let ir_block_id = BlockId::new(block.id.as_usize());
-            cfg.switch_to_block(ir_block_id);
-            for inst in &block.insts {
-                cfg.emit(mir_inst_to_legacy_instruction(inst, ctx)?);
-            }
-            cfg.emit(mir_terminator_to_legacy_instruction(
-                &block.terminator,
-                ctx,
-            )?);
-        }
-        Ok(cfg)
     }
 
     /// 从单个 `MirFunction` 生成 bytecode 指令流（对应旧 Codegen 的
@@ -256,10 +215,9 @@ impl MirCodegen {
         module: &MirModule,
         const_map: &BTreeMap<u32, ConstantId>,
     ) -> Result<Vec<Bytecode>, String> {
-        let ctx = BridgeCtx { module, const_map };
-        let temp_cfg = self.build_temp_cfg(func, &ctx)?;
-        let layout: BlockLayout = temp_cfg.loop_root_reverse_postorder_layout2();
-        self.reg_alloc.arrange(&temp_cfg, &layout);
+        let ctx = MirCodegenCtx { module, const_map };
+        let layout = MirBlockLayout::from_function(func);
+        self.reg_alloc.arrange(func, &layout);
 
         // alloc stack frame: rsp = rsp + stack_size
         let frame_pos = self.codes.len();
@@ -274,30 +232,24 @@ impl MirCodegen {
             Operand::new_immd(0),
         ));
 
-        for block in layout.iter(&temp_cfg) {
-            let block_id = block.id().as_usize() as isize;
+        for mir_block in layout.iter(func) {
+            let block_id = mir_block.id.as_usize() as isize;
             self.block_map.insert(block_id, self.codes.len() as isize);
             self.reg_alloc.begin_block();
 
-            let mir_block = func
-                .blocks
-                .get(block.id().as_usize())
-                .ok_or_else(|| format!("block id {} out of range", block.id()))?;
-
             for inst in &mir_block.insts {
                 self.locked.clear();
-                let legacy = mir_inst_to_legacy_instruction(inst, &ctx)?;
-                self.debug.insert(self.codes.len(), legacy);
+                self.debug.insert(self.codes.len(), inst.to_string());
                 self.emit_mir_inst(inst, &ctx)?;
             }
 
             // 块出口：先清 locked，然后把绑定值全部写回固定栈槽；
-            // 顺序与旧 Codegen 处理最后一条（终结符）指令一致。
+            // 顺序与旧后端处理最后一条（终结符）指令一致。
             self.locked.clear();
             let actions = self.reg_alloc.spill_all_bound();
             self.emit_actions(&actions);
-            let legacy_term = mir_terminator_to_legacy_instruction(&mir_block.terminator, &ctx)?;
-            self.debug.insert(self.codes.len(), legacy_term);
+            self.debug
+                .insert(self.codes.len(), mir_block.terminator.to_string());
             self.emit_mir_terminator(&mir_block.terminator, func, &ctx)?;
         }
 
@@ -329,7 +281,7 @@ impl MirCodegen {
         Ok(std::mem::take(&mut self.codes))
     }
 
-    fn emit_mir_inst(&mut self, inst: &MirInst, ctx: &BridgeCtx<'_>) -> Result<(), String> {
+    fn emit_mir_inst(&mut self, inst: &MirInst, ctx: &MirCodegenCtx<'_>) -> Result<(), String> {
         match &inst.kind {
             MirInstKind::LoadArg { dst, index } => {
                 let dst_op = self.gen_value_operand(*dst, ctx)?;
@@ -633,10 +585,6 @@ impl MirCodegen {
                 self.codes
                     .push(Bytecode::triple(Opcode::IterNext, dst_op, has_next_op, src));
             }
-            MirInstKind::Trap { message } => {
-                let message_op = self.gen_const_operand(*message, ctx)?;
-                self.codes.push(Bytecode::single(Opcode::Trap, message_op));
-            }
         }
         Ok(())
     }
@@ -645,7 +593,7 @@ impl MirCodegen {
         &mut self,
         term: &MirTerminator,
         func: &MirFunction,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         match term {
             MirTerminator::Jump { target, args } => {
@@ -739,7 +687,7 @@ impl MirCodegen {
     fn load_args(
         &mut self,
         args: &[MirOperand],
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<Vec<Operand>, String> {
         args.iter()
             .rev()
@@ -758,7 +706,7 @@ impl MirCodegen {
         func: MirFunctionId,
         args: &[MirOperand],
         result: MirValueId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         let arg_ops = self.load_args(args, ctx)?;
 
@@ -807,7 +755,7 @@ impl MirCodegen {
         callable: &MirOperand,
         args: &[MirOperand],
         result: MirValueId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         let callable_op = self.gen_operand(callable, ctx)?;
         let arg_ops = self.load_args(args, ctx)?;
@@ -849,7 +797,7 @@ impl MirCodegen {
         func: &MirOperand,
         args: &[MirOperand],
         result: MirValueId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         let callable_op = self.gen_operand(func, ctx)?;
         let arg_ops = self.load_args(args, ctx)?;
@@ -886,7 +834,7 @@ impl MirCodegen {
         target: &MirMethodTarget,
         args: &[MirOperand],
         result: MirValueId,
-        ctx: &BridgeCtx<'_>,
+        ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         let callable_op = self.gen_operand(object, ctx)?;
         let arg_ops = self.load_args(args, ctx)?;
@@ -998,7 +946,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
 
     let mut instructions: Vec<Bytecode> = Vec::new();
     let mut symtab: BTreeMap<FunctionId, usize> = BTreeMap::new();
-    let mut debug_instructions: BTreeMap<usize, Instruction> = BTreeMap::new();
+    let mut debug_instructions: BTreeMap<usize, String> = BTreeMap::new();
 
     let mut generate = |func: &MirFunction, offset: usize| -> Result<Vec<Bytecode>, String> {
         let mut codegen = MirCodegen::new(&Register::general());
@@ -1040,21 +988,31 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::inst::MirTerminator;
+    use super::super::module::{MirBlock, MirSignature};
     use super::*;
-    use crate::compiler::ir::IrUnit;
-    use crate::compiler::mir::lower::lower_ir_unit;
 
     #[test]
     fn compile_empty_halt_module() {
-        let mut unit = IrUnit::new();
-        let builder: &mut dyn crate::compiler::ir::InstBuilder =
-            &mut crate::compiler::ir::IrBuilder::new(&mut unit);
-        let entry = builder.create_block(Name::new("entry"));
-        builder.switch_to_block(entry);
-        builder.set_entry(entry);
-        builder.make_halt();
-        let mir = lower_ir_unit(&unit).unwrap();
-        let module = compile_module(&mir).unwrap();
+        let mut module = MirModule::new();
+        module.functions.push(MirFunction {
+            id: MirFunctionId::new(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: vec![],
+            blocks: vec![MirBlock {
+                id: MirBlockId::new(0),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Halt,
+            }],
+            entry: MirBlockId::new(0),
+            flags: Default::default(),
+        });
+        let module = compile_module(&module).unwrap();
         assert_eq!(module.instructions.len(), 2);
         assert_eq!(module.instructions[0].opcode, Opcode::AddC);
         assert_eq!(module.instructions[1].opcode, Opcode::Halt);

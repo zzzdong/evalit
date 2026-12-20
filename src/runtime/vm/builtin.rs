@@ -6,7 +6,7 @@
 //!
 //! 解析链路：
 //! - 语义分析阶段把方法名解析成 [`BuiltinMethod`]，解析不到就是编译错误；
-//! - lowering 把 id 带进 IR（`Instruction::MethodCall`）；
+//! - lowering 把 id 带进 MIR（`MirInstKind::CallMethod`）；
 //! - codegen 把 id 编码进 `call_method` 指令的操作数；
 //! - VM 用 id 做数组下标，取出 spec 直接调用。
 //!

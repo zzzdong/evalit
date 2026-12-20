@@ -1,22 +1,30 @@
 # evalit MIR 重构设计文档
 
-> 状态：Step 0–4 已落地（2026-12-21）：MIR 已成为 `compile_inner` 的新编译主线
-> （`ASTLower → SSA → lower_ir_unit → verify_mir → optimize_mir → MirCodegen → bytecode::Module`）
-> 目标：在现有 HIR/SSA IR 与 bytecode / Cranelift 两个后端之间引入后端无关的 MIR
-> 适用范围：编译器中端重构 + bytecode 后端迁移 + Cranelift AOT 后端接入
-> 最后更新：2026-12-21
+> 状态：**单一 MIR 主线已落地（rev2, 2026-12-21）**
 >
-> 实现备注：
-> - MIR 操作数 `MirOperand` 支持 SSA 值 / 内联常量 / 函数引用；静态名字类操作数
->   （环境变量名、属性名、字段名、struct/enum 标签、trap 消息、宿主方法名）使用
->   `MirConstantId`，避免为了物化常量额外改变寄存器分配。
-> - lower 会裁剪首个终结符之后的 SSA 死指令（旧 lowering 不会在 `return` 后
->   seal 块，会在同一块追加死 jump/halt）。
-> - bytecode golden 已因上游 MIR 优化（常量折叠、DCE、CFG 简化）与死指令裁剪
->   有意更新；全量 smoke/feature/system/correctness/regression/performance、
->   `--features serde`、`--no-default-features` 与 `EVALIT_GC_STRESS=1` 回归均通过。
-> - 已知保留项：`MirType` 仍仅作为模型占位未参与优化（v0 动态语义保守），
->   SourceSpan 暂为 `None`（旧 IR 指令本身不带 span）。
+> 当前实现（覆盖下文历史草案中的 Step 1–4）：
+> ```text
+> parser → AST → semantic/typecheck
+>   → ASTLower(MirBuilder) 直接构造 MirModule（唯一 IR）
+>   → mir::ssa（MIR 上支配树版本化 / block params phi / 边实参 / 参数 / flags）
+>   → verify_mir → optimize_mir（const_fold / cfg_simplify / dce 固定点）
+>       ├→ mir::codegen（MirCodegen 直接消费 MIR → bytecode::Module → 字节码 verifier → VM）
+>       └→ mir::aot（Cranelift 预留：AotCapabilities / validate_aot_subset / AotBackend）
+> ```
+> 迁移结果：
+> - **已删除**旧 HIR/SSA IR（`compiler/ir.rs`、`compiler/ir/*`，含 `IrUnit`/`ControlFlowGraph`/`Instruction`/`SSABuilder`）、旧 bytecode `compiler/codegen.rs`、MIR→legacy 桥接 `mir/legacy.rs` 与旧 `lower_ir_unit` / `verify_phi_arguments`。
+> - **bytecode 后端没有自己的第二套 IR**：新增 `mir::cfg` 仅做 MIR 的 CFG 分析与块布局；`RegAlloc` 直接消费 `MirFunction` 计算 liveness；`MirCodegen` 直接遍历 MIR 生成字节码；`Module.debug_instructions` 存 MIR 文本调试信息。
+> - `MirBuilder` 在终结符后自动封块；`mir::ssa` 先裁剪不可达块，再在 MIR 上做 pruned SSA，边实参缺失明确报错。
+> - MIR 操作数 `MirOperand` 支持 SSA 值 / 内联常量 / 函数引用；静态名字（环境变量名、属性名、字段名、struct/enum 标签、trap 消息、宿主方法名）使用 `MirConstantId`。Trap 只保留终结符形态。
+> - Cranelift 预留入口为 `src/compiler/mir/aot.rs`：只做能力集校验与 `AotBackend`/`CraneliftBackend` 接口占位，不引入 `cranelift-*` 依赖；未来直接消费 MIR 降 CLIF，不复用 regalloc/bytecode 约定。
+> - bytecode golden 已因上游 MIR 优化与死指令裁剪有意更新；全集回归（含 serde / no-default-features / GC stress）通过。
+> - 已知保留项：`MirType` 仍仅作模型占位（v0 动态语义保守），SourceSpan 暂为 `None`。
+>
+> 说明：下文第 1 节起是早期从 HIR/SSA→MIR 迁移的设计草案，其中关于旧 IR 与桥接的步骤已被上面 rev2 的实现取代；后端无关的 MIR 规范、效果/优化安全规则与验收标准仍然有效。
+>
+> 目标：在脚本前端与 bytecode / Cranelift 两个后端之间使用后端无关的 MIR
+> 适用范围：编译器中端重构 + bytecode 后端 + Cranelift AOT 后端接入
+> 最后更新：2026-12-21
 
 ---
 

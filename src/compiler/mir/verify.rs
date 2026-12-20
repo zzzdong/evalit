@@ -976,9 +976,6 @@ fn check_inst_refs(
         }
         MirInstKind::MakeIterator { src, .. } => check_operand(src)?,
         MirInstKind::IterateNext { iter, .. } => check_operand(iter)?,
-        MirInstKind::Trap { message } => {
-            constant_must_be_string(module, function_id, block, *message)?;
-        }
     }
     let _ = function;
     Ok(())

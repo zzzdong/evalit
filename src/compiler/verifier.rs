@@ -11,8 +11,8 @@
 //! 5. **函数边界**：每个函数的最后一条指令必须是终止指令（`Ret` / `Halt`）；
 //!    返回值必须写进 `R0`。
 //!
-//! 第 4 项需要 CFG 信息（块参数个数在字节码里不存在），因此由 IR 层的
-//! [`verify_phi_arguments`] 单独检查；其余四项都在字节码层完成。
+//! 第 4 项（phi 实参个数）由 MIR verifier 在 MIR 层检查；字节码层完成
+//! 栈模拟、寄存器活跃、跳转目标与函数边界四项。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,13 +55,6 @@ pub enum VerifyError {
     InvalidConstantIndex { pc: usize, index: isize, len: usize },
     /// 调用了符号表中不存在的函数 id。
     UnknownFunction { pc: usize, function: u32 },
-    /// phi 实参个数与目标块参数个数不一致。
-    PhiArgumentMismatch {
-        function: usize,
-        block: usize,
-        expected: usize,
-        got: usize,
-    },
 }
 
 impl fmt::Display for VerifyError {
@@ -111,15 +104,6 @@ impl fmt::Display for VerifyError {
             VerifyError::UnknownFunction { pc, function } => {
                 write!(f, "pc {pc}: function {function} is not in the symbol table")
             }
-            VerifyError::PhiArgumentMismatch {
-                function,
-                block,
-                expected,
-                got,
-            } => write!(
-                f,
-                "function {function}: block {block} expects {expected} phi arguments, got {got}"
-            ),
         }
     }
 }
@@ -573,74 +557,6 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
 }
 
 // ---------------------------------------------------------------------------
-// phi 参数检查（IR 层）
-// ---------------------------------------------------------------------------
-
-/// 检查每条跳转边传递的 phi 实参个数是否与目标块的参数个数一致。
-///
-/// 字节码里没有记录 phi 实参个数（实参在跳转前被逐个写进目标块的栈槽），
-/// 因此这一项必须在 IR 层检查。数量不一致时 `store_jump_args` 的 `zip`
-/// 会静默截断，多传的实参被丢弃、少传的参数保持旧值——这类缺陷在运行期
-/// 表现为「值偶尔是错的」，非常难查。
-pub fn verify_phi_arguments(unit: &crate::compiler::ir::IrUnit) -> VerifyResult {
-    verify_phi_in_cfg(&unit.control_flow_graph, 0)?;
-    for (index, function) in unit.functions.iter().enumerate() {
-        verify_phi_in_cfg(&function.control_flow_graph, index + 1)?;
-    }
-    Ok(())
-}
-
-/// 检查单个 CFG 里的 phi 实参个数。
-fn verify_phi_in_cfg(
-    cfg: &crate::compiler::ir::cfg::ControlFlowGraph,
-    function: usize,
-) -> VerifyResult {
-    for block in cfg.blocks() {
-        for instruction in block.instructions() {
-            let (target, args) = match instruction {
-                crate::compiler::ir::Instruction::Jump { dst, args } => (dst.to_block(), args),
-                crate::compiler::ir::Instruction::BrIf {
-                    true_blk,
-                    true_args,
-                    false_blk,
-                    false_args,
-                    ..
-                } => {
-                    check_phi_edge(cfg, function, true_blk.to_block(), true_args, block.id())?;
-                    check_phi_edge(cfg, function, false_blk.to_block(), false_args, block.id())?;
-                    continue;
-                }
-                _ => continue,
-            };
-            check_phi_edge(cfg, function, target, args, block.id())?;
-        }
-    }
-    Ok(())
-}
-
-/// 检查单条边的 phi 实参个数。
-fn check_phi_edge(
-    cfg: &crate::compiler::ir::cfg::ControlFlowGraph,
-    function: usize,
-    target: crate::compiler::ir::BlockId,
-    args: &[crate::compiler::ir::Value],
-    _from: crate::compiler::ir::BlockId,
-) -> VerifyResult {
-    let expected = cfg
-        .get_block(target)
-        .map(|block| block.params().len())
-        .unwrap_or(0);
-    if expected != args.len() {
-        return Err(VerifyError::PhiArgumentMismatch {
-            function,
-            block: target.as_usize(),
-            expected,
-            got: args.len(),
-        });
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
@@ -995,46 +911,5 @@ mod tests {
             verify(&module).unwrap_err(),
             VerifyError::JumpTargetOutOfBounds { pc: 0, .. }
         ));
-    }
-
-    // --- 第 4 类：phi 参数 ---
-
-    #[test]
-    fn phi_argument_count_must_match_block_params() {
-        use crate::compiler::ir::cfg::Block;
-        use crate::compiler::ir::instruction::Variable;
-        use crate::compiler::ir::{ControlFlowGraph, Instruction, Name, Value};
-
-        let mut cfg = ControlFlowGraph::new();
-        let target = cfg.create_block(Name::anonymous());
-        cfg.set_entry(target);
-        cfg.switch_to_block(target);
-        // 目标块有一个参数。
-        cfg.append_block_param(target, Variable::new(0));
-        let _ = Block::new(target, Name::anonymous());
-
-        // 源块跳到目标块，但只传了 0 个实参。
-        let source = cfg.create_block(Name::anonymous());
-        cfg.switch_to_block(source);
-        cfg.emit(Instruction::Jump {
-            dst: Value::Block(target),
-            args: Vec::new(),
-        });
-
-        let unit = crate::compiler::ir::IrUnit::new().with_control_flow_graph(cfg);
-        match verify_phi_arguments(&unit).unwrap_err() {
-            VerifyError::PhiArgumentMismatch {
-                function,
-                block,
-                expected,
-                got,
-            } => {
-                assert_eq!(function, 0);
-                assert_eq!(block, target.as_usize());
-                assert_eq!(expected, 1);
-                assert_eq!(got, 0);
-            }
-            other => panic!("expected PhiArgumentMismatch, got {other:?}"),
-        }
     }
 }

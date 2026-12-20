@@ -1,32 +1,30 @@
-//! MIR（中层中间表示）：编译器中端的后端无关 IR。
+//! MIR（中层中间表示）：编译器**唯一**的后端无关 IR。
 //!
 //! 管线：
 //! ```text
-//! ASTLower → HIR/SSA (IrUnit) → MIR (MirModule) → MIR 优化管线
-//!                                      ├→ bytecode 后端（MirCodegen 直接消费 MIR）
-//!                                      ├→ bytecode 后端（legacy 桥接，过渡期）
-//!                                      └→ Cranelift AOT 后端（实验）
+//! parser → AST → semantic/typing → ASTLower(MirBuilder) → MirModule
+//!   → mir::ssa → verify_mir → optimize_mir
+//!        ├→ mir::codegen → bytecode::Module → VM
+//!        └→ mir::aot (Cranelift 预留) → native
 //! ```
 //!
-//! 本模块提供 MIR 数据模型、Display、verifier、HIR/SSA → MIR lowering、
-//! MIR pass pipeline 与 bytecode 后端（`codegen` 直接消费 MIR）。
-//! **`compile_inner` 已接入本模块作为新编译主线**：
-//! `ASTLower → SSA → lower_ir_unit → verify_mir → optimize_mir → MirCodegen → bytecode::Module`。
-//! `legacy` 仅保留 MIR → legacy Instruction 转换辅助（供临时 CFG/liveness 与调试信息使用）。
+//! 没有旧 HIR/SSA IR、没有 MIR→legacy 桥接、没有二次 codegen IR：
+//! `mir::cfg` 只是对 MIR 的纯 CFG 分析/块布局工具。
 
+pub mod aot;
+pub mod builder;
+pub mod cfg;
 pub mod codegen;
 pub mod ids;
 pub mod inst;
-pub mod legacy;
-pub mod lower;
 pub mod module;
 pub mod pass;
+pub mod ssa;
 pub mod verify;
 
 #[allow(unused_imports)]
 pub use ids::*;
 #[allow(unused_imports)]
 pub use inst::*;
-pub use lower::*;
 pub use pass::*;
 pub use verify::*;
