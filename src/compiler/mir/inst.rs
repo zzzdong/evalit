@@ -554,3 +554,138 @@ impl fmt::Display for MirTerminator {
         }
     }
 }
+
+/// 返回指令定义的值（若有）。
+pub fn mir_inst_dst(inst: &MirInst) -> Option<MirValueId> {
+    match &inst.kind {
+        MirInstKind::LoadArg { dst, .. } => Some(*dst),
+        MirInstKind::LoadConst { dst, .. } => Some(*dst),
+        MirInstKind::LoadEnv { dst, .. } => Some(*dst),
+        MirInstKind::LoadCapture { dst, .. } => Some(*dst),
+        MirInstKind::MakeClosure { dst, .. } => Some(*dst),
+        MirInstKind::Move { dst, .. } => Some(*dst),
+        MirInstKind::Unary { dst, .. } => Some(*dst),
+        MirInstKind::Binary { dst, .. } => Some(*dst),
+        MirInstKind::Await { dst, .. } => Some(*dst),
+        MirInstKind::CallDirect { dst, .. } => Some(*dst),
+        MirInstKind::CallIndirect { dst, .. } => Some(*dst),
+        MirInstKind::CallNative { dst, .. } => Some(*dst),
+        MirInstKind::CallMethod { dst, .. } => Some(*dst),
+        MirInstKind::PropertyGet { dst, .. } => Some(*dst),
+        MirInstKind::IndexGet { dst, .. } => Some(*dst),
+        MirInstKind::MakeArray { dst, .. } => Some(*dst),
+        MirInstKind::MakeMap { dst, .. } => Some(*dst),
+        MirInstKind::MakeTable { dst, .. } => Some(*dst),
+        MirInstKind::MakeSlice { dst, .. } => Some(*dst),
+        MirInstKind::MakeStruct { dst, .. } => Some(*dst),
+        MirInstKind::MakeStructField { .. } => None,
+        MirInstKind::MakeEnum { dst, .. } => Some(*dst),
+        MirInstKind::TypeTag { dst, .. } => Some(*dst),
+        MirInstKind::EnumField { dst, .. } => Some(*dst),
+        MirInstKind::MakeRange { dst, .. } => Some(*dst),
+        MirInstKind::MakeIterator { dst, .. } => Some(*dst),
+        MirInstKind::IterateNext { item, .. } => Some(*item),
+        MirInstKind::PropertySet { .. } => None,
+        MirInstKind::IndexSet { .. } => None,
+        MirInstKind::ArrayPush { .. } => None,
+        MirInstKind::Trap { .. } => None,
+    }
+}
+
+/// 返回指令使用的所有值。
+pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
+    match &inst.kind {
+        MirInstKind::LoadArg { .. }
+        | MirInstKind::LoadConst { .. }
+        | MirInstKind::LoadEnv { .. }
+        | MirInstKind::LoadCapture { .. }
+        | MirInstKind::MakeArray { .. }
+        | MirInstKind::MakeMap { .. }
+        | MirInstKind::MakeTable { .. }
+        | MirInstKind::MakeStruct { .. } => Vec::new(),
+        MirInstKind::MakeClosure { captures, .. } => captures.clone(),
+        MirInstKind::Move { src, .. } => vec![*src],
+        MirInstKind::Unary { src, .. } => vec![*src],
+        MirInstKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+        MirInstKind::Await { promise, .. } => vec![*promise],
+        MirInstKind::CallDirect { args, .. } => args.clone(),
+        MirInstKind::CallIndirect { callable, args, .. } => {
+            let mut v = vec![*callable];
+            v.extend(args.iter().copied());
+            v
+        }
+        MirInstKind::CallNative { func, args, .. } => {
+            let mut v = vec![*func];
+            v.extend(args.iter().copied());
+            v
+        }
+        MirInstKind::CallMethod { object, args, .. } => {
+            let mut v = vec![*object];
+            v.extend(args.iter().copied());
+            v
+        }
+        MirInstKind::PropertyGet { object, property, .. } => vec![*object, *property],
+        MirInstKind::PropertySet { object, property, value } => {
+            vec![*object, *property, *value]
+        }
+        MirInstKind::IndexGet { object, index, .. } => vec![*object, *index],
+        MirInstKind::IndexSet { object, index, value } => {
+            vec![*object, *index, *value]
+        }
+        MirInstKind::ArrayPush { array, value } => vec![*array, *value],
+        MirInstKind::MakeSlice { object, range, .. } => vec![*object, *range],
+        MirInstKind::MakeStructField { object, field, value } => {
+            vec![*object, *field, *value]
+        }
+        MirInstKind::MakeEnum { fields, .. } => fields.clone(),
+        MirInstKind::TypeTag { object, .. } => vec![*object],
+        MirInstKind::EnumField { object, .. } => vec![*object],
+        MirInstKind::MakeRange { begin, end, .. } => {
+            let mut v = Vec::new();
+            if let Some(b) = begin {
+                v.push(*b);
+            }
+            if let Some(e) = end {
+                v.push(*e);
+            }
+            v
+        }
+        MirInstKind::MakeIterator { src, .. } => vec![*src],
+        MirInstKind::IterateNext { iter, .. } => vec![*iter],
+        MirInstKind::Trap { message } => vec![*message],
+    }
+}
+
+/// 收集终结符使用的值。
+pub fn mir_terminator_uses(term: &MirTerminator, used: &mut std::collections::BTreeSet<MirValueId>) {
+    match term {
+        MirTerminator::Jump { args, .. } => {
+            for a in args {
+                used.insert(*a);
+            }
+        }
+        MirTerminator::BrIf {
+            cond,
+            true_args,
+            false_args,
+            ..
+        } => {
+            used.insert(*cond);
+            for a in true_args {
+                used.insert(*a);
+            }
+            for a in false_args {
+                used.insert(*a);
+            }
+        }
+        MirTerminator::Return { value } => {
+            if let Some(v) = value {
+                used.insert(*v);
+            }
+        }
+        MirTerminator::Trap { message } => {
+            used.insert(*message);
+        }
+        MirTerminator::Unreachable => {}
+    }
+}

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ids::{MirBlockId, MirFunctionId, MirValueId};
-use super::inst::{MirInst, MirInstKind, MirMethodTarget, MirTerminator};
+use super::inst::{mir_inst_dst, mir_inst_uses, MirInst, MirInstKind, MirMethodTarget, MirTerminator};
 use super::module::{MirBlock, MirFunction, MirModule};
 
 /// MIR 验证错误。
@@ -337,7 +337,7 @@ impl<'a> MirVerifier<'a> {
                 }
 
                 // 检查 dst 是否已定义。
-                let dst = self.inst_dst(inst);
+                let dst = mir_inst_dst(inst);
                 if let Some(dst) = dst {
                     if self.value_defs.contains_key(&dst) {
                         return Err(MirVerifyError::DuplicateValueDefinition {
@@ -351,7 +351,7 @@ impl<'a> MirVerifier<'a> {
                 }
 
                 // 检查操作数都已定义，并在支配位置（定义出现在使用前）。
-                for used in self.inst_uses(inst) {
+                for used in mir_inst_uses(inst) {
                     if !self.value_defs.contains_key(&used) {
                         return Err(MirVerifyError::UndefinedValue {
                             function: function.id.as_u32(),
@@ -407,13 +407,8 @@ impl<'a> MirVerifier<'a> {
                 }
             }
 
-            // 终结符检查。
-            if !block.insts.is_empty() && self.inst_is_terminator(&block.insts[block.insts.len() - 1]) {
-                return Err(MirVerifyError::InstructionAfterTerminator {
-                    function: function.id.as_u32(),
-                    block: block.id.as_u32(),
-                });
-            }
+            // 终结符由 block.terminator 单独存放，block.insts 中不含终结符，
+            // 无需在此检查死代码；verify_terminator 已负责终结符合法性。
 
             self.verify_terminator(function, &block.id)?;
         }
@@ -621,115 +616,6 @@ impl<'a> MirVerifier<'a> {
             _ => {}
         }
         Ok(())
-    }
-
-    /// 返回指令定义的值（若有）。
-    fn inst_dst(&self, inst: &MirInst) -> Option<MirValueId> {
-        match &inst.kind {
-            MirInstKind::LoadArg { dst, .. } => Some(*dst),
-            MirInstKind::LoadConst { dst, .. } => Some(*dst),
-            MirInstKind::LoadEnv { dst, .. } => Some(*dst),
-            MirInstKind::LoadCapture { dst, .. } => Some(*dst),
-            MirInstKind::MakeClosure { dst, .. } => Some(*dst),
-            MirInstKind::Move { dst, .. } => Some(*dst),
-            MirInstKind::Unary { dst, .. } => Some(*dst),
-            MirInstKind::Binary { dst, .. } => Some(*dst),
-            MirInstKind::Await { dst, .. } => Some(*dst),
-            MirInstKind::CallDirect { dst, .. } => Some(*dst),
-            MirInstKind::CallIndirect { dst, .. } => Some(*dst),
-            MirInstKind::CallNative { dst, .. } => Some(*dst),
-            MirInstKind::CallMethod { dst, .. } => Some(*dst),
-            MirInstKind::PropertyGet { dst, .. } => Some(*dst),
-            MirInstKind::IndexGet { dst, .. } => Some(*dst),
-            MirInstKind::MakeArray { dst, .. } => Some(*dst),
-            MirInstKind::MakeMap { dst, .. } => Some(*dst),
-            MirInstKind::MakeTable { dst, .. } => Some(*dst),
-            MirInstKind::MakeSlice { dst, .. } => Some(*dst),
-            MirInstKind::MakeStruct { dst, .. } => Some(*dst),
-            MirInstKind::MakeStructField { .. } => None,
-            MirInstKind::MakeEnum { dst, .. } => Some(*dst),
-            MirInstKind::TypeTag { dst, .. } => Some(*dst),
-            MirInstKind::EnumField { dst, .. } => Some(*dst),
-            MirInstKind::MakeRange { dst, .. } => Some(*dst),
-            MirInstKind::MakeIterator { dst, .. } => Some(*dst),
-            MirInstKind::IterateNext { item, .. } => Some(*item),
-            MirInstKind::PropertySet { .. } => None,
-            MirInstKind::IndexSet { .. } => None,
-            MirInstKind::ArrayPush { .. } => None,
-            MirInstKind::Trap { .. } => None,
-        }
-    }
-
-    /// 返回指令使用的所有值。
-    fn inst_uses(&self, inst: &MirInst) -> Vec<MirValueId> {
-        match &inst.kind {
-            MirInstKind::LoadArg { .. } => vec![],
-            MirInstKind::LoadConst { .. } => vec![],
-            MirInstKind::LoadEnv { .. } => vec![],
-            MirInstKind::LoadCapture { .. } => vec![],
-            MirInstKind::MakeClosure { captures, .. } => captures.clone(),
-            MirInstKind::Move { src, .. } => vec![*src],
-            MirInstKind::Unary { src, .. } => vec![*src],
-            MirInstKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
-            MirInstKind::Await { promise, .. } => vec![*promise],
-            MirInstKind::CallDirect { args, .. } => args.clone(),
-            MirInstKind::CallIndirect { callable, args, .. } => {
-                let mut v = vec![*callable];
-                v.extend(args.iter().copied());
-                v
-            }
-            MirInstKind::CallNative { func, args, .. } => {
-                let mut v = vec![*func];
-                v.extend(args.iter().copied());
-                v
-            }
-            MirInstKind::CallMethod { object, args, .. } => {
-                let mut v = vec![*object];
-                v.extend(args.iter().copied());
-                v
-            }
-            MirInstKind::PropertyGet { object, property, .. } => {
-                vec![*object, *property]
-            }
-            MirInstKind::PropertySet { object, property, value } => {
-                vec![*object, *property, *value]
-            }
-            MirInstKind::IndexGet { object, index, .. } => vec![*object, *index],
-            MirInstKind::IndexSet { object, index, value } => {
-                vec![*object, *index, *value]
-            }
-            MirInstKind::MakeArray { .. } => vec![],
-            MirInstKind::ArrayPush { array, value } => vec![*array, *value],
-            MirInstKind::MakeMap { .. } => vec![],
-            MirInstKind::MakeTable { .. } => vec![],
-            MirInstKind::MakeSlice { object, range, .. } => vec![*object, *range],
-            MirInstKind::MakeStruct { .. } => vec![],
-            MirInstKind::MakeStructField { object, field, value } => {
-                vec![*object, *field, *value]
-            }
-            MirInstKind::MakeEnum { fields, .. } => fields.clone(),
-            MirInstKind::TypeTag { object, .. } => vec![*object],
-            MirInstKind::EnumField { object, .. } => vec![*object],
-            MirInstKind::MakeRange { begin, end, .. } => {
-                let mut v = Vec::new();
-                if let Some(b) = begin {
-                    v.push(*b);
-                }
-                if let Some(e) = end {
-                    v.push(*e);
-                }
-                v
-            }
-            MirInstKind::MakeIterator { src, .. } => vec![*src],
-            MirInstKind::IterateNext { iter, .. } => vec![*iter],
-            MirInstKind::Trap { message } => vec![*message],
-        }
-    }
-
-    /// 指令本身是否为终结符。在 MIR 中，终结符都存放在
-    /// `MirBlock.terminator`，不在 `block.insts` 里，因此始终返回 false。
-    fn inst_is_terminator(&self, _inst: &MirInst) -> bool {
-        false
     }
 }
 
