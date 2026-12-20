@@ -1,29 +1,56 @@
-//! MIR 直接消费的 bytecode 后端（Step 4 阶段 B）。
+//! MIR 直接消费的 bytecode 后端（新编译主线）。
 //!
-//! `MirCodegen` 直接从 `MirFunction` 生成 `Vec<Bytecode>`，不再经过
-//! legacy `Instruction`。寄存器分配仍复用 `RegAlloc`（通过构建一份
-//! 临时 `ControlFlowGraph` 供 `arrange` 计算 liveness，Variable 编号与
-//! `MirValueId` 编号一一对应），保持现有 regalloc 契约不变：
+//! `MirCodegen` 直接从 `MirFunction` 生成 `Vec<Bytecode>`，不再经过 legacy
+//! `Instruction`。寄存器分配仍复用 `RegAlloc`（通过构建一份临时
+//! `ControlFlowGraph` 供 `arrange` 计算 liveness，Variable 编号与
+//! `MirValueId` 编号一致），保持现有 regalloc 契约不变：
 //! - 每个变量一个固定栈槽；寄存器只是块内副本；
 //! - 块入口 `begin_block()` 清空，块出口 `spill_all_bound()` 全量落栈；
 //! - phi 由 `store_jump_args` 每条边写槽 + `invalidate` 完成；
 //! - `alloc` 返回按序动作，全部发射；
 //! - 同一条指令内已生成的操作数寄存器进入 `locked`。
 //!
-//! 默认**不**接入 `compile_inner`，现有字节码路径不受影响。
+//! 字节码布局/指令选择与旧 `Codegen` 逐条对齐，以保证 golden 快照与
+//! regalloc/ABI 契约不因后端迁移而变化。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::bytecode::{Bytecode, ConstantId, FunctionId, Opcode, Operand, Primitive, Register, RETURN_REGISTER};
-use crate::compiler::ir::cfg::BlockLayout;
-use crate::compiler::ir::instruction::{BlockId, Instruction, Value, Variable};
+use crate::bytecode::{
+    Bytecode, Constant, ConstantId, FunctionId, Module, Opcode, Operand, Primitive,
+    RETURN_REGISTER, Register,
+};
+use crate::compiler::ir::Name;
+use crate::compiler::ir::cfg::{BlockLayout, ControlFlowGraph};
+use crate::compiler::ir::instruction::{BlockId, Instruction, Variable};
 use crate::compiler::regalloc::{Action, RegAlloc};
 
 use super::ids::*;
-use super::inst::{
-    MirInst, MirInstKind, MirMethodTarget, MirTerminator,
+use super::inst::{MirInst, MirInstKind, MirMethodTarget, MirOperand, MirRangeOp, MirTerminator};
+use super::legacy::{
+    BridgeCtx, mir_inst_to_legacy_instruction, mir_terminator_to_legacy_instruction,
 };
-use super::module::{MirConstant, MirFunction};
+use super::module::{MirConstant, MirFunction, MirModule};
+
+/// MIR 函数 id → 旧 bytecode `FunctionId`。
+///
+/// 约定：main 固定为 `MirFunctionId(0)`；第 i 个普通函数为
+/// `MirFunctionId(i + 1)`，对应旧 `FunctionId(i)`。
+pub fn bytecode_function_id(id: MirFunctionId) -> FunctionId {
+    FunctionId::new(id.as_u32().saturating_sub(1))
+}
+
+fn mir_constant_to_primitive(constant: &MirConstant) -> Result<Primitive, String> {
+    match constant {
+        MirConstant::Null => Ok(Primitive::Null),
+        MirConstant::Bool(b) => Ok(Primitive::Boolean(*b)),
+        MirConstant::Byte(b) => Ok(Primitive::Byte(*b)),
+        MirConstant::Int(i) => Ok(Primitive::Integer(*i)),
+        MirConstant::Float(bits) => Ok(Primitive::Float(f64::from_bits(*bits))),
+        MirConstant::Char(c) => Ok(Primitive::Char(*c)),
+        MirConstant::String(_) => Err("expected primitive constant, got String".into()),
+    }
+}
 
 /// MIR 直接消费的 bytecode 后端。
 pub struct MirCodegen {
@@ -31,12 +58,12 @@ pub struct MirCodegen {
     codes: Vec<Bytecode>,
     /// block id (as usize as isize) → pc
     block_map: BTreeMap<isize, isize>,
-    /// 本条 MIR 指令已经生成的操作数寄存器，分配器驱逐时必须跳过。
+    /// 本条 IR 指令已经生成的操作数寄存器，分配器驱逐时必须跳过。
     locked: Vec<Register>,
-    /// MIR MirValueId → Variable（本函数内，编号与 MirValueId 一致）。
-    value_map: BTreeMap<MirValueId, Variable>,
     /// 待回填的跳转偏移闭包（目标块可能尚未生成，须延后 patch）。
     patches: Vec<Box<dyn Fn(&mut Self)>>,
+    /// pc → legacy Instruction（仅用于 Module::Display 调试信息）。
+    debug: BTreeMap<usize, Instruction>,
 }
 
 impl MirCodegen {
@@ -46,110 +73,16 @@ impl MirCodegen {
             codes: Vec::new(),
             block_map: BTreeMap::new(),
             locked: Vec::new(),
-            value_map: BTreeMap::new(),
             patches: Vec::new(),
+            debug: BTreeMap::new(),
         }
     }
 
-    /// 从单个 `MirFunction` 生成 bytecode 指令流。
-    ///
-    /// `const_map` 是 MIR 常量池索引 → bytecode `ConstantId` 的映射（仅
-    /// String 常量会被搬运，由调用者预先构建）。
-    pub fn generate(
-        &mut self,
-        func: &MirFunction,
-        const_map: &BTreeMap<u32, ConstantId>,
-    ) -> Vec<Bytecode> {
-        // 1. 构建临时 CFG 供 regalloc 计算 liveness。
-        let mut temp_cfg = self.build_temp_cfg(func);
-        let layout = temp_cfg.loop_root_reverse_postorder_layout2();
-        self.reg_alloc.arrange(&temp_cfg, &layout);
-
-        // 2. 逐块生成字节码。
-        for block in layout.iter(&temp_cfg) {
-            let block_id = block.id().as_usize() as isize;
-            self.block_map.insert(block_id, self.codes.len() as isize);
-
-            // 块入口：编译期寄存器状态跨块不可信，全部解绑。
-            self.reg_alloc.begin_block();
-
-            // 对应的 MIR 块。
-            let mir_block = &func.blocks[block.id().as_usize()];
-
-            // 非终止指令。
-            for inst in &mir_block.insts {
-                self.locked.clear();
-                self.emit_mir_inst(inst, const_map);
-            }
-
-            // 终结符前：把当前绑定在寄存器中的值全部写回固定栈槽，
-            // 终止符里的跳转实参才能读到最新值。
-            let actions = self.reg_alloc.spill_all_bound();
-            self.emit_actions(&actions);
-
-            // 终结符。
-            self.emit_mir_terminator(&mir_block.terminator, func, const_map);
-        }
-
-        // 3. 统一回填跳转偏移。
-        // 先把 patches 取出再执行，避免借用冲突。
-        let patches = std::mem::take(&mut self.patches);
-        for patch in patches {
-            patch(self);
-        }
-
-        std::mem::take(&mut self.codes)
+    pub fn debug_insts(&self) -> &BTreeMap<usize, Instruction> {
+        &self.debug
     }
 
-    /// 构建临时 CFG（仅供 regalloc 计算 liveness，不参与字节码生成）。
-    /// Variable 编号与 MirValueId 编号一一对应。
-    fn build_temp_cfg(&mut self, func: &MirFunction) -> crate::compiler::ir::cfg::ControlFlowGraph {
-        let mut cfg = crate::compiler::ir::cfg::ControlFlowGraph::new();
-        let mut block_map: BTreeMap<MirBlockId, BlockId> = BTreeMap::new();
-        let mut value_map: BTreeMap<MirValueId, Variable> = BTreeMap::new();
-
-        // 第一遍：创建块、设置块参数。
-        for block in &func.blocks {
-            let ir_block_id = BlockId::new(block.id.as_usize());
-            block_map.insert(block.id, ir_block_id);
-            cfg.create_block(crate::compiler::ir::Name::new(format!(
-                "block{}",
-                block.id.as_u32()
-            )));
-
-            let params: Vec<Variable> = block
-                .params
-                .iter()
-                .map(|v| {
-                    let var = Variable::new(v.as_usize());
-                    value_map.insert(*v, var);
-                    var
-                })
-                .collect();
-            cfg.set_block_params(ir_block_id, params);
-        }
-
-        cfg.set_entry(block_map[&func.entry]);
-
-        // 第二遍：emit 所有指令（含终结符），记录 edges 并提供 def/use。
-        for block in &func.blocks {
-            let ir_block_id = block_map[&block.id];
-            cfg.switch_to_block(ir_block_id);
-
-            for inst in &block.insts {
-                let legacy = mir_inst_to_legacy_instruction(inst);
-                cfg.emit(legacy);
-            }
-            let legacy_term = mir_terminator_to_legacy_instruction(&block.terminator);
-            cfg.emit(legacy_term);
-        }
-
-        // 保存 value_map 供后续生成字节码时使用（Variable 编号 = MirValueId 编号）。
-        self.value_map = value_map;
-        cfg
-    }
-
-    /// 发射分配器给出的全部动作，顺序不能变：先 Spill 后 Restore。
+    /// 发射分配器给出的**全部**动作，顺序不能变：先 Spill 后 Restore。
     fn emit_actions(&mut self, actions: &[Action]) {
         for action in actions {
             match *action {
@@ -171,16 +104,101 @@ impl MirCodegen {
         }
     }
 
+    /// 调用前：R0 是 ABI 返回值寄存器且 caller-clobbered，先把它上面可能存在的
+    /// 活跃值写回固定栈槽并解绑，调用方之后从槽 Restore，不会丢值。
+    fn spill_return_register(&mut self) {
+        if let Some(action) = self.reg_alloc.spill_return_register() {
+            self.emit_actions(&[action]);
+        }
+    }
+
+    fn constant_operand(
+        &self,
+        constant: MirConstantId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<Operand, String> {
+        let const_id = *ctx
+            .const_map
+            .get(&constant.as_u32())
+            .ok_or_else(|| format!("MIR constant {constant} is not a bytecode string constant"))?;
+        Ok(Operand::new_immd(const_id.as_isize()))
+    }
+
+    fn gen_const_operand(
+        &self,
+        constant: MirConstantId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<Operand, String> {
+        let Some(value) = ctx.module.constants.get(constant.as_usize()) else {
+            return Err(format!("constant id {constant} out of range"));
+        };
+        if !matches!(value, MirConstant::String(_)) {
+            return Err(format!("constant {constant} must be a string name"));
+        }
+        self.constant_operand(constant, ctx)
+    }
+
+    /// 操作数：与旧 `Codegen::gen_operand` 对齐。SSA 变量走 RegAlloc；
+    /// 内联常量直接生成立即数/原始值；函数引用生成 Symbol。
+    fn gen_operand(
+        &mut self,
+        operand: &MirOperand,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<Operand, String> {
+        match operand {
+            MirOperand::Value(v) => {
+                let var = Variable::new(v.as_usize());
+                let (register, actions) = self.reg_alloc.alloc(var, &self.locked);
+                self.emit_actions(&actions);
+                self.locked.push(register);
+                Ok(Operand::new_register(register))
+            }
+            MirOperand::Constant(constant) => {
+                let value = ctx
+                    .module
+                    .constants
+                    .get(constant.as_usize())
+                    .ok_or_else(|| format!("constant id {constant} out of range"))?;
+                match value {
+                    MirConstant::String(_) => self.constant_operand(*constant, ctx),
+                    other => Ok(Operand::new_primitive(mir_constant_to_primitive(other)?)),
+                }
+            }
+            MirOperand::Function(func) => Ok(Operand::new_symbol(
+                bytecode_function_id(*func).as_usize() as u32,
+            )),
+        }
+    }
+
+    /// 定义位置：与旧 `Codegen::gen_operand_def` 对齐。只有调用结果需要
+    /// 避免 Restore 抢先覆写 R0；其他定义仍走 `gen_operand` 保持字节码一致。
+    fn gen_operand_def(&mut self, value: MirValueId) -> Result<Operand, String> {
+        let var = Variable::new(value.as_usize());
+        let (register, actions) = self.reg_alloc.alloc_def(var, &self.locked);
+        self.emit_actions(&actions);
+        self.locked.push(register);
+        Ok(Operand::new_register(register))
+    }
+
+    fn gen_value_operand(
+        &mut self,
+        value: MirValueId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<Operand, String> {
+        self.gen_operand(&MirOperand::Value(value), ctx)
+    }
+
     /// 每条边把实参写进目标块参数的固定栈槽，并作废参数在寄存器里的旧副本。
+    /// 顺序必须与旧 `Codegen::store_jump_args` 一致（逐个生成操作数）。
     fn store_jump_args(
         &mut self,
         params: &[MirValueId],
-        args: &[MirValueId],
-    ) {
-        // 先把所有 arg_op 算出来（避免与 self.reg_alloc 同时可变借用）。
-        let arg_ops: Vec<Operand> = args.iter().map(|arg| self.gen_mir_operand(*arg)).collect();
-        for (param, arg_op) in params.iter().zip(arg_ops.into_iter()) {
-            let param_var = self.value_map[param];
+        args: &[MirOperand],
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
+        for (param, arg) in params.iter().zip(args.iter()) {
+            let arg_op = self.gen_operand(arg, ctx)?;
+            let param_var = Variable::new(param.as_usize());
             let slot = self.reg_alloc.stack_slot(param_var);
             self.codes.push(Bytecode::double(
                 Opcode::Mov,
@@ -189,296 +207,464 @@ impl MirCodegen {
             ));
             self.reg_alloc.invalidate(param_var);
         }
+        Ok(())
     }
 
-    /// 调用前：R0 是 caller-clobbered，先把它上面可能存在的活跃值写回栈槽。
-    fn spill_return_register(&mut self) {
-        if let Some(action) = self.reg_alloc.spill_return_register() {
-            self.emit_actions(&[action]);
+    /// 构建临时 CFG（仅供 regalloc 计算 liveness，不参与字节码生成）。
+    fn build_temp_cfg(
+        &mut self,
+        func: &MirFunction,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<ControlFlowGraph, String> {
+        let mut cfg = ControlFlowGraph::new();
+        for block in &func.blocks {
+            let created = cfg.create_block(Name::new(format!("block{}", block.id.as_u32())));
+            if created.as_usize() != block.id.as_usize() {
+                return Err(format!(
+                    "MIR block id {} is not dense (got {created:?})",
+                    block.id
+                ));
+            }
+            let params: Vec<Variable> = block
+                .params
+                .iter()
+                .map(|v| Variable::new(v.as_usize()))
+                .collect();
+            cfg.set_block_params(created, params);
         }
+        cfg.set_entry(BlockId::new(func.entry.as_usize()));
+
+        for block in &func.blocks {
+            let ir_block_id = BlockId::new(block.id.as_usize());
+            cfg.switch_to_block(ir_block_id);
+            for inst in &block.insts {
+                cfg.emit(mir_inst_to_legacy_instruction(inst, ctx)?);
+            }
+            cfg.emit(mir_terminator_to_legacy_instruction(
+                &block.terminator,
+                ctx,
+            )?);
+        }
+        Ok(cfg)
     }
 
-    /// 定义位置：分配目标寄存器但不发 Restore（值马上被返回值/运算结果覆盖）。
-    fn gen_mir_operand_def(&mut self, v: MirValueId) -> Operand {
-        let var = Variable::new(v.as_usize());
-        let (register, actions) = self.reg_alloc.alloc_def(var, &self.locked);
-        self.emit_actions(&actions);
-        self.locked.push(register);
-        Operand::new_register(register)
+    /// 从单个 `MirFunction` 生成 bytecode 指令流（对应旧 Codegen 的
+    /// `generate_code`：入口 AddC 帧分配 + 块布局 + 指令选择 + patch）。
+    pub fn generate_function(
+        &mut self,
+        func: &MirFunction,
+        module: &MirModule,
+        const_map: &BTreeMap<u32, ConstantId>,
+    ) -> Result<Vec<Bytecode>, String> {
+        let ctx = BridgeCtx { module, const_map };
+        let temp_cfg = self.build_temp_cfg(func, &ctx)?;
+        let layout: BlockLayout = temp_cfg.loop_root_reverse_postorder_layout2();
+        self.reg_alloc.arrange(&temp_cfg, &layout);
+
+        // alloc stack frame: rsp = rsp + stack_size
+        let frame_pos = self.codes.len();
+        self.patches.push(Box::new(move |this: &mut Self| {
+            this.codes[frame_pos].operands[2] =
+                Operand::new_immd(this.reg_alloc.stack_size() as isize)
+        }));
+        self.codes.push(Bytecode::triple(
+            Opcode::AddC,
+            Operand::Register(Register::Rsp),
+            Operand::Register(Register::Rsp),
+            Operand::new_immd(0),
+        ));
+
+        for block in layout.iter(&temp_cfg) {
+            let block_id = block.id().as_usize() as isize;
+            self.block_map.insert(block_id, self.codes.len() as isize);
+            self.reg_alloc.begin_block();
+
+            let mir_block = func
+                .blocks
+                .get(block.id().as_usize())
+                .ok_or_else(|| format!("block id {} out of range", block.id()))?;
+
+            for inst in &mir_block.insts {
+                self.locked.clear();
+                let legacy = mir_inst_to_legacy_instruction(inst, &ctx)?;
+                self.debug.insert(self.codes.len(), legacy);
+                self.emit_mir_inst(inst, &ctx)?;
+            }
+
+            // 块出口：先清 locked，然后把绑定值全部写回固定栈槽；
+            // 顺序与旧 Codegen 处理最后一条（终结符）指令一致。
+            self.locked.clear();
+            let actions = self.reg_alloc.spill_all_bound();
+            self.emit_actions(&actions);
+            let legacy_term = mir_terminator_to_legacy_instruction(&mir_block.terminator, &ctx)?;
+            self.debug.insert(self.codes.len(), legacy_term);
+            self.emit_mir_terminator(&mir_block.terminator, func, &ctx)?;
+        }
+
+        let patches = std::mem::take(&mut self.patches);
+        for patch in patches {
+            patch(self);
+        }
+
+        // 无出口的循环（如 `loop {}`）经 CFG 简化后末尾可能是一条 Jump/BrIf；
+        // 字节码验证器要求每个函数区间最后一条指令是终止指令，这里补一条
+        // 不可达兜底终止指令，保持运行时语义不变。
+        let needs_fallback = !matches!(
+            self.codes.last().map(|inst| inst.opcode),
+            Some(Opcode::Ret | Opcode::Halt | Opcode::Trap)
+        );
+        if needs_fallback {
+            if func.id == module.main {
+                self.codes.push(Bytecode::empty(Opcode::Halt));
+            } else {
+                self.codes.push(Bytecode::double(
+                    Opcode::Mov,
+                    RETURN_REGISTER.into(),
+                    Operand::new_primitive(Primitive::Null),
+                ));
+                self.codes.push(Bytecode::empty(Opcode::Ret));
+            }
+        }
+
+        Ok(std::mem::take(&mut self.codes))
     }
 
-    /// 操作数：分配寄存器并锁定。
-    fn gen_mir_operand(&mut self, v: MirValueId) -> Operand {
-        let var = Variable::new(v.as_usize());
-        let (register, actions) = self.reg_alloc.alloc(var, &self.locked);
-        self.emit_actions(&actions);
-        self.locked.push(register);
-        Operand::new_register(register)
-    }
-
-    /// 常量操作数：MirConstantId → bytecode ConstantId（仅 String 被搬运）。
-    fn gen_const_operand(&self, constant: MirConstantId, const_map: &BTreeMap<u32, ConstantId>) -> Operand {
-        let const_id = const_map[&constant.as_u32()];
-        Operand::new_immd(const_id.as_isize())
-    }
-
-    // ---------- MIR inst → Bytecode ----------
-
-    fn emit_mir_inst(&mut self, inst: &MirInst, const_map: &BTreeMap<u32, ConstantId>) {
+    fn emit_mir_inst(&mut self, inst: &MirInst, ctx: &BridgeCtx<'_>) -> Result<(), String> {
         match &inst.kind {
             MirInstKind::LoadArg { dst, index } => {
-                let dst = self.gen_mir_operand_def(*dst);
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 let stack = self.reg_alloc.load_arg(*index);
                 self.codes.push(Bytecode::double(
                     Opcode::Mov,
-                    dst,
+                    dst_op,
                     Operand::new_stack(stack),
                 ));
             }
             MirInstKind::LoadConst { dst, constant } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let c_op = self.gen_const_operand(*constant, const_map);
-                self.codes.push(Bytecode::double(Opcode::LoadConst, dst, c_op));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let value = ctx
+                    .module
+                    .constants
+                    .get(constant.as_usize())
+                    .ok_or_else(|| format!("constant id {constant} out of range"))?;
+                match value {
+                    MirConstant::String(_) => {
+                        let const_op = self.constant_operand(*constant, ctx)?;
+                        self.codes
+                            .push(Bytecode::double(Opcode::LoadConst, dst_op, const_op));
+                    }
+                    other => {
+                        let prim = mir_constant_to_primitive(other)?;
+                        self.codes.push(Bytecode::double(
+                            Opcode::Mov,
+                            dst_op,
+                            Operand::new_primitive(prim),
+                        ));
+                    }
+                }
             }
             MirInstKind::LoadEnv { dst, name } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let c_op = self.gen_const_operand(*name, const_map);
-                self.codes.push(Bytecode::double(Opcode::LoadEnv, dst, c_op));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let name_op = self.gen_const_operand(*name, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::LoadEnv, dst_op, name_op));
             }
             MirInstKind::LoadCapture { dst, index } => {
-                let dst = self.gen_mir_operand_def(*dst);
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 self.codes.push(Bytecode::double(
                     Opcode::LoadCapture,
-                    dst,
+                    dst_op,
                     Operand::new_immd(*index as isize),
                 ));
             }
-            MirInstKind::MakeClosure { dst, func, captures } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                // 逆序压栈，VM 依次 pop 后正好得到 capture[0..]。
+            MirInstKind::MakeClosure {
+                dst,
+                func,
+                captures,
+            } => {
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 for capture in captures.iter().rev() {
-                    let value = self.gen_mir_operand(*capture);
+                    let value = self.gen_operand(capture, ctx)?;
                     self.codes.push(Bytecode::single(Opcode::Push, value));
                 }
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeFuncObj,
-                    dst,
-                    Operand::new_immd(func.as_usize() as isize),
+                    dst_op,
+                    Operand::new_immd(bytecode_function_id(*func).as_isize()),
                     Operand::new_immd(captures.len() as isize),
                 ));
             }
             MirInstKind::Move { dst, src } => {
-                let src = self.gen_mir_operand(*src);
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::double(Opcode::Mov, dst, src));
+                let src_op = self.gen_operand(src, ctx)?;
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::Mov, dst_op, src_op));
             }
             MirInstKind::Unary { op, dst, src } => {
-                let src = self.gen_mir_operand(*src);
-                let dst = self.gen_mir_operand_def(*dst);
-                let ir_op = mir_unary_op_to_legacy(*op);
-                self.codes.push(Bytecode::double(ir_op, dst, src));
+                let src_op = self.gen_operand(src, ctx)?;
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let opcode = mir_unary_op_to_opcode(*op);
+                self.codes.push(Bytecode::double(opcode, dst_op, src_op));
             }
             MirInstKind::Binary { op, dst, lhs, rhs } => {
-                let src1 = self.gen_mir_operand(*lhs);
-                let src2 = self.gen_mir_operand(*rhs);
-                let dst = self.gen_mir_operand_def(*dst);
-                let ir_op = mir_binary_op_to_legacy(*op);
-                self.codes.push(Bytecode::triple(ir_op, dst, src1, src2));
+                let src1 = self.gen_operand(lhs, ctx)?;
+                let src2 = self.gen_operand(rhs, ctx)?;
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let opcode = mir_binary_op_to_opcode(*op);
+                self.codes
+                    .push(Bytecode::triple(opcode, dst_op, src1, src2));
             }
             MirInstKind::Await { promise, dst } => {
-                let promise = self.gen_mir_operand(*promise);
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::double(Opcode::Await, dst, promise));
+                let promise_op = self.gen_operand(promise, ctx)?;
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::Await, dst_op, promise_op));
             }
             MirInstKind::CallDirect { dst, func, args } => {
-                self.gen_call(func, args, *dst);
+                self.gen_call(*func, args, *dst, ctx)?;
             }
-            MirInstKind::CallIndirect { callable, args, dst } => {
-                self.gen_call_ex(*callable, args, *dst);
+            MirInstKind::CallIndirect {
+                dst,
+                callable,
+                args,
+            } => {
+                self.gen_call_ex(callable, args, *dst, ctx)?;
             }
-            MirInstKind::CallNative { func, args, dst } => {
-                self.gen_call_native(*func, args, *dst);
+            MirInstKind::CallNative { dst, func, args } => {
+                self.gen_call_native(func, args, *dst, ctx)?;
             }
-            MirInstKind::CallMethod { object, target, args, dst } => {
-                self.gen_method_call(*object, target, args, *dst);
+            MirInstKind::CallMethod {
+                dst,
+                object,
+                target,
+                args,
+            } => {
+                self.gen_method_call(object, target, args, *dst, ctx)?;
             }
-            MirInstKind::PropertyGet { dst, object, property } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let object = self.gen_mir_operand(*object);
-                let property = self.gen_mir_operand(*property);
-                self.codes
-                    .push(Bytecode::triple(Opcode::PropGet, dst, object, property));
+            MirInstKind::PropertyGet {
+                dst,
+                object,
+                property,
+            } => {
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let object_op = self.gen_operand(object, ctx)?;
+                let property_op = self.gen_const_operand(*property, ctx)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::PropGet,
+                    dst_op,
+                    object_op,
+                    property_op,
+                ));
             }
-            MirInstKind::PropertySet { object, property, value } => {
-                let object = self.gen_mir_operand(*object);
-                let property = self.gen_mir_operand(*property);
-                let value = self.gen_mir_operand(*value);
-                self.codes
-                    .push(Bytecode::triple(Opcode::PropSet, object, property, value));
+            MirInstKind::PropertySet {
+                object,
+                property,
+                value,
+            } => {
+                let object_op = self.gen_operand(object, ctx)?;
+                let property_op = self.gen_const_operand(*property, ctx)?;
+                let value_op = self.gen_operand(value, ctx)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::PropSet,
+                    object_op,
+                    property_op,
+                    value_op,
+                ));
             }
             MirInstKind::IndexGet { dst, object, index } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let object = self.gen_mir_operand(*object);
-                let index = self.gen_mir_operand(*index);
-                self.codes
-                    .push(Bytecode::triple(Opcode::IndexGet, dst, object, index));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let object_op = self.gen_operand(object, ctx)?;
+                let index_op = self.gen_operand(index, ctx)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::IndexGet,
+                    dst_op,
+                    object_op,
+                    index_op,
+                ));
             }
-            MirInstKind::IndexSet { object, index, value } => {
-                let object = self.gen_mir_operand(*object);
-                let index = self.gen_mir_operand(*index);
-                let value = self.gen_mir_operand(*value);
-                self.codes
-                    .push(Bytecode::triple(Opcode::IndexSet, object, index, value));
+            MirInstKind::IndexSet {
+                object,
+                index,
+                value,
+            } => {
+                let object_op = self.gen_operand(object, ctx)?;
+                let index_op = self.gen_operand(index, ctx)?;
+                let value_op = self.gen_operand(value, ctx)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::IndexSet,
+                    object_op,
+                    index_op,
+                    value_op,
+                ));
             }
             MirInstKind::MakeArray { dst } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::single(Opcode::MakeArray, dst));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes.push(Bytecode::single(Opcode::MakeArray, dst_op));
             }
             MirInstKind::ArrayPush { array, value } => {
-                let array = self.gen_mir_operand(*array);
-                let value = self.gen_mir_operand(*value);
+                let array_op = self.gen_operand(array, ctx)?;
+                let value_op = self.gen_operand(value, ctx)?;
                 self.codes
-                    .push(Bytecode::double(Opcode::ArrayPush, array, value));
+                    .push(Bytecode::double(Opcode::ArrayPush, array_op, value_op));
             }
             MirInstKind::MakeMap { dst } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::single(Opcode::MakeMap, dst));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes.push(Bytecode::single(Opcode::MakeMap, dst_op));
             }
             MirInstKind::MakeTable { dst } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::single(Opcode::MakeTable, dst));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes.push(Bytecode::single(Opcode::MakeTable, dst_op));
             }
             MirInstKind::MakeSlice { dst, object, range } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let object = self.gen_mir_operand(*object);
-                let range = self.gen_mir_operand(*range);
-                self.codes
-                    .push(Bytecode::triple(Opcode::MakeSlice, dst, object, range));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let object_op = self.gen_operand(object, ctx)?;
+                let range_op = self.gen_operand(range, ctx)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::MakeSlice,
+                    dst_op,
+                    object_op,
+                    range_op,
+                ));
             }
             MirInstKind::MakeStruct { dst, name } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let name_op = self.gen_const_operand(*name, const_map);
-                self.codes.push(Bytecode::double(Opcode::MakeStruct, dst, name_op));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let name_op = self.gen_const_operand(*name, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::MakeStruct, dst_op, name_op));
             }
-            MirInstKind::MakeStructField { object, field, value } => {
-                let object = self.gen_mir_operand(*object);
-                let field = self.gen_mir_operand(*field);
-                let value = self.gen_mir_operand(*value);
+            MirInstKind::MakeStructField {
+                object,
+                field,
+                value,
+            } => {
+                let object_op = self.gen_operand(object, ctx)?;
+                let field_op = self.gen_const_operand(*field, ctx)?;
+                let value_op = self.gen_operand(value, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeStructField,
-                    object,
-                    field,
-                    value,
+                    object_op,
+                    field_op,
+                    value_op,
                 ));
             }
             MirInstKind::MakeEnum { dst, tag, fields } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                // 逆序压栈，VM 依次 pop 得到 fields[0..]。
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 for field in fields.iter().rev() {
-                    let value = self.gen_mir_operand(*field);
+                    let value = self.gen_operand(field, ctx)?;
                     self.codes.push(Bytecode::single(Opcode::Push, value));
                 }
-                let tag_op = self.gen_const_operand(*tag, const_map);
+                let tag_op = self.gen_const_operand(*tag, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeEnum,
-                    dst,
+                    dst_op,
                     tag_op,
                     Operand::new_immd(fields.len() as isize),
                 ));
             }
             MirInstKind::TypeTag { dst, object } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let object = self.gen_mir_operand(*object);
-                self.codes.push(Bytecode::double(Opcode::TypeTag, dst, object));
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let object_op = self.gen_operand(object, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::TypeTag, dst_op, object_op));
             }
             MirInstKind::EnumField { dst, object, index } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let object = self.gen_mir_operand(*object);
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let object_op = self.gen_operand(object, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::EnumField,
-                    dst,
-                    object,
+                    dst_op,
+                    object_op,
                     Operand::new_immd(*index as isize),
                 ));
             }
-            MirInstKind::MakeRange { dst, op, begin, end } => {
-                let dst = self.gen_mir_operand_def(*dst);
-                let ir_op = mir_range_op_to_legacy(*op);
-                match (begin, end) {
-                    (Some(b), Some(e)) => {
-                        let src1 = self.gen_mir_operand(*b);
-                        let src2 = self.gen_mir_operand(*e);
-                        self.codes.push(Bytecode::triple(ir_op, dst, src1, src2));
-                    }
-                    (Some(b), None) => {
-                        let src1 = self.gen_mir_operand(*b);
-                        self.codes.push(Bytecode::double(Opcode::RangeFrom, dst, src1));
-                    }
-                    (None, Some(e)) => {
-                        let src1 = self.gen_mir_operand(*e);
-                        match ir_op {
-                            Opcode::RangeInclusive => {
-                                self.codes.push(Bytecode::double(
-                                    Opcode::RangeToInclusive,
-                                    dst,
-                                    src1,
-                                ));
-                            }
-                            Opcode::Range => {
-                                self.codes.push(Bytecode::double(Opcode::RangeTo, dst, src1));
-                            }
-                            _ => unreachable!("invalid range op"),
-                        }
-                    }
-                    (None, None) => {
-                        self.codes.push(Bytecode::single(Opcode::RangeFull, dst));
-                    }
+            MirInstKind::MakeRange {
+                dst,
+                op,
+                begin,
+                end,
+            } => match (begin, end) {
+                (Some(begin), Some(end)) => {
+                    let src1 = self.gen_operand(begin, ctx)?;
+                    let src2 = self.gen_operand(end, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let opcode = mir_range_op_to_opcode(*op);
+                    self.codes
+                        .push(Bytecode::triple(opcode, dst_op, src1, src2));
                 }
-            }
+                (Some(begin), None) => {
+                    let src1 = self.gen_operand(begin, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    self.codes
+                        .push(Bytecode::double(Opcode::RangeFrom, dst_op, src1));
+                }
+                (None, Some(end)) => {
+                    let src1 = self.gen_operand(end, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let opcode = match op {
+                        MirRangeOp::RangeInclusive | MirRangeOp::RangeToInclusive => {
+                            Opcode::RangeToInclusive
+                        }
+                        MirRangeOp::Range | MirRangeOp::RangeTo => Opcode::RangeTo,
+                        other => {
+                            return Err(format!("invalid range op {other} for ..end"));
+                        }
+                    };
+                    self.codes.push(Bytecode::double(opcode, dst_op, src1));
+                }
+                (None, None) => {
+                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    self.codes.push(Bytecode::single(Opcode::RangeFull, dst_op));
+                }
+            },
             MirInstKind::MakeIterator { dst, src } => {
-                let src = self.gen_mir_operand(*src);
-                let dst = self.gen_mir_operand_def(*dst);
-                self.codes.push(Bytecode::double(Opcode::MakeIter, dst, src));
+                let src_op = self.gen_operand(src, ctx)?;
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes
+                    .push(Bytecode::double(Opcode::MakeIter, dst_op, src_op));
             }
-            MirInstKind::IterateNext { item, has_next, iter } => {
-                let src = self.gen_mir_operand(*iter);
-                let dst = self.gen_mir_operand_def(*item);
-                let has_next = self.gen_mir_operand_def(*has_next);
-                self.codes.push(Bytecode::triple(Opcode::IterNext, dst, has_next, src));
+            MirInstKind::IterateNext {
+                item,
+                has_next,
+                iter,
+            } => {
+                let src = self.gen_operand(iter, ctx)?;
+                let dst_op = self.gen_value_operand(*item, ctx)?;
+                let has_next_op = self.gen_value_operand(*has_next, ctx)?;
+                self.codes
+                    .push(Bytecode::triple(Opcode::IterNext, dst_op, has_next_op, src));
             }
             MirInstKind::Trap { message } => {
-                let message = self.gen_mir_operand(*message);
-                self.codes.push(Bytecode::single(Opcode::Trap, message));
+                let message_op = self.gen_const_operand(*message, ctx)?;
+                self.codes.push(Bytecode::single(Opcode::Trap, message_op));
             }
         }
+        Ok(())
     }
-
-    // ---------- MIR terminator → Bytecode ----------
 
     fn emit_mir_terminator(
         &mut self,
         term: &MirTerminator,
         func: &MirFunction,
-        _const_map: &BTreeMap<u32, ConstantId>,
-    ) {
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
         match term {
             MirTerminator::Jump { target, args } => {
-                let target_params: Vec<MirValueId> = func.blocks[target.as_usize()]
+                let target_params = func
+                    .blocks
+                    .get(target.as_usize())
+                    .ok_or_else(|| format!("jump target block {target} out of range"))?
                     .params
-                    .iter()
-                    .copied()
-                    .collect();
-                self.store_jump_args(&target_params, args);
+                    .clone();
+                self.store_jump_args(&target_params, args, ctx)?;
 
                 let pos = self.codes.len();
                 let target_id = target.as_usize() as isize;
                 self.patches.push(Box::new(move |this: &mut Self| {
                     let target_pc = this.block_map[&target_id];
-                    this.codes[pos].operands[0] =
-                        Operand::new_immd(target_pc - pos as isize);
+                    this.codes[pos].operands[0] = Operand::new_immd(target_pc - pos as isize);
                 }));
-
-                self.codes.push(Bytecode::single(Opcode::Jump, Operand::new_immd(0)));
+                self.codes
+                    .push(Bytecode::single(Opcode::Jump, Operand::new_immd(0)));
             }
             MirTerminator::BrIf {
                 cond,
@@ -487,67 +673,94 @@ impl MirCodegen {
                 true_args,
                 false_args,
             } => {
-                let true_params: Vec<MirValueId> = func.blocks[true_block.as_usize()]
+                let true_params = func
+                    .blocks
+                    .get(true_block.as_usize())
+                    .ok_or_else(|| format!("BrIf true target block {true_block} out of range"))?
                     .params
-                    .iter()
-                    .copied()
-                    .collect();
-                let false_params: Vec<MirValueId> = func.blocks[false_block.as_usize()]
+                    .clone();
+                let false_params = func
+                    .blocks
+                    .get(false_block.as_usize())
+                    .ok_or_else(|| format!("BrIf false target block {false_block} out of range"))?
                     .params
-                    .iter()
-                    .copied()
-                    .collect();
-                self.store_jump_args(&true_params, true_args);
-                self.store_jump_args(&false_params, false_args);
+                    .clone();
+                self.store_jump_args(&true_params, true_args, ctx)?;
+                self.store_jump_args(&false_params, false_args, ctx)?;
 
-                let condition = self.gen_mir_operand(*cond);
+                let cond_op = self.gen_operand(cond, ctx)?;
 
                 let pos = self.codes.len();
                 let true_id = true_block.as_usize() as isize;
                 let false_id = false_block.as_usize() as isize;
                 self.patches.push(Box::new(move |this: &mut Self| {
                     let true_pc = this.block_map[&true_id];
-                    this.codes[pos].operands[1] =
-                        Operand::new_immd(true_pc - pos as isize);
+                    this.codes[pos].operands[1] = Operand::new_immd(true_pc - pos as isize);
                     let false_pc = this.block_map[&false_id];
-                    this.codes[pos].operands[2] =
-                        Operand::new_immd(false_pc - pos as isize);
+                    this.codes[pos].operands[2] = Operand::new_immd(false_pc - pos as isize);
                 }));
-
                 self.codes.push(Bytecode::triple(
                     Opcode::BrIf,
-                    condition,
+                    cond_op,
                     Operand::new_immd(0),
                     Operand::new_immd(0),
                 ));
             }
             MirTerminator::Return { value } => {
                 let ret = match value {
-                    Some(v) => self.gen_mir_operand(*v),
+                    Some(value) => self.gen_operand(value, ctx)?,
                     None => Operand::new_primitive(Primitive::Null),
                 };
                 self.codes
                     .push(Bytecode::double(Opcode::Mov, RETURN_REGISTER.into(), ret));
                 self.codes.push(Bytecode::empty(Opcode::Ret));
             }
+            MirTerminator::Halt => {
+                self.codes.push(Bytecode::empty(Opcode::Halt));
+            }
             MirTerminator::Trap { message } => {
-                let message = self.gen_mir_operand(*message);
-                self.codes.push(Bytecode::single(Opcode::Trap, message));
+                let message_op = self.gen_const_operand(*message, ctx)?;
+                self.codes.push(Bytecode::single(Opcode::Trap, message_op));
             }
             MirTerminator::Unreachable => {
-                self.codes.push(Bytecode::single(
-                    Opcode::Trap,
+                self.codes.push(Bytecode::double(
+                    Opcode::Mov,
+                    RETURN_REGISTER.into(),
                     Operand::new_primitive(Primitive::Null),
                 ));
+                self.codes.push(Bytecode::empty(Opcode::Ret));
             }
+        }
+        Ok(())
+    }
+
+    // ---------- 调用序列（与旧 Codegen 保持相同 regalloc 契约） ----------
+
+    fn load_args(
+        &mut self,
+        args: &[MirOperand],
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<Vec<Operand>, String> {
+        args.iter()
+            .rev()
+            .map(|arg| self.gen_operand(arg, ctx))
+            .collect()
+    }
+
+    fn push_args(&mut self, ops: &[Operand]) {
+        for op in ops {
+            self.codes.push(Bytecode::single(Opcode::Push, *op));
         }
     }
 
-    // ---------- 调用序列（与 legacy Codegen 保持相同 regalloc 契约） ----------
-
-    fn gen_call(&mut self, func: &MirFunctionId, args: &[MirValueId], result: MirValueId) {
-        // 先解析全部实参（逆序，使栈顶为第一个实参）。
-        let arg_ops: Vec<Operand> = args.iter().rev().map(|arg| self.gen_mir_operand(*arg)).collect();
+    fn gen_call(
+        &mut self,
+        func: MirFunctionId,
+        args: &[MirOperand],
+        result: MirValueId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
+        let arg_ops = self.load_args(args, ctx)?;
 
         // 1. Backup used registers（不含 R0）。
         let in_use_registers = self.reg_alloc.in_use_registers();
@@ -555,16 +768,16 @@ impl MirCodegen {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
 
-        // 2. Push arguments onto the stack（逆序）。
-        for op in arg_ops.iter().rev() {
-            self.codes.push(Bytecode::single(Opcode::Push, *op));
-        }
+        // 2. Push arguments onto the stack。
+        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
-        // 3. Call：func_id 编码为 symbol。
-        self.codes
-            .push(Bytecode::single(Opcode::Call, Operand::new_symbol(func.as_usize() as u32)));
+        // 3. Call：VM 的 open_frame 建帧，操作数是函数 id 立即数。
+        self.codes.push(Bytecode::single(
+            Opcode::Call,
+            Operand::new_immd(bytecode_function_id(func).as_isize()),
+        ));
 
         // 4. Clean up arguments。
         self.codes.push(Bytecode::triple(
@@ -574,36 +787,42 @@ impl MirCodegen {
             Operand::new_immd(args.len() as isize),
         ));
 
-        // 5. Restore backed-up registers（逆序）。
+        // 5. Restore backed-up registers。
         for reg in in_use_registers.iter().rev().copied() {
             self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
         }
 
         // 6. Move return value to destination（alloc_def 避免 Restore 覆写 R0）。
-        let result_reg = self.gen_mir_operand_def(result);
+        let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(
             Opcode::Mov,
             result_reg,
             RETURN_REGISTER.into(),
         ));
+        Ok(())
     }
 
-    fn gen_call_ex(&mut self, callable: MirValueId, args: &[MirValueId], result: MirValueId) {
-        let callable_op = self.gen_mir_operand(callable);
-        let arg_ops: Vec<Operand> = args.iter().rev().map(|arg| self.gen_mir_operand(*arg)).collect();
+    fn gen_call_ex(
+        &mut self,
+        callable: &MirOperand,
+        args: &[MirOperand],
+        result: MirValueId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
+        let callable_op = self.gen_operand(callable, ctx)?;
+        let arg_ops = self.load_args(args, ctx)?;
 
         let in_use_registers = self.reg_alloc.in_use_registers();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
 
-        for op in arg_ops.iter().rev() {
-            self.codes.push(Bytecode::single(Opcode::Push, *op));
-        }
+        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
-        self.codes.push(Bytecode::single(Opcode::CallEx, callable_op));
+        self.codes
+            .push(Bytecode::single(Opcode::CallEx, callable_op));
 
         self.codes.push(Bytecode::triple(
             Opcode::SubC,
@@ -616,22 +835,26 @@ impl MirCodegen {
             self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
         }
 
-        let result_reg = self.gen_mir_operand_def(result);
+        let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(
             Opcode::Mov,
             result_reg,
             RETURN_REGISTER.into(),
         ));
+        Ok(())
     }
 
-    fn gen_call_native(&mut self, func: MirValueId, args: &[MirValueId], result: MirValueId) {
-        let callable_op = self.gen_mir_operand(func);
-        let arg_ops: Vec<Operand> = args.iter().rev().map(|arg| self.gen_mir_operand(*arg)).collect();
+    fn gen_call_native(
+        &mut self,
+        func: &MirOperand,
+        args: &[MirOperand],
+        result: MirValueId,
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
+        let callable_op = self.gen_operand(func, ctx)?;
+        let arg_ops = self.load_args(args, ctx)?;
 
-        // store_args：push args（逆序）。
-        for op in arg_ops.iter().rev() {
-            self.codes.push(Bytecode::single(Opcode::Push, *op));
-        }
+        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
@@ -648,41 +871,37 @@ impl MirCodegen {
             Operand::new_immd(args.len() as isize),
         ));
 
-        let result_reg = self.gen_mir_operand_def(result);
+        let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(
             Opcode::Mov,
             result_reg,
             RETURN_REGISTER.into(),
         ));
+        Ok(())
     }
 
     fn gen_method_call(
         &mut self,
-        object: MirValueId,
+        object: &MirOperand,
         target: &MirMethodTarget,
-        args: &[MirValueId],
+        args: &[MirOperand],
         result: MirValueId,
-    ) {
-        let callable_op = self.gen_mir_operand(object);
-        let arg_ops: Vec<Operand> = args.iter().rev().map(|arg| self.gen_mir_operand(*arg)).collect();
+        ctx: &BridgeCtx<'_>,
+    ) -> Result<(), String> {
+        let callable_op = self.gen_operand(object, ctx)?;
+        let arg_ops = self.load_args(args, ctx)?;
 
-        let in_use_registers = self.reg_alloc.in_use_registers();
-        for reg in in_use_registers.iter().copied() {
-            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
-        }
-
-        for op in arg_ops.iter().rev() {
-            self.codes.push(Bytecode::single(Opcode::Push, *op));
-        }
+        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
         let method_key = match target {
-            MirMethodTarget::Builtin(method) => {
-                Operand::new_immd(*method as isize)
-            }
-            MirMethodTarget::Host(cid) => {
-                Operand::new_immd(-((cid.as_usize() as isize) + 1))
+            MirMethodTarget::Builtin(method) => Operand::new_immd(*method as isize),
+            MirMethodTarget::Host(constant) => {
+                let const_id = *ctx.const_map.get(&constant.as_u32()).ok_or_else(|| {
+                    format!("host method constant {constant} is not a bytecode string constant")
+                })?;
+                Operand::new_immd(-((const_id.as_usize() as isize) + 1))
             }
         };
         self.codes.push(Bytecode::triple(
@@ -699,210 +918,17 @@ impl MirCodegen {
             Operand::new_immd(args.len() as isize),
         ));
 
-        let result_reg = self.gen_mir_operand_def(result);
+        let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(
             Opcode::Mov,
             result_reg,
             RETURN_REGISTER.into(),
         ));
+        Ok(())
     }
 }
 
-// ---------- MIR inst → legacy Instruction（仅供临时 CFG 构建） ----------
-
-fn mir_inst_to_legacy_instruction(inst: &MirInst) -> Instruction {
-    use crate::compiler::ir::instruction::MethodTarget;
-    use crate::runtime::vm::builtin::BuiltinMethod;
-
-    let value_of = |v: MirValueId| Value::Variable(Variable::new(v.as_usize()));
-    let const_of = |c: MirConstantId| Value::Constant(ConstantId::new(c.as_u32()));
-
-    match &inst.kind {
-        MirInstKind::LoadArg { dst, index } => Instruction::LoadArg {
-            dst: value_of(*dst),
-            index: *index,
-        },
-        MirInstKind::LoadConst { dst, constant } => Instruction::LoadConst {
-            dst: value_of(*dst),
-            const_id: const_of(*constant),
-        },
-        MirInstKind::LoadEnv { dst, name } => Instruction::LoadEnv {
-            dst: value_of(*dst),
-            name: const_of(*name),
-        },
-        MirInstKind::LoadCapture { dst, index } => Instruction::LoadCapture {
-            dst: value_of(*dst),
-            index: *index,
-        },
-        MirInstKind::MakeClosure { dst, func, captures } => Instruction::MakeClosure {
-            dst: value_of(*dst),
-            func: FunctionId::new(func.as_u32()),
-            captures: captures.iter().map(|v| value_of(*v)).collect(),
-        },
-        MirInstKind::Move { dst, src } => Instruction::Move {
-            dst: value_of(*dst),
-            src: value_of(*src),
-        },
-        MirInstKind::Unary { op, dst, src } => Instruction::UnaryOp {
-            op: mir_unary_op_to_legacy(*op),
-            dst: value_of(*dst),
-            src: value_of(*src),
-        },
-        MirInstKind::Binary { op, dst, lhs, rhs } => Instruction::BinaryOp {
-            op: mir_binary_op_to_legacy(*op),
-            dst: value_of(*dst),
-            lhs: value_of(*lhs),
-            rhs: value_of(*rhs),
-        },
-        MirInstKind::Await { promise, dst } => Instruction::Await {
-            promise: value_of(*promise),
-            dst: value_of(*dst),
-        },
-        MirInstKind::CallDirect { dst, func, args } => Instruction::Call {
-            func: Value::Function(FunctionId::new(func.as_u32())),
-            args: args.iter().map(|v| value_of(*v)).collect(),
-            result: value_of(*dst),
-        },
-        MirInstKind::CallIndirect { callable, args, dst } => Instruction::CallEx {
-            callable: value_of(*callable),
-            args: args.iter().map(|v| value_of(*v)).collect(),
-            result: value_of(*dst),
-        },
-        MirInstKind::CallNative { func, args, dst } => Instruction::CallNative {
-            func: value_of(*func),
-            args: args.iter().map(|v| value_of(*v)).collect(),
-            result: value_of(*dst),
-        },
-        MirInstKind::CallMethod { object, target, args, dst } => {
-            let ir_target = match target {
-                MirMethodTarget::Builtin(id) => {
-                    let method = BuiltinMethod::from_usize(*id as usize)
-                        .unwrap_or_else(|| panic!("invalid builtin method id {id}"));
-                    MethodTarget::Builtin(method)
-                }
-                MirMethodTarget::Host(cid) => MethodTarget::Host(ConstantId::new(cid.as_u32())),
-            };
-            Instruction::MethodCall {
-                object: value_of(*object),
-                target: ir_target,
-                args: args.iter().map(|v| value_of(*v)).collect(),
-                result: value_of(*dst),
-            }
-        }
-        MirInstKind::PropertyGet { dst, object, property } => Instruction::PropertyGet {
-            dst: value_of(*dst),
-            object: value_of(*object),
-            property: value_of(*property),
-        },
-        MirInstKind::PropertySet { object, property, value } => Instruction::PropertySet {
-            object: value_of(*object),
-            property: value_of(*property),
-            value: value_of(*value),
-        },
-        MirInstKind::IndexGet { dst, object, index } => Instruction::IndexGet {
-            dst: value_of(*dst),
-            object: value_of(*object),
-            index: value_of(*index),
-        },
-        MirInstKind::IndexSet { object, index, value } => Instruction::IndexSet {
-            object: value_of(*object),
-            index: value_of(*index),
-            value: value_of(*value),
-        },
-        MirInstKind::MakeArray { dst } => Instruction::MakeArray { dst: value_of(*dst) },
-        MirInstKind::ArrayPush { array, value } => Instruction::ArrayPush {
-            array: value_of(*array),
-            value: value_of(*value),
-        },
-        MirInstKind::MakeMap { dst } => Instruction::MakeMap { dst: value_of(*dst) },
-        MirInstKind::MakeTable { dst } => Instruction::MakeTable { dst: value_of(*dst) },
-        MirInstKind::MakeSlice { dst, object, range } => Instruction::MakeSlice {
-            dst: value_of(*dst),
-            object: value_of(*object),
-            range: value_of(*range),
-        },
-        MirInstKind::MakeStruct { dst, name } => Instruction::MakeStruct {
-            dst: value_of(*dst),
-            name: const_of(*name),
-        },
-        MirInstKind::MakeStructField { object, field, value } => Instruction::MakeStructField {
-            object: value_of(*object),
-            field: value_of(*field),
-            value: value_of(*value),
-        },
-        MirInstKind::MakeEnum { dst, tag, fields } => Instruction::MakeEnum {
-            dst: value_of(*dst),
-            tag: const_of(*tag),
-            fields: fields.iter().map(|v| value_of(*v)).collect(),
-        },
-        MirInstKind::TypeTag { dst, object } => Instruction::TypeTag {
-            dst: value_of(*dst),
-            object: value_of(*object),
-        },
-        MirInstKind::EnumField { dst, object, index } => Instruction::EnumField {
-            dst: value_of(*dst),
-            object: value_of(*object),
-            index: *index,
-        },
-        MirInstKind::MakeRange { dst, op, begin, end } => Instruction::MakeRange {
-            op: mir_range_op_to_legacy(*op),
-            begin: begin.as_ref().map(|v| value_of(*v)),
-            end: end.as_ref().map(|v| value_of(*v)),
-            result: value_of(*dst),
-        },
-        MirInstKind::MakeIterator { src, dst } => Instruction::MakeIterator {
-            src: value_of(*src),
-            dst: value_of(*dst),
-        },
-        MirInstKind::IterateNext { iter, item, has_next } => Instruction::IterateNext {
-            iter: value_of(*iter),
-            item: value_of(*item),
-            has_next: value_of(*has_next),
-        },
-        MirInstKind::Trap { message } => Instruction::Trap {
-            message: value_of(*message),
-        },
-    }
-}
-
-/// MIR terminator → legacy Instruction（仅供临时 CFG 构建）。
-fn mir_terminator_to_legacy_instruction(term: &MirTerminator) -> Instruction {
-    use crate::bytecode::{ConstantId, Primitive};
-
-    let value_of = |v: MirValueId| Value::Variable(Variable::new(v.as_usize()));
-
-    match term {
-        MirTerminator::Jump { target, args } => Instruction::Jump {
-            dst: Value::Block(BlockId::new(target.as_usize())),
-            args: args.iter().map(|v| value_of(*v)).collect(),
-        },
-        MirTerminator::BrIf {
-            cond,
-            true_block,
-            false_block,
-            true_args,
-            false_args,
-        } => Instruction::BrIf {
-            condition: value_of(*cond),
-            true_blk: Value::Block(BlockId::new(true_block.as_usize())),
-            false_blk: Value::Block(BlockId::new(false_block.as_usize())),
-            true_args: true_args.iter().map(|v| value_of(*v)).collect(),
-            false_args: false_args.iter().map(|v| value_of(*v)).collect(),
-        },
-        MirTerminator::Return { value } => Instruction::Return {
-            value: value.as_ref().map(|v| value_of(*v)),
-        },
-        MirTerminator::Trap { message } => Instruction::Trap {
-            message: value_of(*message),
-        },
-        MirTerminator::Unreachable => Instruction::Trap {
-            message: Value::Primitive(Primitive::Null),
-        },
-    }
-}
-
-/// `MirUnaryOp` → legacy `Opcode`.
-fn mir_unary_op_to_legacy(op: super::inst::MirUnaryOp) -> Opcode {
+fn mir_unary_op_to_opcode(op: super::inst::MirUnaryOp) -> Opcode {
     match op {
         super::inst::MirUnaryOp::Not => Opcode::Not,
         super::inst::MirUnaryOp::Neg => Opcode::Neg,
@@ -910,8 +936,7 @@ fn mir_unary_op_to_legacy(op: super::inst::MirUnaryOp) -> Opcode {
     }
 }
 
-/// `MirBinaryOp` → legacy `Opcode`.
-fn mir_binary_op_to_legacy(op: super::inst::MirBinaryOp) -> Opcode {
+fn mir_binary_op_to_opcode(op: super::inst::MirBinaryOp) -> Opcode {
     match op {
         super::inst::MirBinaryOp::Add => Opcode::Addx,
         super::inst::MirBinaryOp::Sub => Opcode::Subx,
@@ -929,14 +954,110 @@ fn mir_binary_op_to_legacy(op: super::inst::MirBinaryOp) -> Opcode {
     }
 }
 
-/// `MirRangeOp` → legacy `Opcode`.
-fn mir_range_op_to_legacy(op: super::inst::MirRangeOp) -> Opcode {
+fn mir_range_op_to_opcode(op: MirRangeOp) -> Opcode {
     match op {
-        super::inst::MirRangeOp::Range => Opcode::Range,
-        super::inst::MirRangeOp::RangeInclusive => Opcode::RangeInclusive,
-        super::inst::MirRangeOp::RangeFrom => Opcode::RangeFrom,
-        super::inst::MirRangeOp::RangeTo => Opcode::RangeTo,
-        super::inst::MirRangeOp::RangeToInclusive => Opcode::RangeToInclusive,
-        super::inst::MirRangeOp::RangeFull => Opcode::RangeFull,
+        MirRangeOp::Range => Opcode::Range,
+        MirRangeOp::RangeInclusive => Opcode::RangeInclusive,
+        MirRangeOp::RangeFrom => Opcode::RangeFrom,
+        MirRangeOp::RangeTo => Opcode::RangeTo,
+        MirRangeOp::RangeToInclusive => Opcode::RangeToInclusive,
+        MirRangeOp::RangeFull => Opcode::RangeFull,
+    }
+}
+
+/// 把 `MirModule` 完整编译成 `bytecode::Module`（常量池、符号表、指令流、
+/// 调试信息）。这是新编译主线的最终产物组装入口。
+pub fn compile_module(module: &MirModule) -> Result<Module, String> {
+    if module.main.as_u32() != 0 {
+        return Err(format!(
+            "MIR main function must have id 0, got {}",
+            module.main
+        ));
+    }
+    let main_func = module
+        .get_function(module.main)
+        .ok_or_else(|| "MIR module has no main function".to_string())?;
+
+    // 常量池：仅 String 常量进入 bytecode 常量池（保持原有顺序并去重）。
+    let mut constants: Vec<Constant> = Vec::new();
+    let mut const_map: BTreeMap<u32, ConstantId> = BTreeMap::new();
+    for (index, constant) in module.constants.iter().enumerate() {
+        if let MirConstant::String(s) = constant {
+            let value = Constant::String(Arc::new(s.clone()));
+            let const_id = match constants.iter().position(|c| c == &value) {
+                Some(existing) => ConstantId::new(existing as u32),
+                None => {
+                    let id = ConstantId::new(constants.len() as u32);
+                    constants.push(value);
+                    id
+                }
+            };
+            const_map.insert(index as u32, const_id);
+        }
+    }
+
+    let mut instructions: Vec<Bytecode> = Vec::new();
+    let mut symtab: BTreeMap<FunctionId, usize> = BTreeMap::new();
+    let mut debug_instructions: BTreeMap<usize, Instruction> = BTreeMap::new();
+
+    let mut generate = |func: &MirFunction, offset: usize| -> Result<Vec<Bytecode>, String> {
+        let mut codegen = MirCodegen::new(&Register::general());
+        let codes = codegen.generate_function(func, module, &const_map)?;
+        debug_instructions.extend(
+            codegen
+                .debug_insts()
+                .iter()
+                .map(|(pc, inst)| (pc + offset, inst.clone())),
+        );
+        Ok(codes)
+    };
+
+    // 主程序在最前（offset 0）。
+    let main_codes = generate(main_func, 0)?;
+    let mut offset = main_codes.len();
+    instructions.extend(main_codes);
+
+    // 其余函数按 MirFunctionId 升序（即 module.functions 向量顺序）追加。
+    for func in &module.functions {
+        if func.id == module.main {
+            continue;
+        }
+        let func_offset = offset;
+        let codes = generate(func, func_offset)?;
+        symtab.insert(bytecode_function_id(func.id), func_offset);
+        offset += codes.len();
+        instructions.extend(codes);
+    }
+
+    Ok(Module {
+        name: None,
+        constants,
+        symtab,
+        instructions,
+        debug_instructions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::ir::IrUnit;
+    use crate::compiler::mir::lower::lower_ir_unit;
+
+    #[test]
+    fn compile_empty_halt_module() {
+        let mut unit = IrUnit::new();
+        let builder: &mut dyn crate::compiler::ir::InstBuilder =
+            &mut crate::compiler::ir::IrBuilder::new(&mut unit);
+        let entry = builder.create_block(Name::new("entry"));
+        builder.switch_to_block(entry);
+        builder.set_entry(entry);
+        builder.make_halt();
+        let mir = lower_ir_unit(&unit).unwrap();
+        let module = compile_module(&mir).unwrap();
+        assert_eq!(module.instructions.len(), 2);
+        assert_eq!(module.instructions[0].opcode, Opcode::AddC);
+        assert_eq!(module.instructions[1].opcode, Opcode::Halt);
+        assert!(module.symtab.is_empty());
     }
 }

@@ -8,7 +8,7 @@ use std::fmt;
 
 use crate::bytecode::Constant;
 
-use super::ids::{MirBlockId, MirFunctionId, MirValueId};
+use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
 
 /// MIR 常量。与 `bytecode::Constant` 不同，MIR 常量是自包含的，不依赖
 /// 运行时对象布局；浮点数以 `to_bits()` 存储，保证 `Eq`/`Hash` 确定性。
@@ -16,6 +16,7 @@ use super::ids::{MirBlockId, MirFunctionId, MirValueId};
 pub enum MirConstant {
     Null,
     Bool(bool),
+    Byte(u8),
     Int(i64),
     Float(u64),
     Char(char),
@@ -24,6 +25,7 @@ pub enum MirConstant {
 
 impl MirConstant {
     /// 还原 f64（仅用于 `MirConstant::Float`）。
+    #[allow(dead_code)]
     pub fn as_f64(self) -> f64 {
         match self {
             MirConstant::Float(bits) => f64::from_bits(bits),
@@ -37,6 +39,7 @@ impl fmt::Display for MirConstant {
         match self {
             MirConstant::Null => write!(f, "null"),
             MirConstant::Bool(b) => write!(f, "{b}"),
+            MirConstant::Byte(b) => write!(f, "b{b}"),
             MirConstant::Int(i) => write!(f, "{i}"),
             MirConstant::Float(bits) => write!(f, "{}", f64::from_bits(*bits)),
             MirConstant::Char(c) => write!(f, "{c}"),
@@ -56,6 +59,7 @@ impl From<&Constant> for MirConstant {
 
 /// MIR 值的静态类型。v0 保守：只有明确可知的字面量给具体类型，
 /// 其余用 `Dynamic` / `Unknown`。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MirType {
     Unit,
@@ -170,8 +174,22 @@ impl MirModule {
         self.functions.get(id.as_usize())
     }
 
+    /// 规范化常量池：已存在等值常量时复用 id，否则追加到末尾。
+    /// 顺序由首次出现决定，跨进程稳定。
+    pub fn intern_constant(&mut self, constant: MirConstant) -> MirConstantId {
+        if let Some(index) = self.constants.iter().position(|c| c == &constant) {
+            return MirConstantId::new(index as u32);
+        }
+        let id = MirConstantId::new(self.constants.len() as u32);
+        self.constants.push(constant);
+        id
+    }
+
+    #[allow(dead_code)]
     pub fn find_function_by_name(&self, name: &str) -> Option<&MirFunction> {
-        self.functions.iter().find(|f| f.name.as_deref() == Some(name))
+        self.functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some(name))
     }
 }
 
@@ -248,7 +266,7 @@ impl fmt::Display for MirBlock {
         for inst in &self.insts {
             writeln!(f, "\t{inst}")?;
         }
-        writeln!(f, "\t{:?}", self.terminator)?;
+        writeln!(f, "\t{}", self.terminator)?;
         Ok(())
     }
 }

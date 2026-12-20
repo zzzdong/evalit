@@ -1511,13 +1511,10 @@ impl VM {
 
     fn div_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
         match (&lhs, &rhs) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    Err(RuntimeError::Overflow)
-                } else {
-                    Ok(Value::Int(a / b))
-                }
-            }
+            (Value::Int(a), Value::Int(b)) => match a.checked_div(*b) {
+                Some(value) => Ok(Value::Int(value)),
+                None => Err(RuntimeError::Overflow),
+            },
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 / b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a / *b as f64)),
@@ -1531,13 +1528,10 @@ impl VM {
 
     fn rem_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
         match (&lhs, &rhs) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    Err(RuntimeError::Overflow)
-                } else {
-                    Ok(Value::Int(a % b))
-                }
-            }
+            (Value::Int(a), Value::Int(b)) => match a.checked_rem(*b) {
+                Some(value) => Ok(Value::Int(value)),
+                None => Err(RuntimeError::Overflow),
+            },
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a % b)),
             (Value::Object(obj), _) => obj.borrow().rem(&rhs),
             _ => Err(RuntimeError::invalid_operation(

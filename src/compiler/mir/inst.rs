@@ -3,6 +3,10 @@
 //! `MirUnaryOp` / `MirBinaryOp` 独立于 `bytecode::Opcode`；bytecode 后端
 //! 再把它们映射到具体 opcode。动态操作（IndexGet / CallMethod 等）保留
 //! 高层语义，由后端决定降为 VM opcode 或 runtime helper。
+//!
+//! 操作数采用 `MirOperand`：既可以是 SSA 值，也可以是内联常量或函数引用。
+//! 这样 HIR/SSA 里的 `Value::Primitive` / `Value::Constant` / `Value::Function`
+//! 可以无损降级，而不会为了物化常量而凭空增加指令或改变寄存器分配。
 
 use std::fmt;
 
@@ -40,6 +44,20 @@ impl Effects {
         may_suspend: false,
         is_pure: false,
     };
+
+    pub const MAY_THROW_AND_GC: Effects = Effects {
+        may_throw: true,
+        may_gc: true,
+        may_suspend: false,
+        is_pure: false,
+    };
+
+    pub const SUSPEND: Effects = Effects {
+        may_throw: true,
+        may_gc: true,
+        may_suspend: true,
+        is_pure: false,
+    };
 }
 
 /// 来源位置（字节偏移），用于运行时错误与 AOT 调试映射。
@@ -52,6 +70,33 @@ pub struct SourceSpan {
 impl fmt::Display for SourceSpan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}..{}", self.start, self.end)
+    }
+}
+
+/// 指令操作数：SSA 值、常量或函数引用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MirOperand {
+    /// SSA 值（指令结果、参数或块参数）。
+    Value(MirValueId),
+    /// 常量池中的常量（HIR 的内联 Primitive 或 Constant）。
+    Constant(MirConstantId),
+    /// 函数引用（HIR 的 `Value::Function`）。
+    Function(MirFunctionId),
+}
+
+impl From<MirValueId> for MirOperand {
+    fn from(value: MirValueId) -> Self {
+        MirOperand::Value(value)
+    }
+}
+
+impl fmt::Display for MirOperand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirOperand::Value(v) => write!(f, "{v}"),
+            MirOperand::Constant(c) => write!(f, "c{c}"),
+            MirOperand::Function(func) => write!(f, "f{func}"),
+        }
     }
 }
 
@@ -114,12 +159,12 @@ impl fmt::Display for MirBinaryOp {
 /// 范围构造操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MirRangeOp {
-    Range,        // begin..end
-    RangeInclusive, // begin..=end
-    RangeFrom,    // begin..
-    RangeTo,      // ..end
+    Range,            // begin..end
+    RangeInclusive,   // begin..=end
+    RangeFrom,        // begin..
+    RangeTo,          // ..end
     RangeToInclusive, // ..=end
-    RangeFull,    // ..
+    RangeFull,        // ..
 }
 
 impl fmt::Display for MirRangeOp {
@@ -140,7 +185,7 @@ impl fmt::Display for MirRangeOp {
 pub enum MirMethodTarget {
     /// 内建方法 id（运行期零名字分派）。
     Builtin(u32),
-    /// 宿主方法，常量池下标。
+    /// 宿主方法，常量池下标（名字必须是 String 常量）。
     Host(MirConstantId),
 }
 
@@ -163,7 +208,25 @@ pub struct MirInst {
 
 impl fmt::Display for MirInst {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.kind)
+        write!(f, "{}", self.kind)?;
+        if !self.effects.is_pure {
+            write!(f, "\t; ")?;
+            let mut flags = Vec::new();
+            if self.effects.may_throw {
+                flags.push("throw");
+            }
+            if self.effects.may_gc {
+                flags.push("gc");
+            }
+            if self.effects.may_suspend {
+                flags.push("suspend");
+            }
+            write!(f, "{}", flags.join("|"))?;
+        }
+        if let Some(span) = self.span {
+            write!(f, " @{span}")?;
+        }
+        Ok(())
     }
 }
 
@@ -174,33 +237,39 @@ pub enum MirInstKind {
     /// dst = load_arg index
     LoadArg { dst: MirValueId, index: usize },
     /// dst = load_const constant
-    LoadConst { dst: MirValueId, constant: MirConstantId },
+    LoadConst {
+        dst: MirValueId,
+        constant: MirConstantId,
+    },
     /// dst = load_env name
-    LoadEnv { dst: MirValueId, name: MirConstantId },
+    LoadEnv {
+        dst: MirValueId,
+        name: MirConstantId,
+    },
     /// dst = load_capture index
     LoadCapture { dst: MirValueId, index: usize },
     /// dst = make_closure func captures...
     MakeClosure {
         dst: MirValueId,
         func: MirFunctionId,
-        captures: Vec<MirValueId>,
+        captures: Vec<MirOperand>,
     },
     /// dst = move src（SSA 后可消除，保留用于 1:1 桥接与调试）
-    Move { dst: MirValueId, src: MirValueId },
+    Move { dst: MirValueId, src: MirOperand },
 
     // ---- 标量/通用算术 ----
     /// dst = unary_op src
     Unary {
         op: MirUnaryOp,
         dst: MirValueId,
-        src: MirValueId,
+        src: MirOperand,
     },
     /// dst = binary_op lhs, rhs
     Binary {
         op: MirBinaryOp,
         dst: MirValueId,
-        lhs: MirValueId,
-        rhs: MirValueId,
+        lhs: MirOperand,
+        rhs: MirOperand,
     },
 
     // ---- 调用 ----
@@ -208,59 +277,62 @@ pub enum MirInstKind {
     CallDirect {
         dst: MirValueId,
         func: MirFunctionId,
-        args: Vec<MirValueId>,
+        args: Vec<MirOperand>,
     },
     /// dst = call_ex callable(args...)
     CallIndirect {
         dst: MirValueId,
-        callable: MirValueId,
-        args: Vec<MirValueId>,
+        callable: MirOperand,
+        args: Vec<MirOperand>,
     },
     /// dst = call_native func(args...)
     CallNative {
         dst: MirValueId,
-        func: MirValueId,
-        args: Vec<MirValueId>,
+        func: MirOperand,
+        args: Vec<MirOperand>,
     },
     /// dst = method_call object.target(args...)
     CallMethod {
         dst: MirValueId,
-        object: MirValueId,
+        object: MirOperand,
         target: MirMethodTarget,
-        args: Vec<MirValueId>,
+        args: Vec<MirOperand>,
     },
 
     // ---- 动态对象/结构操作 ----
-    /// dst = object.property
+    /// dst = object.property（property 是常量池里的名字）
     PropertyGet {
         dst: MirValueId,
-        object: MirValueId,
-        property: MirValueId,
+        object: MirOperand,
+        property: MirConstantId,
     },
     /// object.property = value
     PropertySet {
-        object: MirValueId,
-        property: MirValueId,
-        value: MirValueId,
+        object: MirOperand,
+        property: MirConstantId,
+        value: MirOperand,
     },
     /// dst = object[index]
     IndexGet {
         dst: MirValueId,
-        object: MirValueId,
-        index: MirValueId,
+        object: MirOperand,
+        index: MirOperand,
     },
     /// object[index] = value
     IndexSet {
-        object: MirValueId,
-        index: MirValueId,
-        value: MirValueId,
+        object: MirOperand,
+        index: MirOperand,
+        value: MirOperand,
     },
 
     // ---- 集合/ADT ----
     /// dst = make_array
     MakeArray { dst: MirValueId },
     /// array_push array, value
-    ArrayPush { array: MirValueId, value: MirValueId },
+    ArrayPush {
+        array: MirOperand,
+        value: MirOperand,
+    },
     /// dst = make_map
     MakeMap { dst: MirValueId },
     /// dst = make_table
@@ -268,52 +340,62 @@ pub enum MirInstKind {
     /// dst = object[range]
     MakeSlice {
         dst: MirValueId,
-        object: MirValueId,
-        range: MirValueId,
+        object: MirOperand,
+        range: MirOperand,
     },
     /// dst = make_struct name
-    MakeStruct { dst: MirValueId, name: MirConstantId },
-    /// object.field = value
+    MakeStruct {
+        dst: MirValueId,
+        name: MirConstantId,
+    },
+    /// object.field = value（field 是常量池里的名字）
     MakeStructField {
-        object: MirValueId,
-        field: MirValueId,
-        value: MirValueId,
+        object: MirOperand,
+        field: MirConstantId,
+        value: MirOperand,
     },
     /// dst = make_enum tag fields...
     MakeEnum {
         dst: MirValueId,
         tag: MirConstantId,
-        fields: Vec<MirValueId>,
+        fields: Vec<MirOperand>,
     },
     /// dst = type_tag object
-    TypeTag { dst: MirValueId, object: MirValueId },
+    TypeTag { dst: MirValueId, object: MirOperand },
     /// dst = enum_field object[index]
-    EnumField { dst: MirValueId, object: MirValueId, index: usize },
+    EnumField {
+        dst: MirValueId,
+        object: MirOperand,
+        index: usize,
+    },
 
     // ---- 范围 ----
     /// dst = make_range op begin?..end?
     MakeRange {
         dst: MirValueId,
         op: MirRangeOp,
-        begin: Option<MirValueId>,
-        end: Option<MirValueId>,
+        begin: Option<MirOperand>,
+        end: Option<MirOperand>,
     },
 
     // ---- 迭代 ----
     /// dst = make_iterator src
-    MakeIterator { dst: MirValueId, src: MirValueId },
+    MakeIterator { dst: MirValueId, src: MirOperand },
     /// item, has_next = iterate_next iter
     IterateNext {
         item: MirValueId,
         has_next: MirValueId,
-        iter: MirValueId,
+        iter: MirOperand,
     },
 
     // ---- 挂起/异步 ----
     /// dst = await promise
-    Await { promise: MirValueId, dst: MirValueId },
-    /// trap message
-    Trap { message: MirValueId },
+    Await {
+        promise: MirOperand,
+        dst: MirValueId,
+    },
+    /// trap message（message 是常量池里的名字）
+    Trap { message: MirConstantId },
 }
 
 impl fmt::Display for MirInstKind {
@@ -351,7 +433,11 @@ impl fmt::Display for MirInstKind {
                 }
                 Ok(())
             }
-            MirInstKind::CallIndirect { dst, callable, args } => {
+            MirInstKind::CallIndirect {
+                dst,
+                callable,
+                args,
+            } => {
                 write!(f, "{dst} = call_ex {callable}")?;
                 for arg in args {
                     write!(f, ", {arg}")?;
@@ -381,17 +467,15 @@ impl fmt::Display for MirInstKind {
                 dst,
                 object,
                 property,
-            } => write!(f, "{dst} = prop_get {object}.{property}"),
+            } => write!(f, "{dst} = prop_get {object}.c{property}"),
             MirInstKind::PropertySet {
                 object,
                 property,
                 value,
-            } => write!(f, "prop_set {object}.{property} {value}"),
-            MirInstKind::IndexGet {
-                dst,
-                object,
-                index,
-            } => write!(f, "{dst} = index_get {object}[{index}]"),
+            } => write!(f, "prop_set {object}.c{property} {value}"),
+            MirInstKind::IndexGet { dst, object, index } => {
+                write!(f, "{dst} = index_get {object}[{index}]")
+            }
             MirInstKind::IndexSet {
                 object,
                 index,
@@ -403,11 +487,9 @@ impl fmt::Display for MirInstKind {
             }
             MirInstKind::MakeMap { dst } => write!(f, "{dst} = make_map"),
             MirInstKind::MakeTable { dst } => write!(f, "{dst} = make_table"),
-            MirInstKind::MakeSlice {
-                dst,
-                object,
-                range,
-            } => write!(f, "{dst} = make_slice {object}[{range}]"),
+            MirInstKind::MakeSlice { dst, object, range } => {
+                write!(f, "{dst} = make_slice {object}[{range}]")
+            }
             MirInstKind::MakeStruct { dst, name } => {
                 write!(f, "{dst} = make_struct c{name}")
             }
@@ -415,12 +497,8 @@ impl fmt::Display for MirInstKind {
                 object,
                 field,
                 value,
-            } => write!(f, "{object}.{field} = {value}"),
-            MirInstKind::MakeEnum {
-                dst,
-                tag,
-                fields,
-            } => {
+            } => write!(f, "{object}.c{field} = {value}"),
+            MirInstKind::MakeEnum { dst, tag, fields } => {
                 write!(f, "{dst} = make_enum c{tag}")?;
                 for field in fields {
                     write!(f, ", {field}")?;
@@ -428,11 +506,9 @@ impl fmt::Display for MirInstKind {
                 Ok(())
             }
             MirInstKind::TypeTag { dst, object } => write!(f, "{dst} = type_tag {object}"),
-            MirInstKind::EnumField {
-                dst,
-                object,
-                index,
-            } => write!(f, "{dst} = enum_field {object}[{index}]"),
+            MirInstKind::EnumField { dst, object, index } => {
+                write!(f, "{dst} = enum_field {object}[{index}]")
+            }
             MirInstKind::MakeRange {
                 dst,
                 op,
@@ -455,7 +531,7 @@ impl fmt::Display for MirInstKind {
                 has_next,
                 iter,
             } => write!(f, "{item}, {has_next} = iterate_next {iter}"),
-            MirInstKind::Trap { message } => write!(f, "trap {message}"),
+            MirInstKind::Trap { message } => write!(f, "trap c{message}"),
         }
     }
 }
@@ -464,33 +540,39 @@ impl fmt::Display for MirInstKind {
 #[derive(Debug, Clone)]
 pub enum MirTerminator {
     /// jump target(args...)
-    Jump { target: MirBlockId, args: Vec<MirValueId> },
+    Jump {
+        target: MirBlockId,
+        args: Vec<MirOperand>,
+    },
     /// br_if cond, true_block(true_args...), false_block(false_args...)
     BrIf {
-        cond: MirValueId,
+        cond: MirOperand,
         true_block: MirBlockId,
         false_block: MirBlockId,
-        true_args: Vec<MirValueId>,
-        false_args: Vec<MirValueId>,
+        true_args: Vec<MirOperand>,
+        false_args: Vec<MirOperand>,
     },
     /// return [value]
-    Return { value: Option<MirValueId> },
+    Return { value: Option<MirOperand> },
+    /// halt（主脚本自然结束）
+    Halt,
     /// trap message
-    Trap { message: MirValueId },
+    Trap { message: MirConstantId },
     /// 不可达
     Unreachable,
 }
 
 impl MirTerminator {
-    pub fn is_terminator(&self) -> bool {
-        matches!(
-            self,
-            MirTerminator::Jump { .. }
-                | MirTerminator::BrIf { .. }
-                | MirTerminator::Return { .. }
-                | MirTerminator::Trap { .. }
-                | MirTerminator::Unreachable
-        )
+    pub fn successors(&self) -> Vec<MirBlockId> {
+        match self {
+            MirTerminator::Jump { target, .. } => vec![*target],
+            MirTerminator::BrIf {
+                true_block,
+                false_block,
+                ..
+            } => vec![*true_block, *false_block],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -514,11 +596,7 @@ impl fmt::Display for MirTerminator {
                 true_args,
                 false_args,
             } => {
-                write!(
-                    f,
-                    "br_if {cond}, block{}",
-                    true_block.as_u32()
-                )?;
+                write!(f, "br_if {cond}, block{}", true_block.as_u32())?;
                 if !true_args.is_empty() {
                     write!(f, "(")?;
                     for (i, arg) in true_args.iter().enumerate() {
@@ -549,51 +627,59 @@ impl fmt::Display for MirTerminator {
                 }
                 Ok(())
             }
-            MirTerminator::Trap { message } => write!(f, "trap {message}"),
+            MirTerminator::Halt => write!(f, "halt"),
+            MirTerminator::Trap { message } => write!(f, "trap c{message}"),
             MirTerminator::Unreachable => write!(f, "unreachable"),
         }
     }
 }
 
-/// 返回指令定义的值（若有）。
-pub fn mir_inst_dst(inst: &MirInst) -> Option<MirValueId> {
+/// 返回指令定义的所有值（`IterateNext` 有两个结果）。
+pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
     match &inst.kind {
-        MirInstKind::LoadArg { dst, .. } => Some(*dst),
-        MirInstKind::LoadConst { dst, .. } => Some(*dst),
-        MirInstKind::LoadEnv { dst, .. } => Some(*dst),
-        MirInstKind::LoadCapture { dst, .. } => Some(*dst),
-        MirInstKind::MakeClosure { dst, .. } => Some(*dst),
-        MirInstKind::Move { dst, .. } => Some(*dst),
-        MirInstKind::Unary { dst, .. } => Some(*dst),
-        MirInstKind::Binary { dst, .. } => Some(*dst),
-        MirInstKind::Await { dst, .. } => Some(*dst),
-        MirInstKind::CallDirect { dst, .. } => Some(*dst),
-        MirInstKind::CallIndirect { dst, .. } => Some(*dst),
-        MirInstKind::CallNative { dst, .. } => Some(*dst),
-        MirInstKind::CallMethod { dst, .. } => Some(*dst),
-        MirInstKind::PropertyGet { dst, .. } => Some(*dst),
-        MirInstKind::IndexGet { dst, .. } => Some(*dst),
-        MirInstKind::MakeArray { dst, .. } => Some(*dst),
-        MirInstKind::MakeMap { dst, .. } => Some(*dst),
-        MirInstKind::MakeTable { dst, .. } => Some(*dst),
-        MirInstKind::MakeSlice { dst, .. } => Some(*dst),
-        MirInstKind::MakeStruct { dst, .. } => Some(*dst),
-        MirInstKind::MakeStructField { .. } => None,
-        MirInstKind::MakeEnum { dst, .. } => Some(*dst),
-        MirInstKind::TypeTag { dst, .. } => Some(*dst),
-        MirInstKind::EnumField { dst, .. } => Some(*dst),
-        MirInstKind::MakeRange { dst, .. } => Some(*dst),
-        MirInstKind::MakeIterator { dst, .. } => Some(*dst),
-        MirInstKind::IterateNext { item, .. } => Some(*item),
-        MirInstKind::PropertySet { .. } => None,
-        MirInstKind::IndexSet { .. } => None,
-        MirInstKind::ArrayPush { .. } => None,
-        MirInstKind::Trap { .. } => None,
+        MirInstKind::LoadArg { dst, .. }
+        | MirInstKind::LoadConst { dst, .. }
+        | MirInstKind::LoadEnv { dst, .. }
+        | MirInstKind::LoadCapture { dst, .. }
+        | MirInstKind::MakeClosure { dst, .. }
+        | MirInstKind::Move { dst, .. }
+        | MirInstKind::Unary { dst, .. }
+        | MirInstKind::Binary { dst, .. }
+        | MirInstKind::Await { dst, .. }
+        | MirInstKind::CallDirect { dst, .. }
+        | MirInstKind::CallIndirect { dst, .. }
+        | MirInstKind::CallNative { dst, .. }
+        | MirInstKind::CallMethod { dst, .. }
+        | MirInstKind::PropertyGet { dst, .. }
+        | MirInstKind::IndexGet { dst, .. }
+        | MirInstKind::MakeArray { dst, .. }
+        | MirInstKind::MakeMap { dst, .. }
+        | MirInstKind::MakeTable { dst, .. }
+        | MirInstKind::MakeSlice { dst, .. }
+        | MirInstKind::MakeStruct { dst, .. }
+        | MirInstKind::MakeEnum { dst, .. }
+        | MirInstKind::TypeTag { dst, .. }
+        | MirInstKind::EnumField { dst, .. }
+        | MirInstKind::MakeRange { dst, .. }
+        | MirInstKind::MakeIterator { dst, .. } => vec![*dst],
+        MirInstKind::IterateNext { item, has_next, .. } => vec![*item, *has_next],
+        MirInstKind::MakeStructField { .. }
+        | MirInstKind::PropertySet { .. }
+        | MirInstKind::IndexSet { .. }
+        | MirInstKind::ArrayPush { .. }
+        | MirInstKind::Trap { .. } => Vec::new(),
     }
 }
 
-/// 返回指令使用的所有值。
+fn push_operand_use(used: &mut Vec<MirValueId>, operand: &MirOperand) {
+    if let MirOperand::Value(v) = operand {
+        used.push(*v);
+    }
+}
+
+/// 返回指令使用的所有 SSA 值（常量/函数操作数不算 SSA 使用）。
 pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
+    let mut used = Vec::new();
     match &inst.kind {
         MirInstKind::LoadArg { .. }
         | MirInstKind::LoadConst { .. }
@@ -602,66 +688,104 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::MakeArray { .. }
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
-        | MirInstKind::MakeStruct { .. } => Vec::new(),
-        MirInstKind::MakeClosure { captures, .. } => captures.clone(),
-        MirInstKind::Move { src, .. } => vec![*src],
-        MirInstKind::Unary { src, .. } => vec![*src],
-        MirInstKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
-        MirInstKind::Await { promise, .. } => vec![*promise],
-        MirInstKind::CallDirect { args, .. } => args.clone(),
+        | MirInstKind::MakeStruct { .. }
+        | MirInstKind::Trap { .. } => {}
+        MirInstKind::MakeClosure { captures, .. } => {
+            for capture in captures {
+                push_operand_use(&mut used, capture);
+            }
+        }
+        MirInstKind::Move { src, .. } => push_operand_use(&mut used, src),
+        MirInstKind::Unary { src, .. } => push_operand_use(&mut used, src),
+        MirInstKind::Binary { lhs, rhs, .. } => {
+            push_operand_use(&mut used, lhs);
+            push_operand_use(&mut used, rhs);
+        }
+        MirInstKind::Await { promise, .. } => push_operand_use(&mut used, promise),
+        MirInstKind::CallDirect { args, .. } => {
+            for arg in args {
+                push_operand_use(&mut used, arg);
+            }
+        }
         MirInstKind::CallIndirect { callable, args, .. } => {
-            let mut v = vec![*callable];
-            v.extend(args.iter().copied());
-            v
+            push_operand_use(&mut used, callable);
+            for arg in args {
+                push_operand_use(&mut used, arg);
+            }
         }
         MirInstKind::CallNative { func, args, .. } => {
-            let mut v = vec![*func];
-            v.extend(args.iter().copied());
-            v
+            push_operand_use(&mut used, func);
+            for arg in args {
+                push_operand_use(&mut used, arg);
+            }
         }
         MirInstKind::CallMethod { object, args, .. } => {
-            let mut v = vec![*object];
-            v.extend(args.iter().copied());
-            v
+            push_operand_use(&mut used, object);
+            for arg in args {
+                push_operand_use(&mut used, arg);
+            }
         }
-        MirInstKind::PropertyGet { object, property, .. } => vec![*object, *property],
-        MirInstKind::PropertySet { object, property, value } => {
-            vec![*object, *property, *value]
+        MirInstKind::PropertyGet { object, .. } => push_operand_use(&mut used, object),
+        MirInstKind::PropertySet { object, value, .. } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, value);
         }
-        MirInstKind::IndexGet { object, index, .. } => vec![*object, *index],
-        MirInstKind::IndexSet { object, index, value } => {
-            vec![*object, *index, *value]
+        MirInstKind::IndexGet { object, index, .. } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, index);
         }
-        MirInstKind::ArrayPush { array, value } => vec![*array, *value],
-        MirInstKind::MakeSlice { object, range, .. } => vec![*object, *range],
-        MirInstKind::MakeStructField { object, field, value } => {
-            vec![*object, *field, *value]
+        MirInstKind::IndexSet {
+            object,
+            index,
+            value,
+        } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, index);
+            push_operand_use(&mut used, value);
         }
-        MirInstKind::MakeEnum { fields, .. } => fields.clone(),
-        MirInstKind::TypeTag { object, .. } => vec![*object],
-        MirInstKind::EnumField { object, .. } => vec![*object],
+        MirInstKind::ArrayPush { array, value } => {
+            push_operand_use(&mut used, array);
+            push_operand_use(&mut used, value);
+        }
+        MirInstKind::MakeSlice { object, range, .. } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, range);
+        }
+        MirInstKind::MakeStructField { object, value, .. } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, value);
+        }
+        MirInstKind::MakeEnum { fields, .. } => {
+            for field in fields {
+                push_operand_use(&mut used, field);
+            }
+        }
+        MirInstKind::TypeTag { object, .. } => push_operand_use(&mut used, object),
+        MirInstKind::EnumField { object, .. } => push_operand_use(&mut used, object),
         MirInstKind::MakeRange { begin, end, .. } => {
-            let mut v = Vec::new();
-            if let Some(b) = begin {
-                v.push(*b);
+            if let Some(begin) = begin {
+                push_operand_use(&mut used, begin);
             }
-            if let Some(e) = end {
-                v.push(*e);
+            if let Some(end) = end {
+                push_operand_use(&mut used, end);
             }
-            v
         }
-        MirInstKind::MakeIterator { src, .. } => vec![*src],
-        MirInstKind::IterateNext { iter, .. } => vec![*iter],
-        MirInstKind::Trap { message } => vec![*message],
+        MirInstKind::MakeIterator { src, .. } => push_operand_use(&mut used, src),
+        MirInstKind::IterateNext { iter, .. } => push_operand_use(&mut used, iter),
     }
+    used
 }
 
-/// 收集终结符使用的值。
-pub fn mir_terminator_uses(term: &MirTerminator, used: &mut std::collections::BTreeSet<MirValueId>) {
+/// 收集终结符使用的 SSA 值。
+pub fn mir_terminator_uses(
+    term: &MirTerminator,
+    used: &mut std::collections::BTreeSet<MirValueId>,
+) {
+    let mut values = Vec::new();
     match term {
         MirTerminator::Jump { args, .. } => {
-            for a in args {
-                used.insert(*a);
+            for arg in args {
+                push_operand_use(&mut values, arg);
             }
         }
         MirTerminator::BrIf {
@@ -670,59 +794,53 @@ pub fn mir_terminator_uses(term: &MirTerminator, used: &mut std::collections::BT
             false_args,
             ..
         } => {
-            used.insert(*cond);
-            for a in true_args {
-                used.insert(*a);
+            push_operand_use(&mut values, cond);
+            for arg in true_args {
+                push_operand_use(&mut values, arg);
             }
-            for a in false_args {
-                used.insert(*a);
+            for arg in false_args {
+                push_operand_use(&mut values, arg);
             }
         }
         MirTerminator::Return { value } => {
-            if let Some(v) = value {
-                used.insert(*v);
+            if let Some(value) = value {
+                push_operand_use(&mut values, value);
             }
         }
-        MirTerminator::Trap { message } => {
-            used.insert(*message);
-        }
-        MirTerminator::Unreachable => {}
+        MirTerminator::Halt | MirTerminator::Trap { .. } | MirTerminator::Unreachable => {}
     }
+    used.extend(values);
 }
 
-/// 返回非终止指令的 (def, use) 值集合，供寄存器分配的活跃性分析使用。
-pub fn mir_inst_defined_and_used(inst: &MirInst) -> (Vec<MirValueId>, Vec<MirValueId>) {
-    let mut defined = Vec::new();
-    if let Some(dst) = mir_inst_dst(inst) {
-        defined.push(dst);
-    }
-    (defined, mir_inst_uses(inst))
-}
-
-/// 返回终结符的 (def, use) 值集合。终结符不定义新值，只使用操作数。
-pub fn mir_terminator_defined_and_used(term: &MirTerminator) -> (Vec<MirValueId>, Vec<MirValueId>) {
-    let mut used = Vec::new();
+/// 返回终结符使用的所有 SSA 值（按出现顺序，可能重复）。
+pub fn mir_terminator_uses_vec(term: &MirTerminator) -> Vec<MirValueId> {
+    let mut values = Vec::new();
     match term {
-        MirTerminator::Jump { args, .. } => used.extend(args.iter().copied()),
+        MirTerminator::Jump { args, .. } => {
+            for arg in args {
+                push_operand_use(&mut values, arg);
+            }
+        }
         MirTerminator::BrIf {
             cond,
             true_args,
             false_args,
             ..
         } => {
-            used.push(*cond);
-            used.extend(true_args.iter().copied());
-            used.extend(false_args.iter().copied());
-        }
-        MirTerminator::Return { value } => {
-            if let Some(v) = value {
-                used.push(*v);
+            push_operand_use(&mut values, cond);
+            for arg in true_args {
+                push_operand_use(&mut values, arg);
+            }
+            for arg in false_args {
+                push_operand_use(&mut values, arg);
             }
         }
-        MirTerminator::Trap { message } => {
-            used.push(*message);
+        MirTerminator::Return { value } => {
+            if let Some(value) = value {
+                push_operand_use(&mut values, value);
+            }
         }
-        MirTerminator::Unreachable => {}
+        MirTerminator::Halt | MirTerminator::Trap { .. } | MirTerminator::Unreachable => {}
     }
-    (Vec::new(), used)
+    values
 }

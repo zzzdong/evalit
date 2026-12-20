@@ -60,9 +60,11 @@ README.md 的示例已过时：它用 `Interpreter::eval_script`、`Evaluator`�
 
 ### 编译流水线
 
-`src/compiler.rs::compile_inner` 是一条固定顺序的流水线，改动任一阶段都要意识到下游依赖：pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analyze_program` → `TypeChecker::check_program` → `ASTLower::lower_program` 产出 `IrUnit`（一个主 CFG + 每个函数一个 CFG）→ **主 CFG 与每个函数 CFG 各跑一次** `SSABuilder::convert_to_ssa` → `Codegen::generate_code` → 拼装 `Module`。
+`src/compiler.rs::compile_inner` 是一条固定顺序的流水线，改动任一阶段都要意识到下游依赖：pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analyze_program` → `TypeChecker::check_program` → `ASTLower::lower_program` 产出 `IrUnit`（一个主 CFG + 每个函数一个 CFG）→ **主 CFG 与每个函数 CFG 各跑一次** `SSABuilder::convert_to_ssa` → `mir::lower_ir_unit` 产出 `MirModule` → `verify_mir` → `mir::optimize_mir`（const_fold / cfg_simplify / dce 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` → 字节码 `verifier::verify`。
 
-`Module.instructions` 里主程序代码在前，各函数代码按 `unit.functions` 顺序追加；`symtab` 记录每个函数的起始 pc，`Jump`/`BrIf` 用相对 pc，`debug_instructions` 用 `func_offset` 重定位后再追加。这个「先主后函数」的布局是 `compile_inner` 与 `Module::Display`（排序后输出 symtab）共同约定的，也是字节码 golden 快照的比对基础：`tests/test_bytecode_golden.rs` 只 dump constants / symtab / instructions，IR 克隆不进快照。
+`src/compiler/mir/` 是新主线：`inst.rs`（`MirOperand` 支持 SSA 值/内联常量/函数引用，静态名字使用 `MirConstantId`）、`lower.rs`（HIR/SSA→MIR，`MirValueId` 复用旧 `Variable` 编号，裁剪首个终结符后的死指令）、`verify.rs`（支配性/phi/引用/效果/flags）、`pass/`、`codegen.rs`（`MirCodegen` 直接生成字节码并组装 `Module`）、`legacy.rs`（保留转换辅助，供 liveness 临时 CFG 与 debug 信息复用）。旧 `src/compiler/codegen.rs` 仅作参考保留（已不在生产路径）。
+
+`Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId`（即 `unit.functions`）顺序追加；`symtab` 记录每个函数的起始 pc（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 用 `func_offset` 重定位后再追加。这个「先主后函数」的布局是 `compile_inner` 与 `Module::Display`（排序后输出 symtab）共同约定的，也是字节码 golden 快照的比对基础：`tests/test_bytecode_golden.rs` 只 dump constants / symtab / instructions，IR 克隆不进快照。MIR 主线上线后 bytecode golden 已随常量折叠/DCE/CFG 简化与死指令裁剪有意更新。
 
 IR 用**块参数表达 phi**（`Block.params` 配 `Jump/BrIf.args`），支配边界 + RPO 布局，`Instruction::defined_and_used_vars` 是活跃性分析的依据。SSA 阶段刻意全部使用有序容器并排序 phi 放置点、`handle_jump_args` 的实参与块参数顺序对齐——`HashSet` 迭代顺序会让同一份源码跨进程生成不同字节码，golden 会假失败。新增一条 IR 指令要同步 `defined_and_used`、`Display`、codegen 的 match 和 `Opcode` 四处。
 

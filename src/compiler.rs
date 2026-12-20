@@ -1,4 +1,5 @@
 mod ast;
+#[allow(dead_code)]
 mod codegen;
 mod ir;
 mod lowering;
@@ -15,7 +16,6 @@ mod verifier;
 #[path = "unit_tests.rs"]
 mod unit_tests;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ir::IrUnit;
@@ -24,12 +24,11 @@ use log::debug;
 use typing::{TypeChecker, TypeContext, TypeError};
 
 use crate::Environment;
-use crate::bytecode::{Module, Register};
+use crate::bytecode::Module;
 use crate::compiler::ast::syntax::Span;
 use crate::compiler::symbol::SymbolTable;
 use parser::ParseError;
 
-use codegen::Codegen;
 use lowering::ASTLower;
 use semantic::{SemanticAnalyzer, SemanticError};
 
@@ -217,52 +216,24 @@ impl Compiler {
         // AST -> SSA：主 CFG 与下面的每个函数 CFG 都要转换（phi 用块参数表达）。
         let mut ssa_builder = ir::SSABuilder::new(&mut unit.control_flow_graph);
         ssa_builder.convert_to_ssa();
+        for func in unit.functions.iter_mut() {
+            let mut ssa_builder = ir::SSABuilder::new(&mut func.control_flow_graph);
+            ssa_builder.convert_to_ssa();
+        }
 
         // phi 参数个数检查必须在 codegen 之前：字节码里没有记录实参个数，
         // 数量不一致时 `store_jump_args` 的 zip 会静默截断。
         verifier::verify_phi_arguments(&unit).map_err(|e| ErrorKind::Verify(format!("{e}")))?;
 
-        // println!("after SSA:\n{}", unit.control_flow_graph);
+        // HIR/SSA -> MIR -> MIR verifier -> MIR 优化 -> bytecode 后端。
+        let mut mir_module =
+            mir::lower_ir_unit(&unit).map_err(|e| ErrorKind::Verify(format!("MIR lower: {e}")))?;
+        mir::verify_mir(&mir_module).map_err(|e| ErrorKind::Verify(format!("MIR verify: {e}")))?;
+        mir::optimize_mir(&mut mir_module)
+            .map_err(|e| ErrorKind::Verify(format!("MIR optimize: {e}")))?;
 
-        // panic!("debug");
-
-        // code generation, IR -> bytecode
-        let mut codegen = Codegen::new(&Register::general());
-        let insts = codegen.generate_code(unit.control_flow_graph);
-
-        let mut instructions = insts.to_vec();
-        let mut debug_instructions = codegen.debug_insts().clone();
-
-        let mut symtab = BTreeMap::new();
-        // relocate symbol table
-        let mut offset = instructions.len();
-        for mut func in unit.functions.into_iter() {
-            let mut ssa_builder = ir::SSABuilder::new(&mut func.control_flow_graph);
-            ssa_builder.convert_to_ssa();
-
-            let mut codegen = Codegen::new(&Register::general());
-            // generate_code 返回的是借用 codegen 的切片，先转成 owned 再读 debug_insts。
-            let insts = codegen.generate_code(func.control_flow_graph).to_vec();
-            // 调试指令的函数内偏移必须先按本函数的起始 pc 重定位，再推进 offset。
-            let func_offset = offset;
-            symtab.insert(func.id, func_offset);
-            debug_instructions.extend(
-                codegen
-                    .debug_insts()
-                    .iter()
-                    .map(|(id, inst)| (*id + func_offset, inst.clone())),
-            );
-            offset += insts.len();
-            instructions.extend(insts);
-        }
-
-        let module = Module {
-            name: None,
-            constants: unit.constants,
-            symtab,
-            instructions: instructions.to_vec(),
-            debug_instructions,
-        };
+        let module = mir::codegen::compile_module(&mir_module)
+            .map_err(|e| ErrorKind::Verify(format!("MIR codegen: {e}")))?;
 
         // 字节码验证：在编译产出后对 Module 进行静态检查
         verifier::verify(&module).map_err(|e| ErrorKind::Verify(format!("{e}")))?;

@@ -1,9 +1,22 @@
 # evalit MIR 重构设计文档
 
-> 状态：设计草案（可交接给实验实现）
+> 状态：Step 0–4 已落地（2026-12-21）：MIR 已成为 `compile_inner` 的新编译主线
+> （`ASTLower → SSA → lower_ir_unit → verify_mir → optimize_mir → MirCodegen → bytecode::Module`）
 > 目标：在现有 HIR/SSA IR 与 bytecode / Cranelift 两个后端之间引入后端无关的 MIR
 > 适用范围：编译器中端重构 + bytecode 后端迁移 + Cranelift AOT 后端接入
-> 最后更新：2026-12-20
+> 最后更新：2026-12-21
+>
+> 实现备注：
+> - MIR 操作数 `MirOperand` 支持 SSA 值 / 内联常量 / 函数引用；静态名字类操作数
+>   （环境变量名、属性名、字段名、struct/enum 标签、trap 消息、宿主方法名）使用
+>   `MirConstantId`，避免为了物化常量额外改变寄存器分配。
+> - lower 会裁剪首个终结符之后的 SSA 死指令（旧 lowering 不会在 `return` 后
+>   seal 块，会在同一块追加死 jump/halt）。
+> - bytecode golden 已因上游 MIR 优化（常量折叠、DCE、CFG 简化）与死指令裁剪
+>   有意更新；全量 smoke/feature/system/correctness/regression/performance、
+>   `--features serde`、`--no-default-features` 与 `EVALIT_GC_STRESS=1` 回归均通过。
+> - 已知保留项：`MirType` 仍仅作为模型占位未参与优化（v0 动态语义保守），
+>   SourceSpan 暂为 `None`（旧 IR 指令本身不带 span）。
 
 ---
 

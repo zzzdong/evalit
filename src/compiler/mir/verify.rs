@@ -1,39 +1,62 @@
 //! MIR 验证器：在 lowering 后、每个 MIR pass 后、以及后端消费前运行。
-//! 至少检查：函数 id 唯一、块 id 有效、值定义唯一且使用处有定义、
-//! SSA 支配性、块参数与跳转实参数量一致、每条路径以终结符结尾、
-//! 引用的常量/函数/块 id 在范围内、Effects 约束。
+//!
+//! 覆盖：
+//! - 模块结构：main 存在、函数 id 唯一且与下标一致；
+//! - 函数结构：块 id 唯一且与下标一致、entry 合法、参数个数与签名一致；
+//! - SSA：每个值唯一一次定义，所有使用都有定义且定义支配使用；
+//! - 控制流：终结符目标存在，块参数与前驱实参数量一致；
+//! - 引用：常量/函数/块/内建方法引用在范围内，名字类常量必须是 String；
+//! - 调用：直接调用参数个数与目标签名一致；
+//! - Effects：声明为 pure 的指令不得带副作用；
+//! - flags：函数体含 Await 时 `has_await` 必须为 true。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 
-use super::ids::{MirBlockId, MirFunctionId, MirValueId};
-use super::inst::{mir_inst_dst, mir_inst_uses, MirInst, MirInstKind, MirMethodTarget, MirTerminator};
-use super::module::{MirBlock, MirFunction, MirModule};
+use crate::runtime::vm::builtin::BuiltinMethod;
+
+use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
+use super::inst::{
+    MirInst, MirInstKind, MirMethodTarget, MirOperand, MirTerminator, mir_inst_defs, mir_inst_uses,
+    mir_terminator_uses_vec,
+};
+use super::module::{MirBlock, MirConstant, MirFunction, MirModule};
 
 /// MIR 验证错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirVerifyError {
-    /// 主函数 id 不存在。
     MissingMainFunction,
-    /// 函数 id 重复。
-    DuplicateFunctionId { id: u32 },
-    /// 函数表的索引与 id 不一致。
-    FunctionIndexMismatch { id: u32, index: usize },
-    /// 块 id 重复。
-    DuplicateBlockId { function: u32, block: u32 },
-    /// 块索引与 id 不一致。
-    BlockIndexMismatch { function: u32, block: u32, index: usize },
-    /// 无效的条目块。
-    InvalidEntryBlock { function: u32, block: u32 },
-    /// 值定义重复。
+    DuplicateFunctionId {
+        id: u32,
+    },
+    FunctionIndexMismatch {
+        id: u32,
+        index: usize,
+    },
+    DuplicateBlockId {
+        function: u32,
+        block: u32,
+    },
+    BlockIndexMismatch {
+        function: u32,
+        block: u32,
+        index: usize,
+    },
+    InvalidEntryBlock {
+        function: u32,
+        block: u32,
+    },
     DuplicateValueDefinition {
         function: u32,
         block: u32,
         value: u32,
         kind: String,
     },
-    /// 使用了未定义的值。
-    UndefinedValue { function: u32, block: u32, value: u32 },
-    /// 块参数数量与跳转实参数量不一致。
+    UndefinedValue {
+        function: u32,
+        block: u32,
+        value: u32,
+    },
     PhiArgumentMismatch {
         function: u32,
         block: u32,
@@ -41,19 +64,39 @@ pub enum MirVerifyError {
         got: usize,
         from: u32,
     },
-    /// 缺少终结符。
-    MissingTerminator { function: u32, block: u32 },
-    /// 非终结符出现在终结符之后（死代码）。
-    InstructionAfterTerminator { function: u32, block: u32 },
-    /// 无效的块引用。
-    InvalidBlockRef { function: u32, block: u32, target: u32 },
-    /// 无效的常量引用。
-    InvalidConstantRef { function: u32, block: u32, constant: u32, len: usize },
-    /// 无效的函数引用。
-    InvalidFunctionRef { function: u32, block: u32, func: u32, len: usize },
-    /// Effects 约束违反：is_pure 但带副作用。
-    InvalidEffects { function: u32, block: u32, inst_index: usize },
-    /// 调用参数数量与目标函数签名不一致。
+    InvalidBlockRef {
+        function: u32,
+        block: u32,
+        target: u32,
+    },
+    InvalidConstantRef {
+        function: u32,
+        block: u32,
+        constant: u32,
+        len: usize,
+    },
+    InvalidConstantKind {
+        function: u32,
+        block: u32,
+        constant: u32,
+        expected: &'static str,
+    },
+    InvalidFunctionRef {
+        function: u32,
+        block: u32,
+        func: u32,
+        len: usize,
+    },
+    InvalidBuiltinMethod {
+        function: u32,
+        block: u32,
+        method: u32,
+    },
+    InvalidEffects {
+        function: u32,
+        block: u32,
+        inst_index: usize,
+    },
     CallArgCountMismatch {
         function: u32,
         block: u32,
@@ -61,10 +104,19 @@ pub enum MirVerifyError {
         expected: usize,
         got: usize,
     },
+    SignatureParamCountMismatch {
+        function: u32,
+        expected: usize,
+        got: usize,
+    },
+    FlagMismatch {
+        function: u32,
+        flag: &'static str,
+    },
 }
 
-impl std::fmt::Display for MirVerifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for MirVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MirVerifyError::MissingMainFunction => {
                 write!(f, "MIR verify: missing main function")
@@ -107,7 +159,7 @@ impl std::fmt::Display for MirVerifyError {
                 value,
             } => write!(
                 f,
-                "MIR verify: function {function} block {block}: use of undefined value {value}"
+                "MIR verify: function {function} block {block}: use of undefined/undominated value {value}"
             ),
             MirVerifyError::PhiArgumentMismatch {
                 function,
@@ -118,14 +170,6 @@ impl std::fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "MIR verify: function {function}: block {block} expects {expected} phi arguments from block {from}, got {got}"
-            ),
-            MirVerifyError::MissingTerminator { function, block } => write!(
-                f,
-                "MIR verify: function {function} block {block}: missing terminator"
-            ),
-            MirVerifyError::InstructionAfterTerminator { function, block } => write!(
-                f,
-                "MIR verify: function {function} block {block}: instruction after terminator"
             ),
             MirVerifyError::InvalidBlockRef {
                 function,
@@ -144,6 +188,15 @@ impl std::fmt::Display for MirVerifyError {
                 f,
                 "MIR verify: function {function} block {block}: constant reference {constant} out of range (len {len})"
             ),
+            MirVerifyError::InvalidConstantKind {
+                function,
+                block,
+                constant,
+                expected,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: constant {constant} must be {expected}"
+            ),
             MirVerifyError::InvalidFunctionRef {
                 function,
                 block,
@@ -152,6 +205,14 @@ impl std::fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "MIR verify: function {function} block {block}: function reference {func} out of range (len {len})"
+            ),
+            MirVerifyError::InvalidBuiltinMethod {
+                function,
+                block,
+                method,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: invalid builtin method id {method}"
             ),
             MirVerifyError::InvalidEffects {
                 function,
@@ -171,460 +232,764 @@ impl std::fmt::Display for MirVerifyError {
                 f,
                 "MIR verify: function {function} block {block}: call to function {func} expects {expected} args, got {got}"
             ),
+            MirVerifyError::SignatureParamCountMismatch {
+                function,
+                expected,
+                got,
+            } => write!(
+                f,
+                "MIR verify: function {function}: signature expects {expected} params, got {got}"
+            ),
+            MirVerifyError::FlagMismatch { function, flag } => write!(
+                f,
+                "MIR verify: function {function}: flag `{flag}` is not set but required by body"
+            ),
         }
     }
 }
 
-/// 验证结果。
 pub type MirVerifyResult = Result<(), MirVerifyError>;
 
 /// 对 MIR 模块做静态验证。
 pub fn verify_mir(module: &MirModule) -> MirVerifyResult {
-    let mut verifier = MirVerifier::new(module);
-    verifier.run()
+    verify_module(module)
 }
 
-/// 验证器状态。
-struct MirVerifier<'a> {
-    module: &'a MirModule,
-    /// 每个函数：值 id → 定义所在 (block_index, inst_index) 或 Param / BlockParam
-    value_defs: BTreeMap<MirValueId, ValueDef>,
-    /// 每个函数：块 id → 块索引
-    block_index: BTreeMap<MirBlockId, usize>,
-    /// 支配关系（简化：用 RPO 位置近似，定义必须在使用前出现）
-    rpo_positions: BTreeMap<MirFunctionId, BTreeMap<MirBlockId, usize>>,
+fn verify_module(module: &MirModule) -> MirVerifyResult {
+    if module.get_function(module.main).is_none() {
+        return Err(MirVerifyError::MissingMainFunction);
+    }
+
+    let mut seen_ids: BTreeSet<u32> = BTreeSet::new();
+    for function in &module.functions {
+        if !seen_ids.insert(function.id.as_u32()) {
+            return Err(MirVerifyError::DuplicateFunctionId {
+                id: function.id.as_u32(),
+            });
+        }
+    }
+
+    for (index, function) in module.functions.iter().enumerate() {
+        if function.id.as_usize() != index {
+            return Err(MirVerifyError::FunctionIndexMismatch {
+                id: function.id.as_u32(),
+                index,
+            });
+        }
+    }
+
+    for function in &module.functions {
+        verify_function(module, function)?;
+    }
+
+    Ok(())
 }
 
-/// 值的定义位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ValueDef {
-    /// 函数参数，索引为参数位置。
     FunctionParam(usize),
-    /// 块参数，(块索引, 参数位置)。
     BlockParam(usize, usize),
-    /// 指令结果，(块索引, 指令索引)。
     Instruction(usize, usize),
 }
 
-impl<'a> MirVerifier<'a> {
-    fn new(module: &'a MirModule) -> Self {
-        Self {
-            module,
-            value_defs: BTreeMap::new(),
-            block_index: BTreeMap::new(),
-            rpo_positions: BTreeMap::new(),
-        }
-    }
+fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResult {
+    let function_id = function.id.as_u32();
 
-    fn run(&mut self) -> MirVerifyResult {
-        // 1. 主函数必须存在。
-        if self.module.get_function(self.module.main).is_none() {
-            return Err(MirVerifyError::MissingMainFunction);
-        }
-
-        // 2. 函数 id 唯一。
-        let mut seen_ids: BTreeSet<u32> = BTreeSet::new();
-        for function in &self.module.functions {
-            if !seen_ids.insert(function.id.as_u32()) {
-                return Err(MirVerifyError::DuplicateFunctionId {
-                    id: function.id.as_u32(),
-                });
-            }
-        }
-
-        // 3. 函数 id 必须与索引一致。
-        for (index, function) in self.module.functions.iter().enumerate() {
-            if function.id.as_usize() != index {
-                return Err(MirVerifyError::FunctionIndexMismatch {
-                    id: function.id.as_u32(),
-                    index,
-                });
-            }
-        }
-
-        // 4. 每个函数独立验证。
-        for function in &self.module.functions {
-            self.verify_function(function)?;
-        }
-
-        // 5. 跨函数引用检查（CallDirect 的函数 id 必须存在）。
-        let func_count = self.module.functions.len();
-        for function in &self.module.functions {
-            for block in &function.blocks {
-                for inst in &block.insts {
-                    if let MirInstKind::CallDirect { func, .. } = &inst.kind {
-                        if func.as_usize() >= func_count {
-                            return Err(MirVerifyError::InvalidFunctionRef {
-                                function: function.id.as_u32(),
-                                block: block.id.as_u32(),
-                                func: func.as_u32(),
-                                len: func_count,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn verify_function(&mut self, function: &MirFunction) -> MirVerifyResult {
-        // 块 id 唯一且索引一致。
-        self.block_index.clear();
-        for (index, block) in function.blocks.iter().enumerate() {
-            if block.id.as_usize() != index {
-                return Err(MirVerifyError::BlockIndexMismatch {
-                    function: function.id.as_u32(),
-                    block: block.id.as_u32(),
-                    index,
-                });
-            }
-            self.block_index.insert(block.id, index);
-        }
-
-        // 条目块必须存在。
-        if !self.block_index.contains_key(&function.entry) {
-            return Err(MirVerifyError::InvalidEntryBlock {
-                function: function.id.as_u32(),
-                block: function.entry.as_u32(),
+    // 1. 块 id 唯一且与下标一致。
+    let mut block_index: BTreeMap<MirBlockId, usize> = BTreeMap::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        if block.id.as_usize() != index {
+            return Err(MirVerifyError::BlockIndexMismatch {
+                function: function_id,
+                block: block.id.as_u32(),
+                index,
             });
         }
+        if block_index.insert(block.id, index).is_some() {
+            return Err(MirVerifyError::DuplicateBlockId {
+                function: function_id,
+                block: block.id.as_u32(),
+            });
+        }
+    }
+    if !block_index.contains_key(&function.entry) {
+        return Err(MirVerifyError::InvalidEntryBlock {
+            function: function_id,
+            block: function.entry.as_u32(),
+        });
+    }
+    if function.params.len() != function.signature.param_count {
+        return Err(MirVerifyError::SignatureParamCountMismatch {
+            function: function_id,
+            expected: function.signature.param_count,
+            got: function.params.len(),
+        });
+    }
 
-        // 计算 RPO 位置（用于支配性近似检查）。
-        let rpo = self.compute_rpo(function);
-        self.rpo_positions.insert(function.id, rpo);
-
-        // 值定义表清空，重新收集。
-        self.value_defs.clear();
-
-        // 函数参数。
-        for (i, param) in function.params.iter().enumerate() {
-            if let Some(_) = self.value_defs.insert(*param, ValueDef::FunctionParam(i)) {
+    // 2. 收集所有值定义并检查唯一性。
+    let mut value_defs: BTreeMap<MirValueId, ValueDef> = BTreeMap::new();
+    for (block_index_value, block) in function.blocks.iter().enumerate() {
+        for (param_index, param) in block.params.iter().enumerate() {
+            if value_defs
+                .insert(*param, ValueDef::BlockParam(block_index_value, param_index))
+                .is_some()
+            {
                 return Err(MirVerifyError::DuplicateValueDefinition {
-                    function: function.id.as_u32(),
-                    block: function.entry.as_u32(),
+                    function: function_id,
+                    block: block.id.as_u32(),
                     value: param.as_u32(),
-                    kind: "function parameter".into(),
+                    kind: "block parameter".into(),
                 });
             }
         }
-
-        // 每个块：先收集块参数定义，再验证指令和终结符。
-        for block in &function.blocks {
-            let block_idx = self.block_index[&block.id];
-
-            // 块参数。
-            for (i, param) in block.params.iter().enumerate() {
-                if let Some(_) = self.value_defs.insert(*param, ValueDef::BlockParam(block_idx, i)) {
-                    return Err(MirVerifyError::DuplicateValueDefinition {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        value: param.as_u32(),
-                        kind: "block parameter".into(),
-                    });
-                }
-            }
-
-            // 指令。
-            let mut saw_terminator = false;
-            for (inst_index, inst) in block.insts.iter().enumerate() {
-                if saw_terminator {
-                    return Err(MirVerifyError::InstructionAfterTerminator {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                    });
-                }
-
-                // 检查 dst 是否已定义。
-                let dst = mir_inst_dst(inst);
-                if let Some(dst) = dst {
-                    if self.value_defs.contains_key(&dst) {
-                        return Err(MirVerifyError::DuplicateValueDefinition {
-                            function: function.id.as_u32(),
-                            block: block.id.as_u32(),
-                            value: dst.as_u32(),
-                            kind: "instruction result".into(),
-                        });
-                    }
-                    self.value_defs.insert(dst, ValueDef::Instruction(block_idx, inst_index));
-                }
-
-                // 检查操作数都已定义，并在支配位置（定义出现在使用前）。
-                for used in mir_inst_uses(inst) {
-                    if !self.value_defs.contains_key(&used) {
-                        return Err(MirVerifyError::UndefinedValue {
-                            function: function.id.as_u32(),
-                            block: block.id.as_u32(),
-                            value: used.as_u32(),
-                        });
-                    }
-                    // 同一块内：定义必须在使用之前（指令索引更小）。
-                    if let Some(ValueDef::Instruction(def_block, def_inst)) =
-                        self.value_defs.get(&used)
-                    {
-                        if *def_block == block_idx && *def_inst >= inst_index {
-                            return Err(MirVerifyError::UndefinedValue {
-                                function: function.id.as_u32(),
-                                block: block.id.as_u32(),
-                                value: used.as_u32(),
-                            });
-                        }
-                    }
-                    // 跨块使用：定义块必须支配使用块（近似：RPO 位置更小）。
-                    if let Some(ValueDef::Instruction(def_block, _)) = self.value_defs.get(&used) {
-                        if *def_block != block_idx {
-                            if let Some(rpo_map) = self.rpo_positions.get(&function.id) {
-                                let def_pos = rpo_map.get(&function.blocks[*def_block].id);
-                                let use_pos = rpo_map.get(&block.id);
-                                match (def_pos, use_pos) {
-                                    (Some(d), Some(u)) if d >= u => {
-                                        return Err(MirVerifyError::UndefinedValue {
-                                            function: function.id.as_u32(),
-                                            block: block.id.as_u32(),
-                                            value: used.as_u32(),
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 检查常量/函数/块引用范围。
-                self.check_inst_refs(function, block, inst_index, inst)?;
-
-                // 检查 Effects 约束。
-                if inst.effects.is_pure
-                    && (inst.effects.may_throw || inst.effects.may_gc || inst.effects.may_suspend)
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            for dst in mir_inst_defs(inst) {
+                if value_defs
+                    .insert(dst, ValueDef::Instruction(block_index_value, inst_index))
+                    .is_some()
                 {
-                    return Err(MirVerifyError::InvalidEffects {
-                        function: function.id.as_u32(),
+                    return Err(MirVerifyError::DuplicateValueDefinition {
+                        function: function_id,
                         block: block.id.as_u32(),
-                        inst_index,
+                        value: dst.as_u32(),
+                        kind: "instruction result".into(),
                     });
                 }
             }
-
-            // 终结符由 block.terminator 单独存放，block.insts 中不含终结符，
-            // 无需在此检查死代码；verify_terminator 已负责终结符合法性。
-
-            self.verify_terminator(function, &block.id)?;
         }
-
-        Ok(())
     }
-
-    /// 验证终结符及其跳转边的 phi 实参数量。
-    fn verify_terminator(&self, function: &MirFunction, block: &MirBlockId) -> MirVerifyResult {
-        let block_idx = self.block_index[block];
-        let block = &function.blocks[block_idx];
-        match &block.terminator {
-            MirTerminator::Jump { target, args } => {
-                self.check_block_target(function, block, *target)?;
-                let target_block = &function.blocks[target.as_usize()];
-                if target_block.params.len() != args.len() {
-                    return Err(MirVerifyError::PhiArgumentMismatch {
-                        function: function.id.as_u32(),
-                        block: target.as_u32(),
-                        expected: target_block.params.len(),
-                        got: args.len(),
-                        from: block.id.as_u32(),
-                    });
-                }
-            }
-            MirTerminator::BrIf {
-                cond: _,
-                true_block,
-                false_block,
-                true_args,
-                false_args,
-            } => {
-                self.check_block_target(function, block, *true_block)?;
-                self.check_block_target(function, block, *false_block)?;
-                let true_block = &function.blocks[true_block.as_usize()];
-                let false_block = &function.blocks[false_block.as_usize()];
-                if true_block.params.len() != true_args.len() {
-                    return Err(MirVerifyError::PhiArgumentMismatch {
-                        function: function.id.as_u32(),
-                        block: true_block.id.as_u32(),
-                        expected: true_block.params.len(),
-                        got: true_args.len(),
-                        from: block.id.as_u32(),
-                    });
-                }
-                if false_block.params.len() != false_args.len() {
-                    return Err(MirVerifyError::PhiArgumentMismatch {
-                        function: function.id.as_u32(),
-                        block: false_block.id.as_u32(),
-                        expected: false_block.params.len(),
-                        got: false_args.len(),
-                        from: block.id.as_u32(),
-                    });
-                }
-            }
-            MirTerminator::Return { value } => {
-                if let Some(v) = value {
-                    if !self.value_defs.contains_key(v) {
-                        return Err(MirVerifyError::UndefinedValue {
-                            function: function.id.as_u32(),
-                            block: block.id.as_u32(),
-                            value: v.as_u32(),
-                        });
-                    }
-                }
-            }
-            MirTerminator::Trap { message } => {
-                if !self.value_defs.contains_key(message) {
-                    return Err(MirVerifyError::UndefinedValue {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        value: message.as_u32(),
-                    });
-                }
-            }
-            MirTerminator::Unreachable => {}
-        }
-        Ok(())
-    }
-
-    /// 计算反向后序位置（用于跨块支配性近似）。
-    fn compute_rpo(&self, function: &MirFunction) -> BTreeMap<MirBlockId, usize> {
-        let mut result = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        let mut order = Vec::new();
-
-        let mut stack: Vec<(MirBlockId, bool)> = vec![(function.entry, false)];
-        while let Some((block, processed)) = stack.pop() {
-            if processed {
-                order.push(block);
-            } else if visited.insert(block) {
-                stack.push((block, true));
-                let block_idx = self.block_index[&block];
-                let mut succs: Vec<MirBlockId> = match &function.blocks[block_idx].terminator {
-                    MirTerminator::Jump { target, .. } => vec![*target],
-                    MirTerminator::BrIf {
-                        true_block,
-                        false_block,
-                        ..
-                    } => vec![*true_block, *false_block],
-                    _ => Vec::new(),
-                };
-                succs.sort();
-                for succ in succs.into_iter().rev() {
-                    if !visited.contains(&succ) {
-                        stack.push((succ, false));
-                    }
-                }
-            }
-        }
-        order.reverse();
-        for (pos, block) in order.iter().enumerate() {
-            result.insert(*block, pos);
-        }
-        result
-    }
-
-    fn check_block_target(
-        &self,
-        function: &MirFunction,
-        _block: &MirBlock,
-        target: MirBlockId,
-    ) -> MirVerifyResult {
-        if !self.block_index.contains_key(&target) {
-            return Err(MirVerifyError::InvalidBlockRef {
-                function: function.id.as_u32(),
-                block: function.entry.as_u32(), // 使用 entry 作为报错块，因为无法确定具体块
-                target: target.as_u32(),
+    // 函数参数：若参数值由入口 LoadArg 指令定义（正常 lowering 路径），
+    // 它是同一 SSA 定义的元数据别名，不重复登记；否则按函数参数定义登记
+    // （兼容手工构造的 MIR / AOT 入口约定）。
+    let mut seen_params: BTreeSet<MirValueId> = BTreeSet::new();
+    for (index, param) in function.params.iter().enumerate() {
+        if !seen_params.insert(*param) {
+            return Err(MirVerifyError::DuplicateValueDefinition {
+                function: function_id,
+                block: function.entry.as_u32(),
+                value: param.as_u32(),
+                kind: "function parameter".into(),
             });
         }
-        Ok(())
+        if value_defs.contains_key(param) {
+            continue;
+        }
+        value_defs.insert(*param, ValueDef::FunctionParam(index));
     }
 
-    fn check_inst_refs(
-        &self,
-        function: &MirFunction,
-        block: &MirBlock,
-        inst_index: usize,
-        inst: &MirInst,
-    ) -> MirVerifyResult {
-        match &inst.kind {
-            MirInstKind::LoadConst { constant, .. } => {
-                if constant.as_usize() >= self.module.constants.len() {
-                    return Err(MirVerifyError::InvalidConstantRef {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        constant: constant.as_u32(),
-                        len: self.module.constants.len(),
-                    });
+    // 3. 计算可达块与支配关系。
+    let reachable = compute_reachable(function);
+    let dominators = compute_dominators(function, &reachable);
+
+    // 4. 逐块检查终结符、使用、引用、Effects。
+    for block in &function.blocks {
+        let block_idx = block_index[&block.id];
+        let block_reachable = reachable.contains(&block.id);
+
+        // 终止符目标与 phi 实参数量。
+        verify_terminator_targets(function_id, function, &block_index, block)?;
+
+        // 终结符使用值。
+        let terminator_index = block.insts.len();
+        for value in mir_terminator_uses_vec(&block.terminator) {
+            check_value_use(
+                function_id,
+                block,
+                block_idx,
+                terminator_index,
+                value,
+                block_reachable,
+                &value_defs,
+                &dominators,
+                &reachable,
+                &function.blocks,
+            )?;
+        }
+        check_terminator_refs(module, function, function_id, block)?;
+
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            for used in mir_inst_uses(inst) {
+                check_value_use(
+                    function_id,
+                    block,
+                    block_idx,
+                    inst_index,
+                    used,
+                    block_reachable,
+                    &value_defs,
+                    &dominators,
+                    &reachable,
+                    &function.blocks,
+                )?;
+            }
+
+            check_inst_refs(module, function, function_id, block, inst_index, inst)?;
+
+            if inst.effects.is_pure
+                && (inst.effects.may_throw || inst.effects.may_gc || inst.effects.may_suspend)
+            {
+                return Err(MirVerifyError::InvalidEffects {
+                    function: function_id,
+                    block: block.id.as_u32(),
+                    inst_index,
+                });
+            }
+        }
+    }
+
+    // 5. flags 一致性：函数体含 Await 时必须标记 has_await。
+    let has_await_inst = function.blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.kind, MirInstKind::Await { .. }))
+    });
+    if has_await_inst && !function.flags.has_await {
+        return Err(MirVerifyError::FlagMismatch {
+            function: function_id,
+            flag: "has_await",
+        });
+    }
+
+    Ok(())
+}
+
+fn check_value_use(
+    function_id: u32,
+    block: &MirBlock,
+    use_block_idx: usize,
+    use_inst_idx: usize,
+    value: MirValueId,
+    use_block_reachable: bool,
+    value_defs: &BTreeMap<MirValueId, ValueDef>,
+    dominators: &BTreeMap<MirBlockId, BTreeSet<MirBlockId>>,
+    reachable: &BTreeSet<MirBlockId>,
+    blocks: &[MirBlock],
+) -> MirVerifyResult {
+    let Some(def) = value_defs.get(&value) else {
+        return Err(MirVerifyError::UndefinedValue {
+            function: function_id,
+            block: block.id.as_u32(),
+            value: value.as_u32(),
+        });
+    };
+
+    // 不可达块不做支配性要求（旧 lowering 可能保留被丢弃的死块），
+    // 但仍要求值在模块内存在定义。
+    if !use_block_reachable {
+        return Ok(());
+    }
+
+    let undominated = || MirVerifyError::UndefinedValue {
+        function: function_id,
+        block: block.id.as_u32(),
+        value: value.as_u32(),
+    };
+
+    match def {
+        ValueDef::FunctionParam(_) => Ok(()),
+        ValueDef::BlockParam(def_block_idx, _) => {
+            if *def_block_idx == use_block_idx {
+                return Ok(());
+            }
+            let def_block_id = blocks[*def_block_idx].id;
+            if !reachable.contains(&def_block_id) {
+                return Err(undominated());
+            }
+            if dominators
+                .get(&block.id)
+                .is_some_and(|set| set.contains(&def_block_id))
+            {
+                Ok(())
+            } else {
+                Err(undominated())
+            }
+        }
+        ValueDef::Instruction(def_block_idx, def_inst_idx) => {
+            if *def_block_idx == use_block_idx {
+                if *def_inst_idx < use_inst_idx {
+                    Ok(())
+                } else {
+                    Err(undominated())
+                }
+            } else {
+                let def_block_id = blocks[*def_block_idx].id;
+                if !reachable.contains(&def_block_id) {
+                    return Err(undominated());
+                }
+                if dominators
+                    .get(&block.id)
+                    .is_some_and(|set| set.contains(&def_block_id))
+                {
+                    Ok(())
+                } else {
+                    Err(undominated())
                 }
             }
-            MirInstKind::LoadEnv { name, .. } => {
-                if name.as_usize() >= self.module.constants.len() {
-                    return Err(MirVerifyError::InvalidConstantRef {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        constant: name.as_u32(),
-                        len: self.module.constants.len(),
-                    });
-                }
+        }
+    }
+}
+
+fn compute_reachable(function: &MirFunction) -> BTreeSet<MirBlockId> {
+    let mut reachable = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    reachable.insert(function.entry);
+    queue.push_back(function.entry);
+    while let Some(id) = queue.pop_front() {
+        let Some(block) = function.blocks.get(id.as_usize()) else {
+            continue;
+        };
+        for succ in block.terminator.successors() {
+            if reachable.insert(succ) {
+                queue.push_back(succ);
             }
-            MirInstKind::MakeStruct { name, .. } => {
-                if name.as_usize() >= self.module.constants.len() {
-                    return Err(MirVerifyError::InvalidConstantRef {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        constant: name.as_u32(),
-                        len: self.module.constants.len(),
-                    });
-                }
+        }
+    }
+    reachable
+}
+
+fn compute_dominators(
+    function: &MirFunction,
+    reachable: &BTreeSet<MirBlockId>,
+) -> BTreeMap<MirBlockId, BTreeSet<MirBlockId>> {
+    // 前驱表（只计可达边）。
+    let mut predecessors: BTreeMap<MirBlockId, BTreeSet<MirBlockId>> = BTreeMap::new();
+    for &block_id in reachable {
+        predecessors.entry(block_id).or_default();
+    }
+    for &block_id in reachable {
+        let Some(block) = function.blocks.get(block_id.as_usize()) else {
+            continue;
+        };
+        for succ in block.terminator.successors() {
+            if reachable.contains(&succ) {
+                predecessors.entry(succ).or_default().insert(block_id);
             }
-            MirInstKind::MakeEnum { tag, .. } => {
-                if tag.as_usize() >= self.module.constants.len() {
-                    return Err(MirVerifyError::InvalidConstantRef {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        constant: tag.as_u32(),
-                        len: self.module.constants.len(),
-                    });
-                }
+        }
+    }
+
+    let mut dominators: BTreeMap<MirBlockId, BTreeSet<MirBlockId>> = BTreeMap::new();
+    for &block_id in reachable {
+        if block_id == function.entry {
+            let mut set = BTreeSet::new();
+            set.insert(block_id);
+            dominators.insert(block_id, set);
+        } else {
+            dominators.insert(block_id, reachable.clone());
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for &block_id in reachable {
+            if block_id == function.entry {
+                continue;
             }
-            MirInstKind::CallDirect { func, .. } => {
-                if func.as_usize() >= self.module.functions.len() {
-                    return Err(MirVerifyError::InvalidFunctionRef {
-                        function: function.id.as_u32(),
-                        block: block.id.as_u32(),
-                        func: func.as_u32(),
-                        len: self.module.functions.len(),
-                    });
-                }
-            }
-            MirInstKind::CallMethod { target, .. } => match target {
-                MirMethodTarget::Host(const_id) => {
-                    if const_id.as_usize() >= self.module.constants.len() {
-                        return Err(MirVerifyError::InvalidConstantRef {
-                            function: function.id.as_u32(),
-                            block: block.id.as_u32(),
-                            constant: const_id.as_u32(),
-                            len: self.module.constants.len(),
-                        });
+            let preds = &predecessors[&block_id];
+            let mut new_set: Option<BTreeSet<MirBlockId>> = None;
+            for pred in preds {
+                let pred_dom = &dominators[pred];
+                match &mut new_set {
+                    None => new_set = Some(pred_dom.clone()),
+                    Some(set) => {
+                        set.retain(|item| pred_dom.contains(item));
                     }
                 }
-                MirMethodTarget::Builtin(_) => {}
-            },
-            _ => {}
+            }
+            let mut new_set = new_set.unwrap_or_default();
+            new_set.insert(block_id);
+            if &new_set != &dominators[&block_id] {
+                dominators.insert(block_id, new_set);
+                changed = true;
+            }
         }
-        Ok(())
+        if !changed {
+            break;
+        }
     }
+
+    dominators
+}
+
+fn verify_terminator_targets(
+    function_id: u32,
+    function: &MirFunction,
+    block_index: &BTreeMap<MirBlockId, usize>,
+    block: &MirBlock,
+) -> MirVerifyResult {
+    match &block.terminator {
+        MirTerminator::Jump { target, args } => {
+            let target_block =
+                check_block_target(function_id, function, block_index, block, *target)?;
+            if target_block.params.len() != args.len() {
+                return Err(MirVerifyError::PhiArgumentMismatch {
+                    function: function_id,
+                    block: target.as_u32(),
+                    expected: target_block.params.len(),
+                    got: args.len(),
+                    from: block.id.as_u32(),
+                });
+            }
+        }
+        MirTerminator::BrIf {
+            true_block,
+            false_block,
+            true_args,
+            false_args,
+            ..
+        } => {
+            let true_target =
+                check_block_target(function_id, function, block_index, block, *true_block)?;
+            let false_target =
+                check_block_target(function_id, function, block_index, block, *false_block)?;
+            if true_target.params.len() != true_args.len() {
+                return Err(MirVerifyError::PhiArgumentMismatch {
+                    function: function_id,
+                    block: true_block.as_u32(),
+                    expected: true_target.params.len(),
+                    got: true_args.len(),
+                    from: block.id.as_u32(),
+                });
+            }
+            if false_target.params.len() != false_args.len() {
+                return Err(MirVerifyError::PhiArgumentMismatch {
+                    function: function_id,
+                    block: false_block.as_u32(),
+                    expected: false_target.params.len(),
+                    got: false_args.len(),
+                    from: block.id.as_u32(),
+                });
+            }
+        }
+        MirTerminator::Return { .. }
+        | MirTerminator::Halt
+        | MirTerminator::Trap { .. }
+        | MirTerminator::Unreachable => {}
+    }
+    Ok(())
+}
+
+fn check_block_target<'a>(
+    function_id: u32,
+    function: &'a MirFunction,
+    block_index: &BTreeMap<MirBlockId, usize>,
+    block: &MirBlock,
+    target: MirBlockId,
+) -> Result<&'a MirBlock, MirVerifyError> {
+    let Some(&index) = block_index.get(&target) else {
+        return Err(MirVerifyError::InvalidBlockRef {
+            function: function_id,
+            block: block.id.as_u32(),
+            target: target.as_u32(),
+        });
+    };
+    function
+        .blocks
+        .get(index)
+        .ok_or(MirVerifyError::InvalidBlockRef {
+            function: function_id,
+            block: block.id.as_u32(),
+            target: target.as_u32(),
+        })
+}
+
+fn constant_must_be_string(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    constant: MirConstantId,
+) -> MirVerifyResult {
+    let Some(value) = module.constants.get(constant.as_usize()) else {
+        return Err(MirVerifyError::InvalidConstantRef {
+            function: function_id,
+            block: block.id.as_u32(),
+            constant: constant.as_u32(),
+            len: module.constants.len(),
+        });
+    };
+    if !matches!(value, MirConstant::String(_)) {
+        return Err(MirVerifyError::InvalidConstantKind {
+            function: function_id,
+            block: block.id.as_u32(),
+            constant: constant.as_u32(),
+            expected: "a string constant",
+        });
+    }
+    Ok(())
+}
+
+fn check_constant_in_range(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    constant: MirConstantId,
+) -> MirVerifyResult {
+    if constant.as_usize() >= module.constants.len() {
+        return Err(MirVerifyError::InvalidConstantRef {
+            function: function_id,
+            block: block.id.as_u32(),
+            constant: constant.as_u32(),
+            len: module.constants.len(),
+        });
+    }
+    Ok(())
+}
+
+fn check_function_in_range(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    func: MirFunctionId,
+) -> MirVerifyResult {
+    if func.as_usize() >= module.functions.len() {
+        return Err(MirVerifyError::InvalidFunctionRef {
+            function: function_id,
+            block: block.id.as_u32(),
+            func: func.as_u32(),
+            len: module.functions.len(),
+        });
+    }
+    Ok(())
+}
+
+fn check_operand_refs(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    operand: &MirOperand,
+) -> MirVerifyResult {
+    match operand {
+        MirOperand::Value(_) => {}
+        MirOperand::Constant(constant) => {
+            check_constant_in_range(module, function_id, block, *constant)?;
+        }
+        MirOperand::Function(func) => {
+            check_function_in_range(module, function_id, block, *func)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_method_target(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    target: &MirMethodTarget,
+) -> MirVerifyResult {
+    match target {
+        MirMethodTarget::Builtin(method) => {
+            if BuiltinMethod::from_usize(*method as usize).is_none() {
+                return Err(MirVerifyError::InvalidBuiltinMethod {
+                    function: function_id,
+                    block: block.id.as_u32(),
+                    method: *method,
+                });
+            }
+        }
+        MirMethodTarget::Host(constant) => {
+            constant_must_be_string(module, function_id, block, *constant)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_terminator_refs(
+    module: &MirModule,
+    function: &MirFunction,
+    function_id: u32,
+    block: &MirBlock,
+) -> MirVerifyResult {
+    match &block.terminator {
+        MirTerminator::Jump { args, .. } => {
+            for arg in args {
+                check_operand_refs(module, function_id, block, arg)?;
+            }
+        }
+        MirTerminator::BrIf {
+            cond,
+            true_args,
+            false_args,
+            ..
+        } => {
+            check_operand_refs(module, function_id, block, cond)?;
+            for arg in true_args {
+                check_operand_refs(module, function_id, block, arg)?;
+            }
+            for arg in false_args {
+                check_operand_refs(module, function_id, block, arg)?;
+            }
+        }
+        MirTerminator::Return { value } => {
+            if let Some(value) = value {
+                check_operand_refs(module, function_id, block, value)?;
+            }
+        }
+        MirTerminator::Trap { message } => {
+            constant_must_be_string(module, function_id, block, *message)?;
+        }
+        MirTerminator::Halt | MirTerminator::Unreachable => {}
+    }
+    let _ = function;
+    Ok(())
+}
+
+fn check_inst_refs(
+    module: &MirModule,
+    function: &MirFunction,
+    function_id: u32,
+    block: &MirBlock,
+    _inst_index: usize,
+    inst: &MirInst,
+) -> MirVerifyResult {
+    let check_operand = |operand: &MirOperand| -> MirVerifyResult {
+        check_operand_refs(module, function_id, block, operand)
+    };
+
+    match &inst.kind {
+        MirInstKind::LoadArg { .. }
+        | MirInstKind::MakeArray { .. }
+        | MirInstKind::MakeMap { .. }
+        | MirInstKind::MakeTable { .. } => {}
+        MirInstKind::LoadConst { constant, .. } => {
+            check_constant_in_range(module, function_id, block, *constant)?;
+        }
+        MirInstKind::LoadEnv { name, .. } => {
+            constant_must_be_string(module, function_id, block, *name)?;
+        }
+        MirInstKind::LoadCapture { .. } => {}
+        MirInstKind::MakeClosure { func, captures, .. } => {
+            check_function_in_range(module, function_id, block, *func)?;
+            for capture in captures {
+                check_operand(capture)?;
+            }
+        }
+        MirInstKind::Move { src, .. } => check_operand(src)?,
+        MirInstKind::Unary { src, .. } => check_operand(src)?,
+        MirInstKind::Binary { lhs, rhs, .. } => {
+            check_operand(lhs)?;
+            check_operand(rhs)?;
+        }
+        MirInstKind::Await { promise, .. } => check_operand(promise)?,
+        MirInstKind::CallDirect { func, args, .. } => {
+            check_function_in_range(module, function_id, block, *func)?;
+            let target = &module.functions[func.as_usize()];
+            if target.signature.param_count != args.len() {
+                return Err(MirVerifyError::CallArgCountMismatch {
+                    function: function_id,
+                    block: block.id.as_u32(),
+                    func: func.as_u32(),
+                    expected: target.signature.param_count,
+                    got: args.len(),
+                });
+            }
+            for arg in args {
+                check_operand(arg)?;
+            }
+        }
+        MirInstKind::CallIndirect { callable, args, .. } => {
+            check_operand(callable)?;
+            for arg in args {
+                check_operand(arg)?;
+            }
+        }
+        MirInstKind::CallNative { func, args, .. } => {
+            check_operand(func)?;
+            for arg in args {
+                check_operand(arg)?;
+            }
+        }
+        MirInstKind::CallMethod {
+            object,
+            target,
+            args,
+            ..
+        } => {
+            check_operand(object)?;
+            check_method_target(module, function_id, block, target)?;
+            for arg in args {
+                check_operand(arg)?;
+            }
+        }
+        MirInstKind::PropertyGet {
+            object, property, ..
+        } => {
+            check_operand(object)?;
+            constant_must_be_string(module, function_id, block, *property)?;
+        }
+        MirInstKind::PropertySet {
+            object,
+            property,
+            value,
+        } => {
+            check_operand(object)?;
+            constant_must_be_string(module, function_id, block, *property)?;
+            check_operand(value)?;
+        }
+        MirInstKind::IndexGet { object, index, .. } => {
+            check_operand(object)?;
+            check_operand(index)?;
+        }
+        MirInstKind::IndexSet {
+            object,
+            index,
+            value,
+        } => {
+            check_operand(object)?;
+            check_operand(index)?;
+            check_operand(value)?;
+        }
+        MirInstKind::ArrayPush { array, value } => {
+            check_operand(array)?;
+            check_operand(value)?;
+        }
+        MirInstKind::MakeSlice { object, range, .. } => {
+            check_operand(object)?;
+            check_operand(range)?;
+        }
+        MirInstKind::MakeStruct { name, .. } => {
+            constant_must_be_string(module, function_id, block, *name)?;
+        }
+        MirInstKind::MakeStructField {
+            object,
+            field,
+            value,
+        } => {
+            check_operand(object)?;
+            constant_must_be_string(module, function_id, block, *field)?;
+            check_operand(value)?;
+        }
+        MirInstKind::MakeEnum { tag, fields, .. } => {
+            constant_must_be_string(module, function_id, block, *tag)?;
+            for field in fields {
+                check_operand(field)?;
+            }
+        }
+        MirInstKind::TypeTag { object, .. } => check_operand(object)?,
+        MirInstKind::EnumField { object, .. } => check_operand(object)?,
+        MirInstKind::MakeRange { begin, end, .. } => {
+            if let Some(begin) = begin {
+                check_operand(begin)?;
+            }
+            if let Some(end) = end {
+                check_operand(end)?;
+            }
+        }
+        MirInstKind::MakeIterator { src, .. } => check_operand(src)?,
+        MirInstKind::IterateNext { iter, .. } => check_operand(iter)?,
+        MirInstKind::Trap { message } => {
+            constant_must_be_string(module, function_id, block, *message)?;
+        }
+    }
+    let _ = function;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::ids::{MirConstantId, MirValueId};
     use super::super::inst::*;
     use super::super::module::{MirBlock, MirConstant, MirFunctionFlags, MirModule, MirSignature};
+    use super::*;
 
     fn value(id: u32) -> MirValueId {
         MirValueId::new(id)
@@ -668,7 +1033,9 @@ mod tests {
                     effects: Effects::PURE,
                     span: None,
                 }],
-                terminator: MirTerminator::Return { value: Some(value(0)) },
+                terminator: MirTerminator::Return {
+                    value: Some(MirOperand::Value(value(0))),
+                },
             }],
             entry: block(0),
             flags: MirFunctionFlags::default(),
@@ -691,7 +1058,9 @@ mod tests {
                 id: block(0),
                 params: vec![],
                 insts: vec![],
-                terminator: MirTerminator::Return { value: Some(value(5)) },
+                terminator: MirTerminator::Return {
+                    value: Some(MirOperand::Value(value(5))),
+                },
             }],
             entry: block(0),
             flags: MirFunctionFlags::default(),
@@ -717,7 +1086,9 @@ mod tests {
                     id: block(0),
                     params: vec![value(0)],
                     insts: vec![],
-                    terminator: MirTerminator::Return { value: Some(value(0)) },
+                    terminator: MirTerminator::Return {
+                        value: Some(MirOperand::Value(value(0))),
+                    },
                 },
                 MirBlock {
                     id: block(1),
@@ -789,7 +1160,9 @@ mod tests {
                     },
                     span: None,
                 }],
-                terminator: MirTerminator::Return { value: Some(value(0)) },
+                terminator: MirTerminator::Return {
+                    value: Some(MirOperand::Value(value(0))),
+                },
             }],
             entry: block(0),
             flags: MirFunctionFlags::default(),
@@ -797,6 +1170,76 @@ mod tests {
         match verify_mir(&module).unwrap_err() {
             MirVerifyError::InvalidEffects { inst_index, .. } => assert_eq!(inst_index, 0),
             other => panic!("expected InvalidEffects, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_dominating_definition_is_rejected() {
+        // entry br_if cond(block param) -> then(def v0) / else(def v1); merge uses v0
+        // v0 只在 then 分支定义，不支配 merge，必须拒绝。
+        let module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 1,
+            },
+            params: vec![value(10)],
+            blocks: vec![
+                MirBlock {
+                    id: block(0),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::BrIf {
+                        cond: MirOperand::Value(value(10)),
+                        true_block: block(1),
+                        false_block: block(2),
+                        true_args: vec![],
+                        false_args: vec![],
+                    },
+                },
+                MirBlock {
+                    id: block(1),
+                    params: vec![],
+                    insts: vec![MirInst {
+                        kind: MirInstKind::Move {
+                            dst: value(0),
+                            src: MirOperand::Constant(MirConstantId::new(0)),
+                        },
+                        effects: Effects::PURE,
+                        span: None,
+                    }],
+                    terminator: MirTerminator::Jump {
+                        target: block(3),
+                        args: vec![],
+                    },
+                },
+                MirBlock {
+                    id: block(2),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Jump {
+                        target: block(3),
+                        args: vec![],
+                    },
+                },
+                MirBlock {
+                    id: block(3),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Return {
+                        value: Some(MirOperand::Value(value(0))),
+                    },
+                },
+            ],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        let mut module = module;
+        module.constants.push(MirConstant::Int(1));
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::UndefinedValue { value, .. } => assert_eq!(value, 0),
+            other => panic!("expected UndefinedValue, got {other:?}"),
         }
     }
 }

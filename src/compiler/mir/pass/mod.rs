@@ -35,6 +35,7 @@ impl PassResult {
 /// 单函数优化 pass 的 trait。
 pub trait MirPass {
     /// pass 名称，用于日志与调试。
+    #[allow(dead_code)]
     fn name(&self) -> &'static str;
 
     /// 对单个函数执行优化。返回是否做了修改。
@@ -73,11 +74,13 @@ impl PassManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_max_fixed_point_iterations(mut self, n: usize) -> Self {
         self.max_fixed_point_iterations = n;
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_verify_after_each(mut self, enable: bool) -> Self {
         self.verify_after_each = enable;
         self
@@ -91,7 +94,10 @@ impl PassManager {
     ///
     /// 对固定点 pass（DCE/CFG simplify 等），在内部实现反复迭代直到不再
     /// 变化或达到最大次数。这里按函数逐一处理，保证确定性。
-    pub fn run(&mut self, module: &mut MirModule) -> PassResult {
+    pub fn run(
+        &mut self,
+        module: &mut MirModule,
+    ) -> Result<PassResult, super::verify::MirVerifyError> {
         let mut overall = PassResult::Unchanged;
 
         for pass in self.passes.iter_mut() {
@@ -109,13 +115,7 @@ impl PassManager {
                 }
 
                 if self.verify_after_each {
-                    if let Err(e) = super::verify::verify_mir(module) {
-                        panic!(
-                            "MIR verifier failed after pass {} on function {}: {e}",
-                            pass.name(),
-                            module.functions[i].id
-                        );
-                    }
+                    super::verify::verify_mir(module)?;
                 }
             }
 
@@ -126,12 +126,7 @@ impl PassManager {
             }
 
             if self.verify_after_each && module_result.changed() {
-                if let Err(e) = super::verify::verify_mir(module) {
-                    panic!(
-                        "MIR verifier failed after module pass {}: {e}",
-                        pass.name()
-                    );
-                }
+                super::verify::verify_mir(module)?;
             }
 
             if pass_changed.changed() {
@@ -139,23 +134,26 @@ impl PassManager {
             }
         }
 
-        overall
+        Ok(overall)
     }
 
     /// 以固定点方式运行全部 pass：重复直到没有任何 pass 做出修改，
     /// 或达到最大迭代次数。
-    pub fn run_to_fixed_point(&mut self, module: &mut MirModule) -> PassResult {
+    pub fn run_to_fixed_point(
+        &mut self,
+        module: &mut MirModule,
+    ) -> Result<PassResult, super::verify::MirVerifyError> {
         let mut overall = PassResult::Unchanged;
 
         for _ in 0..self.max_fixed_point_iterations {
-            let round = self.run(module);
+            let round = self.run(module)?;
             if !round.changed() {
                 break;
             }
             overall = PassResult::Changed;
         }
 
-        overall
+        Ok(overall)
     }
 }
 
@@ -176,12 +174,17 @@ pub fn build_default_pipeline() -> PassManager {
     pm
 }
 
+/// 对 MIR 模块运行默认优化管线并迭代到固定点。
+pub fn optimize_mir(module: &mut MirModule) -> Result<PassResult, super::verify::MirVerifyError> {
+    build_default_pipeline().run_to_fixed_point(module)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::ids::*;
     use super::super::inst::*;
     use super::super::module::*;
+    use super::*;
 
     fn value(id: u32) -> MirValueId {
         MirValueId::new(id)
@@ -225,7 +228,9 @@ mod tests {
                     effects: Effects::PURE,
                     span: None,
                 }],
-                terminator: MirTerminator::Return { value: Some(value(0)) },
+                terminator: MirTerminator::Return {
+                    value: Some(MirOperand::Value(value(0))),
+                },
             }],
             entry: block(0),
             flags: MirFunctionFlags::default(),
@@ -233,7 +238,7 @@ mod tests {
         module.constants.push(MirConstant::Int(42));
 
         let mut pm = build_default_pipeline();
-        let result = pm.run(&mut module);
+        let result = pm.run(&mut module).unwrap();
         assert!(!result.changed());
     }
 }

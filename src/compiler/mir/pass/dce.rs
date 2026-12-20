@@ -2,20 +2,17 @@
 //!
 //! 规则（见 `docs/MIR-REFACTOR-DESIGN.md` 第 6.2 节）：
 //! - 删除无副作用且结果未被使用的值指令；
-//! - 判定依据 `Effects`：`is_pure && !may_throw && !may_gc && !may_suspend` 且 dst 无用户；
+//! - 判定依据 `Effects`：`is_pure && !may_throw && !may_gc && !may_suspend` 且所有 defs 无用户；
 //! - 保留 terminator、分支条件依赖、trap/guard、函数入口/block params 所需值；
-//! - DCE 是固定点 pass：单次运行只做一轮删除，由 PassManager 的
-//!   `run_to_fixed_point` 负责反复迭代直到不再变化；
-//! - 保持值 id 的确定性（不重编号，可保留空洞）。
+//! - 在单次 `run_fn` 内迭代到固定点（有界），保持确定性；
+//! - 保持值 id 不变（不重编号）。
 
 use std::collections::BTreeSet;
 
 use super::MirPass;
 use super::PassResult;
 use crate::compiler::mir::ids::*;
-use crate::compiler::mir::inst::{
-    mir_inst_dst, mir_inst_uses, mir_terminator_uses, MirInst, MirInstKind, MirTerminator,
-};
+use crate::compiler::mir::inst::{MirInst, mir_inst_defs, mir_inst_uses, mir_terminator_uses};
 use crate::compiler::mir::module::*;
 
 pub struct Dce;
@@ -43,68 +40,59 @@ impl MirPass for Dce {
         func: &mut MirFunction,
         _constants: &mut Vec<MirConstant>,
     ) -> PassResult {
-        // 第一步：收集所有被使用的值（作为“活跃”集合）。
-        let mut used: BTreeSet<MirValueId> = BTreeSet::new();
+        let mut changed = PassResult::Unchanged;
+        // 有界固定点；每轮重新收集使用集合，避免删除链式无用定义遗漏。
+        let max_rounds = func.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 1;
+        for _ in 0..max_rounds {
+            let mut used: BTreeSet<MirValueId> = BTreeSet::new();
 
-        // 函数参数与块参数：由调用方/前驱块提供，视为已使用，不可删除。
-        for p in &func.params {
-            used.insert(*p);
-        }
-        for block in &func.blocks {
-            for p in &block.params {
+            for p in &func.params {
                 used.insert(*p);
             }
-        }
-
-        // 所有非终止指令的操作数。
-        for block in &func.blocks {
-            for inst in &block.insts {
-                for u in mir_inst_uses(inst) {
-                    used.insert(u);
+            for block in &func.blocks {
+                for p in &block.params {
+                    used.insert(*p);
                 }
-            }
-        }
-
-        // 终结符使用的值。
-        for block in &func.blocks {
-            mir_terminator_uses(&block.terminator, &mut used);
-        }
-
-        // 第二步：删除符合条件的无用指令。
-        let mut changed = PassResult::Unchanged;
-        for block in func.blocks.iter_mut() {
-            let mut kept = Vec::with_capacity(block.insts.len());
-            for inst in block.insts.drain(..) {
-                let dst = mir_inst_dst(&inst);
-                let deletable = match &dst {
-                    Some(d) => {
-                        !used.contains(d)
-                            && inst.effects.is_pure
-                            && !inst.effects.may_throw
-                            && !inst.effects.may_gc
-                            && !inst.effects.may_suspend
+                for inst in &block.insts {
+                    for u in mir_inst_uses(inst) {
+                        used.insert(u);
                     }
-                    None => false,
-                };
-                if deletable {
-                    changed = PassResult::Changed;
-                } else {
-                    kept.push(inst);
                 }
+                mir_terminator_uses(&block.terminator, &mut used);
             }
-            block.insts = kept;
-        }
 
+            let mut round_changed = false;
+            for block in func.blocks.iter_mut() {
+                let mut kept: Vec<MirInst> = Vec::with_capacity(block.insts.len());
+                for inst in block.insts.drain(..) {
+                    let defs = mir_inst_defs(&inst);
+                    let removable = !defs.is_empty()
+                        && defs.iter().all(|d| !used.contains(d))
+                        && inst.effects.is_pure
+                        && !inst.effects.may_throw
+                        && !inst.effects.may_gc
+                        && !inst.effects.may_suspend;
+                    if removable {
+                        round_changed = true;
+                        changed = PassResult::Changed;
+                    } else {
+                        kept.push(inst);
+                    }
+                }
+                block.insts = kept;
+            }
+            if !round_changed {
+                break;
+            }
+        }
         changed
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use super::super::super::ids::*;
     use super::super::super::inst::*;
-    use super::super::super::module::*;
+    use super::*;
 
     fn value(id: u32) -> MirValueId {
         MirValueId::new(id)
@@ -133,13 +121,18 @@ mod tests {
         }
     }
 
+    fn ret_value(v: MirValueId) -> MirTerminator {
+        MirTerminator::Return {
+            value: Some(MirOperand::Value(v)),
+        }
+    }
+
     #[test]
     fn dce_removes_unused_pure_instruction() {
         let block = MirBlock {
             id: block(0),
             params: vec![],
             insts: vec![
-                // value(1) = load_const 42，被后续指令使用，保留
                 MirInst {
                     kind: MirInstKind::LoadConst {
                         dst: value(1),
@@ -148,7 +141,6 @@ mod tests {
                     effects: Effects::PURE,
                     span: None,
                 },
-                // value(2) = load_const 7，未被任何人使用，且 pure，应被删除
                 MirInst {
                     kind: MirInstKind::LoadConst {
                         dst: value(2),
@@ -157,31 +149,30 @@ mod tests {
                     effects: Effects::PURE,
                     span: None,
                 },
-                // value(0) = add value(1), value(1)，使用 value(1)，保留
                 MirInst {
                     kind: MirInstKind::Binary {
                         op: MirBinaryOp::Add,
                         dst: value(0),
-                        lhs: value(1),
-                        rhs: value(1),
+                        lhs: MirOperand::Value(value(1)),
+                        rhs: MirOperand::Value(value(1)),
                     },
                     effects: Effects::PURE,
                     span: None,
                 },
             ],
-            terminator: MirTerminator::Return { value: Some(value(0)) },
+            terminator: ret_value(value(0)),
         };
 
         let mut module = MirModule::new();
         module.constants.push(MirConstant::Int(42));
         module.constants.push(MirConstant::Int(7));
-        module.functions.push(make_function_with_blocks(vec![block]));
+        module
+            .functions
+            .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
         let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);
         assert!(result.changed());
-
-        // 应该只剩下 2 条指令（LoadConst value(1) 和 Binary value(0)）
         assert_eq!(module.functions[0].blocks[0].insts.len(), 2);
         match &module.functions[0].blocks[0].insts[0].kind {
             MirInstKind::LoadConst { dst, .. } => assert_eq!(*dst, value(1)),
@@ -191,7 +182,6 @@ mod tests {
 
     #[test]
     fn dce_keeps_side_effecting_instruction() {
-        // make_array 是 GC 操作，即使结果未使用也不应删除
         let block = MirBlock {
             id: block(0),
             params: vec![],
@@ -200,11 +190,13 @@ mod tests {
                 effects: Effects::GC,
                 span: None,
             }],
-            terminator: MirTerminator::Return { value: Some(value(0)) },
+            terminator: ret_value(value(0)),
         };
 
         let mut module = MirModule::new();
-        module.functions.push(make_function_with_blocks(vec![block]));
+        module
+            .functions
+            .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
         let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);
@@ -214,7 +206,6 @@ mod tests {
 
     #[test]
     fn dce_keeps_instruction_used_by_terminator() {
-        // value(0) 被 Return 使用，不应删除
         let block = MirBlock {
             id: block(0),
             params: vec![],
@@ -226,12 +217,14 @@ mod tests {
                 effects: Effects::PURE,
                 span: None,
             }],
-            terminator: MirTerminator::Return { value: Some(value(0)) },
+            terminator: ret_value(value(0)),
         };
 
         let mut module = MirModule::new();
         module.constants.push(MirConstant::Int(42));
-        module.functions.push(make_function_with_blocks(vec![block]));
+        module
+            .functions
+            .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
         let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);

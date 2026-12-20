@@ -158,10 +158,13 @@ impl<'a> ASTLower<'a> {
 
         let dst = self.builder.alloc();
 
-        if let Some(value) = value {
-            let value = self.lower_expression(value);
-            self.builder.assign(dst, value);
-        }
+        let value = match value {
+            Some(value) => self.lower_expression(value),
+            // 未初始化变量（`let x;` / `let x: int;`）取 null；显式定义
+            // 使 SSA/MIR 中所有使用都有支配定义。
+            None => Value::Primitive(Primitive::Null),
+        };
+        self.builder.assign(dst, value);
 
         self.symbols.insert(&name, Variable::new(dst));
     }
