@@ -6,7 +6,7 @@
 //! - 移除 `Object` trait 与 `Any` downcast
 //! - 为后续 `NativeSpec` 零名字分派预留结构
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
     RuntimeError, Value,
@@ -257,6 +257,34 @@ impl ArrayObject {
 
     pub fn into_iter(self) -> impl Iterator<Item = Value> {
         self.elements.into_iter()
+    }
+
+    /// 切片视图（供内建方法使用）。
+    pub fn as_slice(&self) -> &[Value] {
+        &self.elements
+    }
+
+    /// 可变切片视图（供内建方法使用）。
+    pub fn as_mut_slice(&mut self) -> &mut [Value] {
+        &mut self.elements
+    }
+
+    /// 原地反转。
+    pub fn reverse(&mut self) {
+        self.elements.reverse();
+    }
+
+    /// 按比较函数原地排序。
+    pub fn sort_by<F>(&mut self, compare: F)
+    where
+        F: FnMut(&Value, &Value) -> Ordering,
+    {
+        self.elements.sort_by(compare);
+    }
+
+    /// 在指定索引处插入元素。
+    pub fn insert(&mut self, index: usize, value: Value) {
+        self.elements.insert(index, value);
     }
 }
 

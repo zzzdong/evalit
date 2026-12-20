@@ -12,7 +12,11 @@
 //!
 //! 一个 id 可以对应多个接收者类型（例如 `len` 对数组 / map / 字符串都存在）：
 //! 这种情况下 spec 内部按**接收者类型**分派，而不是按方法名分派。
+//!
+//! 新增方法参考 Rust 标准库与现代脚本语言：字符串的 `char_at`/`repeat`/`slice`,
+//! 数组的 `map`/`filter`/`reduce`/`sort`, 数字的 `to_fixed`/`is_integer` 等。
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::{
@@ -21,7 +25,7 @@ use crate::{
     runtime::{VM, Value, object::Object},
 };
 
-use super::native::{NativeCall, NativeSpec};
+use super::{stdlib::expect_exact, native::{NativeCall, NativeSpec}};
 
 /// 内建方法 id。
 ///
@@ -47,6 +51,49 @@ pub enum BuiltinMethod {
     TrimStart,
     TrimEnd,
     Chars,
+    // ---- 新增：字符串方法 ----
+    CharAt,
+    CharCodeAt,
+    PadStart,
+    PadEnd,
+    Slice,
+    Substring,
+    IndexOf,
+    LastIndexOf,
+    Includes,
+    ReplaceAll,
+    ToString,
+    // ---- 新增：数组方法 ----
+    Join,
+    Concat,
+    Find,
+    FindIndex,
+    Filter,
+    Map,
+    ForEach,
+    Reverse,
+    Sort,
+    Shift,
+    Unshift,
+    Splice,
+    Fill,
+    Every,
+    Some,
+    Reduce,
+    Entries,
+    Keys,
+    Values,
+    // ---- 新增：数字方法 ----
+    ToFixed,
+    ToExponential,
+    ToPrecision,
+    IsInteger,
+    IsFinite,
+    IsNan,
+    IsSafeInteger,
+    Sign,
+    // ---- 新增：映射/表方法 ----
+    Merge,
 }
 
 impl BuiltinMethod {
@@ -169,6 +216,205 @@ pub static BUILTIN_METHODS: &[BuiltinMethodEntry] = &[
         method: BuiltinMethod::Chars,
         name: "chars",
         spec: &SPEC_CHARS,
+    },
+    // ---- 新增：字符串方法 ----
+    BuiltinMethodEntry {
+        method: BuiltinMethod::CharAt,
+        name: "char_at",
+        spec: &SPEC_CHAR_AT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::CharCodeAt,
+        name: "char_code_at",
+        spec: &SPEC_CHAR_CODE_AT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::PadStart,
+        name: "pad_start",
+        spec: &SPEC_PAD_START,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::PadEnd,
+        name: "pad_end",
+        spec: &SPEC_PAD_END,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Slice,
+        name: "slice",
+        spec: &SPEC_SLICE,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Substring,
+        name: "substring",
+        spec: &SPEC_SUBSTRING,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::IndexOf,
+        name: "index_of",
+        spec: &SPEC_INDEX_OF,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::LastIndexOf,
+        name: "last_index_of",
+        spec: &SPEC_LAST_INDEX_OF,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Includes,
+        name: "includes",
+        spec: &SPEC_INCLUDES,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ReplaceAll,
+        name: "replace_all",
+        spec: &SPEC_REPLACE_ALL,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ToString,
+        name: "to_string",
+        spec: &SPEC_TO_STRING_METHOD,
+    },
+    // ---- 新增：数组方法 ----
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Join,
+        name: "join",
+        spec: &SPEC_JOIN,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Concat,
+        name: "concat",
+        spec: &SPEC_CONCAT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Find,
+        name: "find",
+        spec: &SPEC_FIND,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::FindIndex,
+        name: "find_index",
+        spec: &SPEC_FIND_INDEX,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Filter,
+        name: "filter",
+        spec: &SPEC_FILTER,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Map,
+        name: "map",
+        spec: &SPEC_MAP,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ForEach,
+        name: "for_each",
+        spec: &SPEC_FOR_EACH,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Reverse,
+        name: "reverse",
+        spec: &SPEC_REVERSE,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Sort,
+        name: "sort",
+        spec: &SPEC_SORT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Shift,
+        name: "shift",
+        spec: &SPEC_SHIFT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Unshift,
+        name: "unshift",
+        spec: &SPEC_UNSHIFT,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Splice,
+        name: "splice",
+        spec: &SPEC_SPLICE,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Fill,
+        name: "fill",
+        spec: &SPEC_FILL,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Every,
+        name: "every",
+        spec: &SPEC_EVERY,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Some,
+        name: "some",
+        spec: &SPEC_SOME,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Reduce,
+        name: "reduce",
+        spec: &SPEC_REDUCE,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Entries,
+        name: "entries",
+        spec: &SPEC_ENTRIES,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Keys,
+        name: "keys",
+        spec: &SPEC_KEYS,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Values,
+        name: "values",
+        spec: &SPEC_VALUES,
+    },
+    // ---- 新增：数字方法 ----
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ToFixed,
+        name: "to_fixed",
+        spec: &SPEC_TO_FIXED,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ToExponential,
+        name: "to_exponential",
+        spec: &SPEC_TO_EXPONENTIAL,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::ToPrecision,
+        name: "to_precision",
+        spec: &SPEC_TO_PRECISION,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::IsInteger,
+        name: "is_integer",
+        spec: &SPEC_IS_INTEGER,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::IsFinite,
+        name: "is_finite",
+        spec: &SPEC_IS_FINITE,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::IsNan,
+        name: "is_nan",
+        spec: &SPEC_IS_NAN,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::IsSafeInteger,
+        name: "is_safe_integer",
+        spec: &SPEC_IS_SAFE_INTEGER,
+    },
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Sign,
+        name: "sign",
+        spec: &SPEC_SIGN,
+    },
+    // ---- 新增：映射/表方法 ----
+    BuiltinMethodEntry {
+        method: BuiltinMethod::Merge,
+        name: "merge",
+        spec: &SPEC_MERGE,
     },
 ];
 
@@ -680,6 +926,1297 @@ fn call_chars(
     .ok_or_else(|| wrong_receiver(type_name, "chars"))
 }
 
+// ===========================================================================
+// 新增方法实现（参考 Rust 标准库）
+// ===========================================================================
+
+// ---- 字符串方法 ----
+
+fn call_char_at(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_CHAR_AT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let idx = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    string_text(&receiver, |text| {
+        let chars: Vec<char> = text.chars().collect();
+        if idx >= 0 && (idx as usize) < chars.len() {
+            Value::Char(chars[idx as usize])
+        } else {
+            Value::Null
+        }
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "char_at"))
+}
+
+fn call_char_code_at(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_CHAR_CODE_AT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let idx = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    string_text(&receiver, |text| {
+        let chars: Vec<char> = text.chars().collect();
+        if idx >= 0 && (idx as usize) < chars.len() {
+            Value::Int(chars[idx as usize] as i64)
+        } else {
+            Value::Null
+        }
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "char_code_at"))
+}
+
+fn call_pad_start(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_PAD_START;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let target_len = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let pad = args.get(1)
+        .and_then(|v| v.as_string())
+        .map(|s| s.as_ref().to_string())
+        .unwrap_or_else(|| " ".to_string());
+    string_text(&receiver, |text| {
+        let mut result = text.to_string();
+        while result.len() < target_len as usize {
+            result.insert_str(0, &pad);
+            if result.len() > target_len as usize {
+                result.truncate(target_len as usize);
+            }
+        }
+        Value::String(Arc::from(result))
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "pad_start"))
+}
+
+fn call_pad_end(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_PAD_END;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let target_len = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let pad = args.get(1)
+        .and_then(|v| v.as_string())
+        .map(|s| s.as_ref().to_string())
+        .unwrap_or_else(|| " ".to_string());
+    string_text(&receiver, |text| {
+        let mut result = text.to_string();
+        while result.len() < target_len as usize {
+            result.push_str(&pad);
+            if result.len() > target_len as usize {
+                result.truncate(target_len as usize);
+            }
+        }
+        Value::String(Arc::from(result))
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "pad_end"))
+}
+
+fn call_slice(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_SLICE;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let begin = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let end = args.get(1).and_then(|v| v.as_int());
+
+    // 字符串 slice
+    if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len() as i64;
+        let start = if begin < 0 { (len + begin).max(0) } else { begin.min(len) } as usize;
+        let end_idx = match end {
+            Some(e) => {
+                let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                e as usize
+            }
+            None => chars.len(),
+        };
+        if start >= end_idx {
+            return Ok(Value::String(Arc::from("")));
+        }
+        let sliced: String = chars[start..end_idx].iter().collect();
+        return Ok(Value::String(Arc::from(sliced)));
+    }
+
+    // 数组 slice
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let len = arr.len() as i64;
+                    let start = if begin < 0 { (len + begin).max(0) } else { begin.min(len) } as usize;
+                    let end_idx = match end {
+                        Some(e) => {
+                            let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                            e as usize
+                        }
+                        None => len as usize,
+                    };
+                    let mut items = Vec::new();
+                    if start < end_idx {
+                        for i in start..end_idx {
+                            items.push(arr.as_slice().get(i).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                    Ok(vm.new_array(items))
+                }
+                _ => Err(wrong_receiver(type_name, "Array or String")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array or String")),
+    }
+}
+
+fn call_substring(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_SUBSTRING;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let begin = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let end = args.get(1).and_then(|v| v.as_int());
+
+    string_text(&receiver, |text| {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len() as i64;
+        let mut start = if begin < 0 { 0 } else { begin.min(len) };
+        let mut end_idx = match end {
+            Some(e) => if e < 0 { 0 } else { e.min(len) },
+            None => len,
+        };
+        if start > end_idx {
+            std::mem::swap(&mut start, &mut end_idx);
+        }
+        let sliced: String = chars[start as usize..end_idx as usize].iter().collect();
+        Value::String(Arc::from(sliced))
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "substring"))
+}
+
+fn call_index_of(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_INDEX_OF;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let search = args[0]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
+    let from = args.get(1).and_then(|v| v.as_int()).unwrap_or(0);
+
+    // 字符串 index_of
+    if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let chars: Vec<char> = text.chars().collect();
+        let search_chars: Vec<char> = search.as_ref().chars().collect();
+        let from_idx = from.max(0) as usize;
+        if from_idx >= chars.len() {
+            return Ok(Value::Int(-1));
+        }
+        for i in from_idx..chars.len() {
+            if i + search_chars.len() <= chars.len() && chars[i..i + search_chars.len()] == search_chars[..] {
+                return Ok(Value::Int(i as i64));
+            }
+        }
+        return Ok(Value::Int(-1));
+    }
+
+    // 数组 index_of（按字符串元素匹配）
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let from_idx = from.max(0) as usize;
+                    if from_idx >= arr.len() {
+                        return Ok(Value::Int(-1));
+                    }
+                    for i in from_idx..arr.len() {
+                        if arr.as_slice()[i] == Value::String(Arc::from(search.as_ref())) {
+                            return Ok(Value::Int(i as i64));
+                        }
+                    }
+                    Ok(Value::Int(-1))
+                }
+                _ => Err(wrong_receiver(type_name, "Array or String")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array or String")),
+    }
+}
+
+fn call_last_index_of(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_LAST_INDEX_OF;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let search = args[0]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
+    let from = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+
+    // 字符串 last_index_of
+    if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let chars: Vec<char> = text.chars().collect();
+        let search_chars: Vec<char> = search.as_ref().chars().collect();
+        let len = chars.len();
+        let mut from_idx = if from < 0 { len as i64 + from } else { from };
+        from_idx = from_idx.min(len as i64 - 1).max(0);
+        for i in (0..=from_idx as usize).rev() {
+            if i + search_chars.len() <= len && chars[i..i + search_chars.len()] == search_chars[..] {
+                return Ok(Value::Int(i as i64));
+            }
+        }
+        return Ok(Value::Int(-1));
+    }
+
+    // 数组 last_index_of
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let len = arr.len();
+                    let mut from_idx = if from < 0 { len as i64 + from } else { from };
+                    from_idx = from_idx.min(len as i64 - 1).max(0);
+                    for i in (0..=from_idx as usize).rev() {
+                        if arr.as_slice()[i] == Value::String(Arc::from(search.as_ref())) {
+                            return Ok(Value::Int(i as i64));
+                        }
+                    }
+                    Ok(Value::Int(-1))
+                }
+                _ => Err(wrong_receiver(type_name, "Array or String")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array or String")),
+    }
+}
+
+fn call_includes(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_INCLUDES;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let search = args[0]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
+
+    // 字符串 includes
+    if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        return Ok(Value::Bool(text.contains(search.as_ref())));
+    }
+
+    // 数组 includes（按字符串元素匹配）
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    for elem in arr.as_slice() {
+                        if elem == &Value::String(Arc::from(search.as_ref())) {
+                            return Ok(Value::Bool(true));
+                        }
+                    }
+                    Ok(Value::Bool(false))
+                }
+                _ => Err(wrong_receiver(type_name, "Array or String")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array or String")),
+    }
+}
+
+fn call_replace_all(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_REPLACE_ALL;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let old = args[0]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
+    let new = args[1]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(1, &args[1]))?;
+    string_text(&receiver, |text| {
+        Value::String(Arc::from(text.replace(old.as_ref(), new.as_ref())))
+    })
+    .ok_or_else(|| wrong_receiver(type_name, "replace_all"))
+}
+
+fn call_to_string_method(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_TO_STRING_METHOD;
+    check_arity(spec, args)?;
+    match &receiver {
+        Value::String(_) => Ok(receiver.clone()),
+        Value::Char(c) => Ok(Value::String(Arc::from(c.to_string()))),
+        Value::Null => Ok(Value::String(Arc::from("null"))),
+        Value::Bool(b) => Ok(Value::String(Arc::from(b.to_string()))),
+        Value::Int(i) => Ok(Value::String(Arc::from(i.to_string()))),
+        Value::Float(f) => Ok(Value::String(Arc::from(f.to_string()))),
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::String(text) => Ok(Value::String(Arc::from(text.as_str()))),
+                Object::Function(_) | Object::NativeFunction(_) => {
+                    Ok(Value::String(Arc::from("<function>")))
+                }
+                other => Ok(Value::String(Arc::from(format!("{other}")))),
+            }
+        }
+        Value::Promise(id) => Ok(Value::String(Arc::from(id.to_string()))),
+    }
+}
+
+// ---- 数组方法 ----
+
+fn call_join(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_JOIN;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let sep = args.get(0)
+        .and_then(|v| v.as_string())
+        .map(|s| s.as_ref().to_string())
+        .unwrap_or_else(|| ",".to_string());
+
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let parts: Vec<String> = arr.as_slice().iter().map(|v| {
+                        match v {
+                            Value::String(s) => s.as_ref().to_string(),
+                            Value::Null => "null".to_string(),
+                            Value::Bool(b) => b.to_string(),
+                            Value::Int(i) => i.to_string(),
+                            Value::Float(f) => f.to_string(),
+                            Value::Char(c) => c.to_string(),
+                            Value::Object(_) => format!("{v}"),
+                            Value::Promise(id) => format!("<{id}>"),
+                        }
+                    }).collect();
+                    Ok(Value::String(Arc::from(parts.join(sep.as_str()))))
+                }
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_concat(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_CONCAT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    let mut items: Vec<Value> = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    for arg in args {
+        match arg {
+            Value::Object(gc) => {
+                let obj = gc.borrow();
+                match &*obj {
+                    Object::Array(arr) => items.extend_from_slice(arr.as_slice()),
+                    _ => items.push(arg.clone()),
+                }
+            }
+            _ => items.push(arg.clone()),
+        }
+    }
+
+    let result = vm.new_array(items);
+    Ok(result)
+}
+
+fn call_find(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_FIND;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 钉为 GC 根，避免 vm.call_value 触发 GC 时回收
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate() {
+        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if result.is_truthy() {
+            return Ok(elem.clone());
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn call_find_index(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_FIND_INDEX;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate() {
+        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if result.is_truthy() {
+            return Ok(Value::Int(i as i64));
+        }
+    }
+    Ok(Value::Int(-1))
+}
+
+fn call_filter(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_FILTER;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 和结果数组钉为 GC 根，避免 vm.call_value 触发 GC 时回收
+    let _receiver_root = vm.root(&receiver);
+    let result = vm.new_array(Vec::new());
+    let _result_root = vm.root(&result);
+
+    // 先确定哪些元素保留（在可变借用之外调用 vm.call_value，避免与 GC 追踪冲突）
+    let mut keep_indices = Vec::new();
+    for (i, elem) in elements.iter().enumerate() {
+        let r = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if r.is_truthy() {
+            keep_indices.push(i);
+        }
+    }
+
+    // 填充结果数组（此时不再调用 vm.call_value，可安全独占借用）
+    let result_obj = result.as_object().unwrap();
+    let mut borrowed = result_obj.borrow_mut();
+    if let Object::Array(arr) = &mut *borrowed {
+        for &i in &keep_indices {
+            arr.push(elements[i].clone());
+        }
+    }
+    drop(borrowed);
+    Ok(result)
+}
+
+fn call_map(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_MAP;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 和结果数组钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    let result = vm.new_array(Vec::new());
+    let _result_root = vm.root(&result);
+
+    // 先计算映射结果（在可变借用之外调用 vm.call_value）
+    let mut mapped = Vec::new();
+    for (i, elem) in elements.iter().enumerate() {
+        let r = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        mapped.push(r);
+    }
+
+    // 填充结果数组
+    let result_obj = result.as_object().unwrap();
+    let mut borrowed = result_obj.borrow_mut();
+    if let Object::Array(arr) = &mut *borrowed {
+        for v in mapped {
+            arr.push(v);
+        }
+    }
+    drop(borrowed);
+    Ok(result)
+}
+
+fn call_for_each(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_FOR_EACH;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate() {
+        vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+    }
+    Ok(Value::Null)
+}
+
+fn call_reverse(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_REVERSE;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Array(arr) => {
+                    arr.reverse();
+                    Ok(Value::Null)
+                }
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_sort(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_SORT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Array(arr) => {
+                    arr.sort_by(|a, b| value_cmp(a, b));
+                    Ok(Value::Null)
+                }
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+/// 简单的值比较，用于 sort。
+fn value_cmp(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y).unwrap_or(Ordering::Less),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Greater),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::String(x), Value::String(y)) => x.as_ref().cmp(y.as_ref()),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Null, Value::Null) => Ordering::Equal,
+        _ => Ordering::Equal,
+    }
+}
+
+fn call_shift(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_SHIFT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Array(arr) => Ok(arr.remove(0).unwrap_or(Value::Null)),
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_unshift(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_UNSHIFT;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Array(arr) => {
+                    for arg in args.iter().rev() {
+                        arr.insert(0, arg.clone());
+                    }
+                    Ok(Value::Int(arr.len() as i64))
+                }
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_splice(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    // start 是必需的，delete_count 和 items 是可选的
+    if args.is_empty() {
+        return Err(RuntimeError::invalid_argument_count(1, 0));
+    }
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let removed = {
+                let mut obj = gc.borrow_mut();
+                match &mut *obj {
+                    Object::Array(arr) => {
+                        let start = args[0]
+                            .as_int()
+                            .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+                        let len = arr.len() as i64;
+                        let start_idx = if start < 0 { (len + start).max(0) } else { start.min(len) } as usize;
+
+                        let delete_count = args.get(1).and_then(|v| v.as_int()).unwrap_or(len - start_idx as i64);
+                        let mut delete_count = if delete_count < 0 { 0 } else { delete_count as usize };
+                        if start_idx + delete_count > arr.len() {
+                            delete_count = arr.len() - start_idx;
+                        }
+
+                        // 移除并收集被删除的元素
+                        let mut removed = Vec::new();
+                        for _ in 0..delete_count {
+                            if start_idx < arr.len() {
+                                removed.push(arr.remove(start_idx).unwrap_or(Value::Null));
+                            }
+                        }
+
+                        // 插入新元素
+                        for (i, arg) in args.iter().enumerate().skip(2) {
+                            arr.insert(start_idx + i - 2, arg.clone());
+                        }
+
+                        removed
+                    }
+                    _ => return Err(wrong_receiver(type_name, "Array")),
+                }
+            };
+            Ok(vm.new_array(removed))
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_fill(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_FILL;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let value = args[0].clone();
+    let start = args.get(1).and_then(|v| v.as_int()).unwrap_or(0);
+    let end = args.get(2).and_then(|v| v.as_int());
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Array(arr) => {
+                    let len = arr.len() as i64;
+                    let start_idx = if start < 0 { (len + start).max(0) } else { start.min(len) } as usize;
+                    let end_idx = match end {
+                        Some(e) => {
+                            let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                            e as usize
+                        }
+                        None => len as usize,
+                    };
+                    let slice = arr.as_mut_slice();
+                    for i in start_idx..end_idx {
+                        if i < slice.len() {
+                            slice[i] = value.clone();
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Array")),
+    }
+}
+
+fn call_every(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_EVERY;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    if elements.is_empty() {
+        return Ok(Value::Bool(true));
+    }
+
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate() {
+        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if !result.is_truthy() {
+            return Ok(Value::Bool(false));
+        }
+    }
+    Ok(Value::Bool(true))
+}
+
+fn call_some(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_SOME;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let predicate = args.first().cloned().ok_or_else(|| {
+        RuntimeError::invalid_argument_count(1, 0)
+    })?;
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate() {
+        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if result.is_truthy() {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+fn call_reduce(
+    vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    if args.is_empty() {
+        return Err(RuntimeError::invalid_argument_count(1, 0));
+    }
+    let type_name = receiver_type(&receiver);
+    let predicate = args[0].clone();
+    let initial = args.get(1).cloned();
+
+    let elements = match &receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => arr.as_slice().to_vec(),
+                _ => return Err(wrong_receiver(type_name, "Array")),
+            }
+        }
+        _ => return Err(wrong_receiver(type_name, "Array")),
+    };
+
+    let mut acc = initial.clone().unwrap_or(Value::Null);
+    let mut start_idx = 0;
+    if initial.is_none() && !elements.is_empty() {
+        acc = elements[0].clone();
+        start_idx = 1;
+    }
+
+    // 将 receiver 钉为 GC 根
+    let _receiver_root = vm.root(&receiver);
+    for (i, elem) in elements.iter().enumerate().skip(start_idx) {
+        acc = vm.call_value(predicate.clone(), &[acc, elem.clone(), Value::Int(i as i64)])?;
+    }
+    Ok(acc)
+}
+
+fn call_entries(
+    vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_ENTRIES;
+    check_arity(spec, _args)?;
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let entries: Vec<Value> = arr.as_slice().iter().enumerate()
+                        .map(|(i, v)| vm.new_array(vec![Value::Int(i as i64), v.clone()]))
+                        .collect();
+                    Ok(vm.new_array(entries))
+                }
+                Object::Map(map) => {
+                    let entries: Vec<Value> = map.entries()
+                        .map(|(k, v)| vm.new_array(vec![Value::String(Arc::from(k.as_str())), v.clone()]))
+                        .collect();
+                    Ok(vm.new_array(entries))
+                }
+                Object::Table(table) => {
+                    let entries: Vec<Value> = table.value_entries()
+                        .into_iter()
+                        .map(|(k, v)| vm.new_array(vec![k, v]))
+                        .collect();
+                    Ok(vm.new_array(entries))
+                }
+                _ => Err(RuntimeError::MissingMethod {
+                    object: receiver_type(&receiver).to_string(),
+                    method: "entries".to_string(),
+                }),
+            }
+        }
+        _ => Err(RuntimeError::MissingMethod {
+            object: receiver_type(&receiver).to_string(),
+            method: "entries".to_string(),
+        }),
+    }
+}
+
+fn call_keys(
+    vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_KEYS;
+    check_arity(spec, _args)?;
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let keys: Vec<Value> = (0..arr.len()).map(|i| Value::Int(i as i64)).collect();
+                    Ok(vm.new_array(keys))
+                }
+                Object::Map(map) => {
+                    let keys: Vec<Value> = map.entries()
+                        .map(|(k, _)| Value::String(Arc::from(k.as_str())))
+                        .collect();
+                    Ok(vm.new_array(keys))
+                }
+                Object::Table(table) => {
+                    let keys = table.keys();
+                    Ok(vm.new_array(keys))
+                }
+                _ => Err(RuntimeError::MissingMethod {
+                    object: receiver_type(&receiver).to_string(),
+                    method: "keys".to_string(),
+                }),
+            }
+        }
+        _ => Err(RuntimeError::MissingMethod {
+            object: receiver_type(&receiver).to_string(),
+            method: "keys".to_string(),
+        }),
+    }
+}
+
+fn call_values(
+    vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_VALUES;
+    check_arity(spec, _args)?;
+    match receiver {
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let values: Vec<Value> = arr.as_slice().to_vec();
+                    Ok(vm.new_array(values))
+                }
+                Object::Map(map) => {
+                    let values: Vec<Value> = map.entries().map(|(_, v)| v).collect();
+                    Ok(vm.new_array(values))
+                }
+                Object::Table(table) => {
+                    let entries = table.value_entries();
+                    let values: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
+                    Ok(vm.new_array(values))
+                }
+                _ => Err(RuntimeError::MissingMethod {
+                    object: receiver_type(&receiver).to_string(),
+                    method: "values".to_string(),
+                }),
+            }
+        }
+        _ => Err(RuntimeError::MissingMethod {
+            object: receiver_type(&receiver).to_string(),
+            method: "values".to_string(),
+        }),
+    }
+}
+
+// ---- 数字方法 ----
+
+fn call_to_fixed(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_TO_FIXED;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let fraction_digits = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+
+    match receiver {
+        Value::Int(i) => {
+            let zeros = "0".repeat(fraction_digits as usize);
+            Ok(Value::String(Arc::from(format!("{i}.{zeros}"))))
+        }
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}", fraction_digits = fraction_digits as usize)))),
+        _ => Err(wrong_receiver(type_name, "Number")),
+    }
+}
+
+fn call_to_exponential(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_TO_EXPONENTIAL;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let fraction_digits = args.get(0).and_then(|v| v.as_int()).unwrap_or(0);
+
+    match receiver {
+        Value::Int(i) => {
+            Ok(Value::String(Arc::from(format!("{i:.fraction_digits$}e0", fraction_digits = fraction_digits as usize))))
+        }
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}e", fraction_digits = fraction_digits as usize)))),
+        _ => Err(wrong_receiver(type_name, "Number")),
+    }
+}
+
+fn call_to_precision(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_TO_PRECISION;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+    let precision = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+
+    match receiver {
+        Value::Int(i) => Ok(Value::String(Arc::from(format!("{i:.precision$}", precision = precision as usize)))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.precision$}", precision = precision as usize)))),
+        _ => Err(wrong_receiver(type_name, "Number")),
+    }
+}
+
+fn call_is_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(matches!(receiver, Value::Int(_))))
+}
+
+fn call_is_finite(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+    match receiver {
+        Value::Int(_) => Ok(Value::Bool(true)),
+        Value::Float(f) => Ok(Value::Bool(f.is_finite())),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn call_is_nan(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+    match receiver {
+        Value::Int(_) => Ok(Value::Bool(false)),
+        Value::Float(f) => Ok(Value::Bool(f.is_nan())),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn call_is_safe_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+    match receiver {
+        Value::Int(i) => Ok(Value::Bool(i >= i64::MIN && i <= i64::MAX)),
+        Value::Float(f) => Ok(Value::Bool(f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn call_sign(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+    match receiver {
+        Value::Int(i) => Ok(Value::Int(i.signum())),
+        Value::Float(f) => Ok(Value::Int(f.signum() as i64)),
+        _ => Ok(Value::Int(0)),
+    }
+}
+
+// ---- 映射/表方法 ----
+
+fn call_merge(
+    _vm: &mut VM,
+    receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    let spec = &SPEC_MERGE;
+    check_arity(spec, args)?;
+    let type_name = receiver_type(&receiver);
+
+    match receiver {
+        Value::Object(gc) => {
+            let mut obj = gc.borrow_mut();
+            match &mut *obj {
+                Object::Map(map) => {
+                    let other = &args[0];
+                    if let Value::Object(other_gc) = other {
+                        let other_obj = other_gc.borrow();
+                        match &*other_obj {
+                            Object::Map(other_map) => {
+                                for (key, value) in other_map.entries() {
+                                    map.set(key.clone(), value.clone());
+                                }
+                                Ok(Value::Null)
+                            }
+                            Object::Table(other_table) => {
+                                for (key, value) in other_table.value_entries() {
+                                    map.set(key.as_string().unwrap().as_ref().to_string(), value.clone());
+                                }
+                                Ok(Value::Null)
+                            }
+                            _ => Err(wrong_receiver(type_name, "Map")),
+                        }
+                    } else {
+                        Err(wrong_receiver(type_name, "Map"))
+                    }
+                }
+                Object::Table(table) => {
+                    let other = &args[0];
+                    if let Value::Object(other_gc) = other {
+                        let other_obj = other_gc.borrow();
+                        match &*other_obj {
+                            Object::Table(other_table) => {
+                                for (key, value) in other_table.value_entries() {
+                                    table.set(&key, value.clone()).ok();
+                                }
+                                Ok(Value::Null)
+                            }
+                            Object::Map(other_map) => {
+                                for (key, value) in other_map.entries() {
+                                    table.set_string(&key, value.clone()).ok();
+                                }
+                                Ok(Value::Null)
+                            }
+                            _ => Err(wrong_receiver(type_name, "Table")),
+                        }
+                    } else {
+                        Err(wrong_receiver(type_name, "Table"))
+                    }
+                }
+                _ => Err(wrong_receiver(type_name, "Map or Table")),
+            }
+        }
+        _ => Err(wrong_receiver(type_name, "Map or Table")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 静态 spec
 // ---------------------------------------------------------------------------
@@ -708,3 +2245,48 @@ static SPEC_TRIM_START: NativeSpec =
     NativeSpec::function("trim_start", call_trim_start as NativeCall, 0);
 static SPEC_TRIM_END: NativeSpec = NativeSpec::function("trim_end", call_trim_end as NativeCall, 0);
 static SPEC_CHARS: NativeSpec = NativeSpec::function("chars", call_chars as NativeCall, 0);
+
+// ---- 新增方法的 spec ----
+
+static SPEC_CHAR_AT: NativeSpec = NativeSpec::function("char_at", call_char_at as NativeCall, 1);
+static SPEC_CHAR_CODE_AT: NativeSpec = NativeSpec::function("char_code_at", call_char_code_at as NativeCall, 1);
+static SPEC_PAD_START: NativeSpec = NativeSpec::function("pad_start", call_pad_start as NativeCall, 0);
+static SPEC_PAD_END: NativeSpec = NativeSpec::function("pad_end", call_pad_end as NativeCall, 0);
+static SPEC_SLICE: NativeSpec = NativeSpec::function("slice", call_slice as NativeCall, 0);
+static SPEC_SUBSTRING: NativeSpec = NativeSpec::function("substring", call_substring as NativeCall, 0);
+static SPEC_INDEX_OF: NativeSpec = NativeSpec::function("index_of", call_index_of as NativeCall, 0);
+static SPEC_LAST_INDEX_OF: NativeSpec = NativeSpec::function("last_index_of", call_last_index_of as NativeCall, 0);
+static SPEC_INCLUDES: NativeSpec = NativeSpec::function("includes", call_includes as NativeCall, 1);
+static SPEC_REPLACE_ALL: NativeSpec = NativeSpec::function("replace_all", call_replace_all as NativeCall, 2);
+static SPEC_TO_STRING_METHOD: NativeSpec = NativeSpec::function("to_string", call_to_string_method as NativeCall, 0);
+
+static SPEC_JOIN: NativeSpec = NativeSpec::function("join", call_join as NativeCall, 0);
+static SPEC_CONCAT: NativeSpec = NativeSpec::function("concat", call_concat as NativeCall, 0);
+static SPEC_FIND: NativeSpec = NativeSpec::function("find", call_find as NativeCall, 1);
+static SPEC_FIND_INDEX: NativeSpec = NativeSpec::function("find_index", call_find_index as NativeCall, 1);
+static SPEC_FILTER: NativeSpec = NativeSpec::function("filter", call_filter as NativeCall, 1);
+static SPEC_MAP: NativeSpec = NativeSpec::function("map", call_map as NativeCall, 1);
+static SPEC_FOR_EACH: NativeSpec = NativeSpec::function("for_each", call_for_each as NativeCall, 1);
+static SPEC_REVERSE: NativeSpec = NativeSpec::function("reverse", call_reverse as NativeCall, 0);
+static SPEC_SORT: NativeSpec = NativeSpec::function("sort", call_sort as NativeCall, 0);
+static SPEC_SHIFT: NativeSpec = NativeSpec::function("shift", call_shift as NativeCall, 0);
+static SPEC_UNSHIFT: NativeSpec = NativeSpec::function("unshift", call_unshift as NativeCall, 0);
+static SPEC_SPLICE: NativeSpec = NativeSpec::function("splice", call_splice as NativeCall, 0);
+static SPEC_FILL: NativeSpec = NativeSpec::function("fill", call_fill as NativeCall, 0);
+static SPEC_EVERY: NativeSpec = NativeSpec::function("every", call_every as NativeCall, 1);
+static SPEC_SOME: NativeSpec = NativeSpec::function("some", call_some as NativeCall, 1);
+static SPEC_REDUCE: NativeSpec = NativeSpec::function("reduce", call_reduce as NativeCall, 1);
+static SPEC_ENTRIES: NativeSpec = NativeSpec::function("entries", call_entries as NativeCall, 0);
+static SPEC_KEYS: NativeSpec = NativeSpec::function("keys", call_keys as NativeCall, 0);
+static SPEC_VALUES: NativeSpec = NativeSpec::function("values", call_values as NativeCall, 0);
+
+static SPEC_TO_FIXED: NativeSpec = NativeSpec::function("to_fixed", call_to_fixed as NativeCall, 1);
+static SPEC_TO_EXPONENTIAL: NativeSpec = NativeSpec::function("to_exponential", call_to_exponential as NativeCall, 0);
+static SPEC_TO_PRECISION: NativeSpec = NativeSpec::function("to_precision", call_to_precision as NativeCall, 1);
+static SPEC_IS_INTEGER: NativeSpec = NativeSpec::function("is_integer", call_is_integer as NativeCall, 0);
+static SPEC_IS_FINITE: NativeSpec = NativeSpec::function("is_finite", call_is_finite as NativeCall, 0);
+static SPEC_IS_NAN: NativeSpec = NativeSpec::function("is_nan", call_is_nan as NativeCall, 0);
+static SPEC_IS_SAFE_INTEGER: NativeSpec = NativeSpec::function("is_safe_integer", call_is_safe_integer as NativeCall, 0);
+static SPEC_SIGN: NativeSpec = NativeSpec::function("sign", call_sign as NativeCall, 0);
+
+static SPEC_MERGE: NativeSpec = NativeSpec::function("merge", call_merge as NativeCall, 1);
