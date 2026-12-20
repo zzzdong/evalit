@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 pub const MIN_REQUIRED_REGISTER: usize = 3;
 
@@ -210,10 +206,18 @@ pub enum Opcode {
     IndexSet,
     /// make_slice dst, object, range
     MakeSlice,
-    /// make_struct dst
+    /// make_struct dst, type_name
     MakeStruct,
     /// make_struct_field obj, field, value
     MakeStructField,
+    /// make_enum dst, tag, field_count (field values are pushed beforehand)
+    MakeEnum,
+    /// type_tag dst, obj
+    TypeTag,
+    /// enum_field dst, obj, index
+    EnumField,
+    /// trap message
+    Trap,
     /// prop_get dst, obj, prop
     PropGet,
     /// prop_set obj, prop, value
@@ -281,6 +285,10 @@ impl fmt::Display for Opcode {
             Opcode::MakeSlice => write!(f, "make_slice"),
             Opcode::MakeStruct => write!(f, "make_struct"),
             Opcode::MakeStructField => write!(f, "make_struct_field"),
+            Opcode::MakeEnum => write!(f, "make_enum"),
+            Opcode::TypeTag => write!(f, "type_tag"),
+            Opcode::EnumField => write!(f, "enum_field"),
+            Opcode::Trap => write!(f, "trap"),
             Opcode::PropGet => write!(f, "prop_get"),
             Opcode::PropSet => write!(f, "prop_set"),
             Opcode::CallMethod => write!(f, "call_method"),

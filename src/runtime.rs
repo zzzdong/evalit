@@ -48,6 +48,7 @@ pub enum RuntimeError {
     },
     Overflow,
     RangeError(String),
+    MatchError(String),
     IndexOutOfBounds {
         index: i64,
         length: i64,
@@ -201,6 +202,7 @@ impl std::fmt::Display for RuntimeError {
             }
             RuntimeError::Overflow => write!(f, "Overflow"),
             RuntimeError::RangeError(message) => write!(f, "Range error: {message}"),
+            RuntimeError::MatchError(message) => write!(f, "Match error: {message}"),
             RuntimeError::Internal { message } => write!(f, "Internal error: {message}"),
             RuntimeError::InvalidOperand { operand } => {
                 write!(f, "Invalid operand: {operand:?}")

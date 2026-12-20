@@ -24,6 +24,7 @@ mod support;
 mod basic_types;
 mod control_flow;
 mod functions;
+mod match_and_enums;
 mod native;
 mod operators;
 mod structs;

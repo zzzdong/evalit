@@ -129,7 +129,15 @@ pub struct EnumItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumVariant {
     pub name: String,
-    pub variant: Option<TypeExpression>,
+    pub fields: VariantFields,
+}
+
+/// Rust 风格的枚举变体载荷形态：单元、元组、具名字段。
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantFields {
+    Unit,
+    Tuple(Vec<TypeExpression>),
+    Struct(Vec<StructField>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +244,7 @@ pub enum Expression {
     PropertySet(PropertySetExpression),
     CallMethod(CallMethodExpression),
     StructExpr(StructExpression),
+    Match(MatchExpression),
 }
 
 impl Expression {
@@ -288,6 +297,58 @@ pub enum Pattern {
     Identifier(IdentifierExpression),
     Literal(LiteralExpression),
     Tuple(Vec<Pattern>),
+    Struct(StructPattern),
+    Enum(EnumPattern),
+    Or(Vec<Pattern>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructPattern {
+    pub name: String,
+    pub fields: Vec<PatternField>,
+    pub rest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumPattern {
+    pub path: PathExpression,
+    pub fields: PatternFields,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternFields {
+    Unit,
+    Tuple(Vec<Pattern>),
+    Struct {
+        fields: Vec<PatternField>,
+        rest: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternField {
+    pub name: String,
+    pub pattern: Pattern,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchExpression {
+    pub scrutinee: Box<ExpressionNode>,
+    pub arms: Vec<MatchArm>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<ExpressionNode>,
+    pub body: MatchArmBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchArmBody {
+    Expression(ExpressionNode),
+    Block(BlockStatement),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -494,7 +555,9 @@ pub struct CallMethodExpression {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructExpression {
-    pub name: AstNode<String>,
+    /// 单段路径是结构体构造（`Point { x: 1 }`），两段路径是枚举具名变体
+    /// 构造（`Shape::Rect { w: 1, h: 2 }`）。
+    pub path: PathExpression,
     pub fields: Vec<StructExprField>,
 }
 

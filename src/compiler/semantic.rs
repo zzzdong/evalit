@@ -1,6 +1,6 @@
 use super::ast::syntax::*;
 use super::symbol::SymbolTable;
-use super::typing::TypeContext;
+use super::typing::{TypeContext, TypeDef, VariantFieldTypes};
 use crate::Environment;
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,8 @@ pub enum ErrKind {
     /// 方法名在编译期解析成内建方法 id，解析不到就是编译错误，
     /// 而不是等到运行期才报「方法不存在」。
     UnknownMethod(String),
+    UnknownVariant(String),
+    InvalidPattern(String),
     BreakOutsideLoop,
     ContinueOutsideLoop,
     /// 语法可解析、但 lowering/VM 尚未实现的特性：编译期明确拒绝，不让它
@@ -107,9 +109,7 @@ impl<'a> SemanticAnalyzer<'a> {
             Statement::Empty => Ok(()),
             Statement::Item(ItemStatement::Function(func)) => self.analyze_function_item(func),
             Statement::Item(ItemStatement::Struct(item)) => self.analyze_struct_item(item),
-            Statement::Item(ItemStatement::Enum(EnumItem { .. })) => {
-                Err(ErrKind::Unsupported("enum declaration").with_span(span))
-            }
+            Statement::Item(ItemStatement::Enum(item)) => self.analyze_enum_item(item),
         }
     }
 
@@ -224,6 +224,9 @@ impl<'a> SemanticAnalyzer<'a> {
             Pattern::Literal(_) => {
                 return Err(ErrKind::Unsupported("literal pattern").into());
             }
+            Pattern::Struct(_) | Pattern::Enum(_) | Pattern::Or(_) => {
+                return Err(ErrKind::Unsupported("struct/enum/or pattern in for loop").into());
+            }
         }
 
         Ok(())
@@ -300,6 +303,10 @@ impl<'a> SemanticAnalyzer<'a> {
         Ok(())
     }
 
+    fn analyze_enum_item(&mut self, _item: &EnumItem) -> Result<(), SemanticError> {
+        Ok(())
+    }
+
     /// 分析表达式并推断类型
     fn analyze_expression(&mut self, expr: &ExpressionNode) -> Result<(), SemanticError> {
         let ret = match &expr.node {
@@ -321,10 +328,11 @@ impl<'a> SemanticAnalyzer<'a> {
             Expression::CallMethod(expr) => self.analyze_call_method_expression(expr),
             Expression::Closure(expr) => self.analyze_closure_expression(expr),
             Expression::StructExpr(expr) => self.analyze_struct_expression(expr),
+            Expression::Match(expr) => self.analyze_match_expression(expr),
+            Expression::Path(path) => self.analyze_path_expression(path),
             Expression::Literal(_) | Expression::Environment(_) => Ok(()),
             // grammar 可解析但 lowering 没有实现：在编译期明确拒绝，避免
             // 落到 `unimplemented!` 变成 panic。
-            Expression::Path(_) => Err(ErrKind::Unsupported("path expression").into()),
             Expression::Tuple(_) => Err(ErrKind::Unsupported("tuple expression").into()),
         };
 
@@ -370,6 +378,32 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     fn analyze_call_expression(&mut self, expr: &CallExpression) -> Result<(), SemanticError> {
+        if let Expression::Path(path) = &expr.func.node {
+            let Some((_, _, variant)) = self.type_cx.resolve_variant_path(path) else {
+                return Err(ErrKind::UnknownVariant(path_text(path)).into());
+            };
+            let VariantFieldTypes::Tuple(types) = &variant.fields else {
+                return Err(ErrKind::InvalidPattern(format!(
+                    "enum variant `{}` is not a tuple variant",
+                    variant.name
+                ))
+                .into());
+            };
+            if types.len() != expr.args.len() {
+                return Err(ErrKind::InvalidPattern(format!(
+                    "enum variant `{}` expects {} arguments, got {}",
+                    variant.name,
+                    types.len(),
+                    expr.args.len()
+                ))
+                .into());
+            }
+            for arg in &expr.args {
+                self.analyze_expression(arg)?;
+            }
+            return Ok(());
+        }
+
         self.analyze_expression(&expr.func)?;
 
         for arg in expr.args.iter() {
@@ -377,6 +411,214 @@ impl<'a> SemanticAnalyzer<'a> {
         }
 
         Ok(())
+    }
+
+    fn analyze_path_expression(&mut self, path: &PathExpression) -> Result<(), SemanticError> {
+        match self.type_cx.resolve_variant_path(path) {
+            Some((_, _, variant)) => match &variant.fields {
+                VariantFieldTypes::Unit => Ok(()),
+                _ => Err(ErrKind::InvalidPattern(format!(
+                    "enum variant `{}` requires fields",
+                    variant.name
+                ))
+                .into()),
+            },
+            None => {
+                if path.0.len() == 2 {
+                    Err(ErrKind::UnknownVariant(path_text(path)).into())
+                } else {
+                    Err(ErrKind::Unsupported("path expression").into())
+                }
+            }
+        }
+    }
+
+    fn analyze_match_expression(&mut self, expr: &MatchExpression) -> Result<(), SemanticError> {
+        self.analyze_expression(&expr.scrutinee)?;
+
+        for arm in &expr.arms {
+            let bindings = self
+                .collect_pattern_bindings(&arm.pattern)
+                .map_err(|err| err.with_span(arm.span))?;
+            self.symbol_table.enter_scope();
+            for name in bindings {
+                self.symbol_table.insert(name, ());
+            }
+            let result = (|| -> Result<(), SemanticError> {
+                if let Some(guard) = &arm.guard {
+                    self.analyze_expression(guard)?;
+                }
+                match &arm.body {
+                    MatchArmBody::Expression(expression) => self.analyze_expression(expression),
+                    MatchArmBody::Block(block) => self.analyze_block(block),
+                }
+            })();
+            self.symbol_table.leave_scope();
+            result?;
+        }
+
+        Ok(())
+    }
+
+    fn collect_pattern_bindings(
+        &self,
+        pattern: &Pattern,
+    ) -> Result<std::collections::BTreeSet<String>, SemanticError> {
+        let mut names = std::collections::BTreeSet::new();
+        self.collect_pattern_bindings_into(pattern, &mut names)
+            .map_err(SemanticError::from)?;
+        Ok(names)
+    }
+
+    fn collect_pattern_bindings_into(
+        &self,
+        pattern: &Pattern,
+        names: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), ErrKind> {
+        let merge = |pattern: &Pattern,
+                     names: &mut std::collections::BTreeSet<String>|
+         -> Result<(), ErrKind> {
+            let nested = self
+                .collect_pattern_bindings(pattern)
+                .map_err(|err| err.kind)?;
+            for name in nested {
+                if !names.insert(name.clone()) {
+                    return Err(ErrKind::InvalidPattern(format!(
+                        "identifier `{name}` is bound more than once in this pattern"
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+        match pattern {
+            Pattern::Wildcard | Pattern::Literal(_) => Ok(()),
+            Pattern::Identifier(ident) => {
+                if !names.insert(ident.name().to_string()) {
+                    return Err(ErrKind::InvalidPattern(format!(
+                        "identifier `{}` is bound more than once in this pattern",
+                        ident.name()
+                    )));
+                }
+                Ok(())
+            }
+            Pattern::Tuple(items) => {
+                for item in items {
+                    merge(item, names)?;
+                }
+                Ok(())
+            }
+            Pattern::Struct(pattern) => {
+                let Some(TypeDef::Struct(def)) = self.type_cx.get_type_def(&pattern.name) else {
+                    return Err(ErrKind::UndefinedType(pattern.name.clone()));
+                };
+                let mut seen = std::collections::BTreeSet::new();
+                for field in &pattern.fields {
+                    if !seen.insert(field.name.as_str()) {
+                        return Err(ErrKind::InvalidPattern(format!(
+                            "field `{}` is mentioned more than once in pattern",
+                            field.name
+                        )));
+                    }
+                    if !def.fields.contains_key(&field.name) {
+                        return Err(ErrKind::InvalidPattern(format!(
+                            "struct `{}` has no field `{}`",
+                            def.name, field.name
+                        )));
+                    }
+                    merge(&field.pattern, names)?;
+                }
+                if !pattern.rest {
+                    for field_name in def.fields.keys() {
+                        if !seen.contains(field_name.as_str()) {
+                            return Err(ErrKind::InvalidPattern(format!(
+                                "pattern does not mention field `{field_name}`; use `..` to ignore remaining fields"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Enum(pattern) => {
+                let Some((_, _, variant)) = self.type_cx.resolve_variant_path(&pattern.path) else {
+                    return Err(ErrKind::UnknownVariant(path_text(&pattern.path)));
+                };
+                match (&pattern.fields, &variant.fields) {
+                    (PatternFields::Unit, VariantFieldTypes::Unit) => Ok(()),
+                    (PatternFields::Tuple(items), VariantFieldTypes::Tuple(types)) => {
+                        if items.len() != types.len() {
+                            return Err(ErrKind::InvalidPattern(format!(
+                                "variant `{}` expects {} fields, pattern has {}",
+                                variant.name,
+                                types.len(),
+                                items.len()
+                            )));
+                        }
+                        for item in items {
+                            merge(item, names)?;
+                        }
+                        Ok(())
+                    }
+                    (PatternFields::Struct { fields, rest }, VariantFieldTypes::Struct(types)) => {
+                        let type_names: std::collections::BTreeSet<&str> =
+                            types.iter().map(|(name, _)| name.as_str()).collect();
+                        let mut seen = std::collections::BTreeSet::new();
+                        for field in fields {
+                            if !seen.insert(field.name.as_str()) {
+                                return Err(ErrKind::InvalidPattern(format!(
+                                    "field `{}` is mentioned more than once in pattern",
+                                    field.name
+                                )));
+                            }
+                            if !type_names.contains(field.name.as_str()) {
+                                return Err(ErrKind::InvalidPattern(format!(
+                                    "variant `{}` has no field `{}`",
+                                    variant.name, field.name
+                                )));
+                            }
+                            merge(&field.pattern, names)?;
+                        }
+                        if !rest && seen.len() != type_names.len() {
+                            return Err(ErrKind::InvalidPattern(
+                                "pattern does not mention all fields; use `..` to ignore remaining fields"
+                                    .into(),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(ErrKind::InvalidPattern(format!(
+                        "pattern shape does not match enum variant `{}`",
+                        variant.name
+                    ))),
+                }
+            }
+            Pattern::Or(alternatives) => {
+                let Some(first) = alternatives.first() else {
+                    return Err(ErrKind::InvalidPattern("empty or-pattern".into()));
+                };
+                let expected = self
+                    .collect_pattern_bindings(first)
+                    .map_err(|err| err.kind)?;
+                for alternative in &alternatives[1..] {
+                    let found = self
+                        .collect_pattern_bindings(alternative)
+                        .map_err(|err| err.kind)?;
+                    if found != expected {
+                        return Err(ErrKind::InvalidPattern(
+                            "all or-pattern alternatives must bind the same names".into(),
+                        ));
+                    }
+                }
+                for name in expected {
+                    if !names.insert(name.clone()) {
+                        return Err(ErrKind::InvalidPattern(format!(
+                            "identifier `{name}` is bound more than once in this pattern"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn analyze_array_expression(&mut self, expr: &ArrayExpression) -> Result<(), SemanticError> {
@@ -537,22 +779,54 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     fn analyze_struct_expression(&mut self, expr: &StructExpression) -> Result<(), SemanticError> {
-        // 类型检查对闭包体不递归，`NoSuch{}` 会绕过 check_struct_expr 直达
-        // lowering 的 `expect("struct not found")`；这里补一道兜底。
-        if self.type_cx.get_type_def(expr.name.node()).is_none() {
-            return Err(ErrKind::UndefinedType(expr.name.node().clone()).into());
-        }
+        let field_names: std::collections::BTreeSet<String> =
+            if let Some((_, def)) = self.type_cx.resolve_struct_path(&expr.path) {
+                def.fields.keys().cloned().collect()
+            } else if let Some((_, _, variant)) = self.type_cx.resolve_variant_path(&expr.path) {
+                match &variant.fields {
+                    VariantFieldTypes::Struct(fields) => {
+                        fields.iter().map(|(name, _)| name.clone()).collect()
+                    }
+                    _ => {
+                        return Err(ErrKind::InvalidPattern(format!(
+                            "enum variant `{}` is not a struct variant",
+                            variant.name
+                        ))
+                        .into());
+                    }
+                }
+            } else {
+                return Err(ErrKind::UndefinedType(path_text(&expr.path)).into());
+            };
+
         let mut seen = std::collections::BTreeSet::new();
         for field in &expr.fields {
-            // 重复字段此前在 lowering 的 HashMap 收集阶段被静默覆盖；
-            // 这里显式报编译错误，避免副作用表达式被求值后结果却丢失。
             if !seen.insert(field.name.node()) {
-                return Err(
-                    ErrKind::Unsupported("duplicate struct field").with_span(field.name.span())
-                );
+                return Err(ErrKind::InvalidPattern("duplicate struct field".into())
+                    .with_span(field.name.span()));
+            }
+            if !field_names.contains(field.name.node()) {
+                return Err(ErrKind::InvalidPattern(format!(
+                    "unknown field `{}`",
+                    field.name.node()
+                ))
+                .with_span(field.name.span()));
             }
             self.analyze_expression(&field.value)?;
         }
         Ok(())
     }
+}
+
+fn path_text(path: &PathExpression) -> String {
+    path.0
+        .iter()
+        .map(|segment| match segment {
+            PathSeg::Name(name) => name.clone(),
+            PathSeg::Super => "super".to_string(),
+            PathSeg::Self_ => "self".to_string(),
+            PathSeg::Crate => "crate".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("::")
 }

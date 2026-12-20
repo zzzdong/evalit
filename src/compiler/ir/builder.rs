@@ -294,9 +294,10 @@ pub trait InstBuilder {
     }
 
     /// `fields` 必须有序：发射顺序决定常量池下标和 `MakeStructField` 顺序。
-    fn make_struct(&mut self, fields: Vec<(Value, Value)>) -> Value {
+    fn make_struct(&mut self, name: &str, fields: Vec<(Value, Value)>) -> Value {
         let object = self.alloc();
-        self.emit(Instruction::MakeStruct { dst: object });
+        let name = self.make_constant(name.into());
+        self.emit(Instruction::MakeStruct { dst: object, name });
 
         for (field, value) in fields {
             self.emit(Instruction::MakeStructField {
@@ -307,6 +308,30 @@ pub trait InstBuilder {
         }
 
         object
+    }
+
+    fn make_enum(&mut self, tag: &str, fields: Vec<Value>) -> Value {
+        let dst = self.alloc();
+        let tag = self.make_constant(tag.into());
+        self.emit(Instruction::MakeEnum { dst, tag, fields });
+        dst
+    }
+
+    fn type_tag(&mut self, object: Value) -> Value {
+        let dst = self.alloc();
+        self.emit(Instruction::TypeTag { dst, object });
+        dst
+    }
+
+    fn enum_field(&mut self, object: Value, index: usize) -> Value {
+        let dst = self.alloc();
+        self.emit(Instruction::EnumField { dst, object, index });
+        dst
+    }
+
+    fn trap(&mut self, message: &str) {
+        let message = self.make_constant(message.into());
+        self.emit(Instruction::Trap { message });
     }
 
     fn await_promise(&mut self, promise: Value) -> Value {

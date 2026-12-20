@@ -6,11 +6,7 @@
 //! - 移除 `Object` trait 与 `Any` downcast
 //! - 为后续 `NativeSpec` 零名字分派预留结构
 
-use std::{
-    collections::BTreeMap,
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
     RuntimeError, Value,
@@ -19,12 +15,14 @@ use crate::{
     runtime::vm::native::NativeFunctionObject,
 };
 
+mod enumobject;
 mod function;
 mod null;
 mod range;
 mod structobject;
 mod tuple;
 
+pub use enumobject::EnumObject;
 pub use function::{AsyncCallable, AsyncFunction, Callable, Function};
 pub use null::Null;
 pub use range::Range;
@@ -51,6 +49,8 @@ pub enum Object {
     Range(Range),
     /// 结构体实例
     Struct(StructObject),
+    /// 枚举变体实例
+    Enum(EnumObject),
     /// 元组
     Tuple(TupleObject),
     /// 映射
@@ -78,6 +78,7 @@ impl Trace for Object {
             Object::Host(_) => {}
             Object::Range(obj) => obj.trace(worklist),
             Object::Struct(obj) => obj.trace(worklist),
+            Object::Enum(obj) => obj.trace(worklist),
             Object::Tuple(obj) => obj.trace(worklist),
             Object::Map(obj) => obj.trace(worklist),
             Object::Boolean(obj) => obj.trace(worklist),
@@ -99,6 +100,7 @@ impl fmt::Display for Object {
             Object::Host(obj) => write!(f, "{obj:?}"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
+            Object::Enum(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
             Object::Map(obj) => write!(f, "{obj:?}"),
             Object::Boolean(obj) => write!(f, "{obj:?}"),
@@ -120,6 +122,7 @@ impl fmt::Debug for Object {
             Object::Host(obj) => write!(f, "{obj:?}"),
             Object::Range(obj) => write!(f, "{obj:?}"),
             Object::Struct(obj) => write!(f, "{obj:?}"),
+            Object::Enum(obj) => write!(f, "{obj:?}"),
             Object::Tuple(obj) => write!(f, "{obj:?}"),
             Object::Map(obj) => write!(f, "{obj:?}"),
             Object::Boolean(obj) => write!(f, "{obj:?}"),
@@ -481,6 +484,7 @@ impl Object {
             Object::Host(obj) => obj.type_name(),
             Object::Range(_) => "range",
             Object::Struct(_) => "struct",
+            Object::Enum(_) => "enum",
             Object::Tuple(_) => "tuple",
             Object::Map(_) => "map",
             Object::Boolean(_) => "boolean",
@@ -513,6 +517,23 @@ impl Object {
             Object::Map(map) => {
                 if let Some(key) = index.as_string() {
                     Ok(map.get(key.as_ref()).unwrap_or(Value::Null))
+                } else {
+                    Err(RuntimeError::invalid_operation(
+                        OperateKind::IndexGet,
+                        format!("cannot index with {index:?}"),
+                    ))
+                }
+            }
+            Object::Tuple(tuple) => {
+                if let Some(idx) = index.as_int() {
+                    if idx >= 0 && (idx as usize) < tuple.len() {
+                        Ok(tuple.get(idx as usize).unwrap_or(Value::Null))
+                    } else {
+                        Err(RuntimeError::IndexOutOfBounds {
+                            index: idx,
+                            length: tuple.len() as i64,
+                        })
+                    }
                 } else {
                     Err(RuntimeError::invalid_operation(
                         OperateKind::IndexGet,
@@ -607,6 +628,10 @@ impl Object {
                 }),
             },
             Object::Struct(st) => Ok(st.get_field(property).unwrap_or(Value::Null)),
+            Object::Enum(_) => Err(RuntimeError::MissingProperty {
+                object: "Enum".to_string(),
+                property: property.to_string(),
+            }),
             // 宿主对象：字段直接落到宿主数据上（双向）。
             Object::Host(host) => {
                 host.get_field(property)
@@ -632,6 +657,10 @@ impl Object {
                 st.make_field(property.to_string(), value);
                 Ok(())
             }
+            Object::Enum(_) => Err(RuntimeError::MissingPropertySetter {
+                object: "Enum".to_string(),
+                property: property.to_string(),
+            }),
             // 宿主对象：写入直接落到宿主数据上（双向）。
             Object::Host(host) => {
                 if host.set_field(property, value) {

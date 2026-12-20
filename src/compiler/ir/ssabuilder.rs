@@ -694,8 +694,9 @@ impl<'a> SSABuilder<'a> {
                 SSABuilder::rename_use(object, stacks);
                 SSABuilder::rename_use(range, stacks);
             }
-            Instruction::MakeStruct { dst } => {
+            Instruction::MakeStruct { dst, name } => {
                 SSABuilder::rename_definition(dst, new_versions);
+                SSABuilder::rename_use(name, stacks);
             }
             Instruction::MakeStructField {
                 object,
@@ -705,6 +706,24 @@ impl<'a> SSABuilder<'a> {
                 SSABuilder::rename_use(object, stacks);
                 SSABuilder::rename_use(field, stacks);
                 SSABuilder::rename_use(value, stacks);
+            }
+            Instruction::MakeEnum { dst, tag, fields } => {
+                SSABuilder::rename_definition(dst, new_versions);
+                SSABuilder::rename_use(tag, stacks);
+                for field in fields.iter_mut() {
+                    SSABuilder::rename_use(field, stacks);
+                }
+            }
+            Instruction::TypeTag { dst, object } => {
+                SSABuilder::rename_definition(dst, new_versions);
+                SSABuilder::rename_use(object, stacks);
+            }
+            Instruction::EnumField { dst, object, .. } => {
+                SSABuilder::rename_definition(dst, new_versions);
+                SSABuilder::rename_use(object, stacks);
+            }
+            Instruction::Trap { message } => {
+                SSABuilder::rename_use(message, stacks);
             }
             Instruction::Halt => {}
         }

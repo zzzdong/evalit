@@ -246,6 +246,8 @@ impl<'a> Verifier<'a> {
             // 常量在 operands[1]，operands[2] 是值寄存器。
             Opcode::PropGet => check_constant(operands[2])?,
             Opcode::PropSet | Opcode::MakeStructField => check_constant(operands[1])?,
+            Opcode::MakeStruct | Opcode::MakeEnum => check_constant(operands[1])?,
+            Opcode::Trap => check_constant(operands[0])?,
             Opcode::CallMethod => {
                 let key = expect_immd(pc, operands[1])?;
                 if key < 0 {
@@ -300,11 +302,12 @@ impl<'a> Verifier<'a> {
             let last_pc = end - 1;
             let opcode = self.module.instructions[last_pc].opcode;
             let valid = if index == 0 {
-                // 主程序可以自然 Halt，也可以被顶层 return 提前 Ret。
-                matches!(opcode, Opcode::Ret | Opcode::Halt)
+                // 主程序可以自然 Halt、提前 Ret，或落入 Trap（穷尽性兜底）。
+                matches!(opcode, Opcode::Ret | Opcode::Halt | Opcode::Trap)
             } else {
                 // 被调函数必须用 Ret 返回调用方；Halt 会终止整个 VM。
-                matches!(opcode, Opcode::Ret)
+                // 末尾的 Trap 可能是布局在末尾的不可达兜底块，同样合法。
+                matches!(opcode, Opcode::Ret | Opcode::Trap)
             };
             if !valid {
                 return Err(VerifyError::MissingTerminator {
@@ -429,7 +432,7 @@ impl<'a> Verifier<'a> {
                     (pc as isize + false_offset) as usize,
                 ])
             }
-            Opcode::Ret | Opcode::Halt => Ok(Vec::new()),
+            Opcode::Ret | Opcode::Halt | Opcode::Trap => Ok(Vec::new()),
             _ => {
                 // 顺序落到下一条指令；但不能跨过函数边界。
                 let next = pc + 1;
@@ -463,6 +466,8 @@ fn stack_delta(opcode: Opcode, operands: &[Operand; 3]) -> Result<isize, VerifyE
         Opcode::SubC => Ok(-operands[2].as_immd()),
         // 捕获值由前面的 Push 指令压栈，MakeFuncObj 把它们全部弹出。
         Opcode::MakeFuncObj => Ok(-operands[2].as_immd()),
+        // 枚举载荷由前面的 Push 指令压栈，MakeEnum 把它们全部弹出。
+        Opcode::MakeEnum => Ok(-operands[2].as_immd()),
         _ => Ok(0),
     }
 }
@@ -504,6 +509,8 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         Opcode::MakeStructField => vec![operands[0], operands[2]],
         Opcode::PropGet => vec![operands[1]],
         Opcode::PropSet => vec![operands[0], operands[2]],
+        Opcode::TypeTag => vec![operands[1]],
+        Opcode::EnumField => vec![operands[1]],
         // 调用
         Opcode::CallEx => vec![operands[0]],
         Opcode::CallNative => vec![operands[0]],
@@ -550,6 +557,9 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::IndexGet
         | Opcode::MakeSlice
         | Opcode::MakeStruct
+        | Opcode::MakeEnum
+        | Opcode::TypeTag
+        | Opcode::EnumField
         | Opcode::PropGet
         | Opcode::LoadCapture
         | Opcode::MakeFuncObj

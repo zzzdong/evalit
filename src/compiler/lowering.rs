@@ -1,13 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::syntax::*;
-use super::typing::{TypeContext, TypeDef};
+use super::typing::{TypeContext, VariantFieldTypes};
 use crate::compiler::ir::{
     BlockId, FuncParam, FuncSignature, FunctionBuilder, InstBuilder, IrBuilder, IrFunction, IrUnit,
     Name, Value, instruction::MethodTarget,
 };
 use crate::compiler::symbol::SymbolTable;
-use crate::compiler::typing::{FunctionDef, StructDef};
+use crate::compiler::typing::FunctionDef;
 use crate::{
     Environment,
     bytecode::{FunctionId, Opcode, Primitive},
@@ -341,6 +341,193 @@ impl<'a> ASTLower<'a> {
         self.symbols.leave_scope();
     }
 
+    fn lower_match(&mut self, expr: MatchExpression) -> Value {
+        let MatchExpression { scrutinee, arms } = expr;
+        let scrutinee_value = self.lower_expression(*scrutinee);
+        let scrutinee_var = self.builder.alloc();
+        self.builder.assign(scrutinee_var, scrutinee_value);
+        let result = self.builder.alloc();
+
+        if arms.is_empty() {
+            self.builder
+                .assign(result, Value::Primitive(Primitive::Null));
+            return result;
+        }
+
+        let merge = self.create_block("match_merge");
+        let unmatched = self.create_block("match_unmatched");
+        let arm_count = arms.len();
+
+        for (index, arm) in arms.into_iter().enumerate() {
+            let next_test = if index + 1 == arm_count {
+                unmatched
+            } else {
+                self.create_block("match_next")
+            };
+
+            let binding_names = collect_pattern_bindings(&arm.pattern);
+            self.symbols.enter_scope();
+            let mut bindings = BTreeMap::new();
+            for name in binding_names {
+                let variable = self.builder.alloc();
+                self.symbols.insert(&name, Variable::new(variable));
+                bindings.insert(name, variable);
+            }
+
+            self.lower_pattern_tests(&arm.pattern, scrutinee_var, &bindings, next_test);
+
+            let body_block = self.create_block("match_arm");
+            if let Some(guard) = arm.guard {
+                let condition = self.lower_expression(guard);
+                self.builder.br_if(condition, body_block, next_test);
+            } else {
+                self.builder.jump(body_block);
+            }
+
+            self.builder.switch_to_block(body_block);
+            let value = self.lower_match_arm_body(arm.body);
+            self.builder.assign(result, value);
+            self.builder.jump(merge);
+            self.symbols.leave_scope();
+
+            self.builder.switch_to_block(next_test);
+        }
+
+        self.builder.trap("non-exhaustive match");
+        self.builder.switch_to_block(merge);
+        result
+    }
+
+    fn lower_match_arm_body(&mut self, body: MatchArmBody) -> Value {
+        match body {
+            MatchArmBody::Expression(expression) => self.lower_expression(expression),
+            MatchArmBody::Block(block) => {
+                self.symbols.enter_scope();
+                let mut result = None;
+                let len = block.0.len();
+                for (index, statement) in block.0.into_iter().enumerate() {
+                    if index + 1 == len {
+                        match statement.node {
+                            Statement::Expression(expression) => {
+                                result = Some(self.lower_expression(expression));
+                            }
+                            node => {
+                                self.lower_statement(AstNode::new(node, statement.span));
+                            }
+                        }
+                    } else {
+                        self.lower_statement(statement);
+                    }
+                }
+                self.symbols.leave_scope();
+                result.unwrap_or(Value::Primitive(Primitive::Null))
+            }
+        }
+    }
+
+    fn lower_condition_or_fail(&mut self, condition: Value, fail: BlockId) {
+        let next = self.create_block("match_test_next");
+        self.builder.br_if(condition, next, fail);
+        self.builder.switch_to_block(next);
+    }
+
+    fn lower_pattern_tests(
+        &mut self,
+        pattern: &Pattern,
+        value: Value,
+        bindings: &BTreeMap<String, Value>,
+        fail: BlockId,
+    ) {
+        match pattern {
+            Pattern::Wildcard => {}
+            Pattern::Identifier(ident) => {
+                if let Some(binding) = bindings.get(ident.name()) {
+                    self.builder.assign(*binding, value);
+                }
+            }
+            Pattern::Literal(literal) => {
+                let literal_value = self.lower_literal(literal.clone());
+                let condition = self.builder.binop(Opcode::Equal, value, literal_value);
+                self.lower_condition_or_fail(condition, fail);
+            }
+            Pattern::Tuple(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let index = Value::Primitive(Primitive::Integer(index as i64));
+                    let field = self.builder.index_get(value, index);
+                    self.lower_pattern_tests(item, field, bindings, fail);
+                }
+            }
+            Pattern::Struct(pattern) => {
+                let expected = self.builder.load_constant(pattern.name.clone().into());
+                let actual = self.builder.type_tag(value);
+                let condition = self.builder.binop(Opcode::Equal, actual, expected);
+                self.lower_condition_or_fail(condition, fail);
+                for field in &pattern.fields {
+                    let field_value = self.builder.get_property(value, &field.name);
+                    self.lower_pattern_tests(&field.pattern, field_value, bindings, fail);
+                }
+            }
+            Pattern::Enum(pattern) => {
+                let (enum_name, variant_name, variant_fields) = {
+                    let Some((_, enum_def, variant)) =
+                        self.type_cx.resolve_variant_path(&pattern.path)
+                    else {
+                        unreachable!("enum variant path not found")
+                    };
+                    (
+                        enum_def.name.clone(),
+                        variant.name.clone(),
+                        variant.fields.clone(),
+                    )
+                };
+                let tag = format!("{enum_name}::{variant_name}");
+                let expected = self.builder.load_constant(tag.into());
+                let actual = self.builder.type_tag(value);
+                let condition = self.builder.binop(Opcode::Equal, actual, expected);
+                self.lower_condition_or_fail(condition, fail);
+
+                match (&pattern.fields, &variant_fields) {
+                    (PatternFields::Unit, VariantFieldTypes::Unit) => {}
+                    (PatternFields::Tuple(items), VariantFieldTypes::Tuple(_)) => {
+                        for (index, item) in items.iter().enumerate() {
+                            let field = self.builder.enum_field(value, index);
+                            self.lower_pattern_tests(item, field, bindings, fail);
+                        }
+                    }
+                    (PatternFields::Struct { fields, .. }, VariantFieldTypes::Struct(types)) => {
+                        for field in fields {
+                            let Some(index) =
+                                types.iter().position(|(name, _)| name == &field.name)
+                            else {
+                                unreachable!("enum field not found")
+                            };
+                            let field_value = self.builder.enum_field(value, index);
+                            self.lower_pattern_tests(&field.pattern, field_value, bindings, fail);
+                        }
+                    }
+                    _ => unreachable!("invalid enum pattern shape"),
+                }
+            }
+            Pattern::Or(alternatives) => {
+                let success = self.create_block("match_or_success");
+                let count = alternatives.len();
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let next = if index + 1 == count {
+                        fail
+                    } else {
+                        self.create_block("match_or_next")
+                    };
+                    self.lower_pattern_tests(alternative, value, bindings, next);
+                    self.builder.jump(success);
+                    if index + 1 < count {
+                        self.builder.switch_to_block(next);
+                    }
+                }
+                self.builder.switch_to_block(success);
+            }
+        }
+    }
+
     fn lower_function_item(&mut self, fn_item: FunctionItem) -> Value {
         let FunctionItem {
             name, params, body, ..
@@ -512,6 +699,8 @@ impl<'a> ASTLower<'a> {
             Expression::PropertySet(expr) => self.lower_set_property(expr),
             Expression::CallMethod(expr) => self.lower_call_method(expr),
             Expression::StructExpr(expr) => self.lower_struct_expr(expr),
+            Expression::Match(expr) => self.lower_match(expr),
+            Expression::Path(path) => self.lower_enum_unit_path(&path),
             _ => unimplemented!("{:?}", expr),
         }
     }
@@ -571,7 +760,7 @@ impl<'a> ASTLower<'a> {
     }
 
     fn lower_struct_expr(&mut self, expr: StructExpression) -> Value {
-        let StructExpression { name, fields } = expr;
+        let StructExpression { path, fields } = expr;
 
         // 显式字段按源码顺序求值；顺序决定常量池下标与 MakeStructField 发射顺序。
         // 语义层已经拒绝重复字段，这里的位置表只是防御性保证产物仍然确定。
@@ -588,29 +777,59 @@ impl<'a> ASTLower<'a> {
             }
         }
 
-        let decl = self
-            .type_cx
-            .get_type_def(name.node())
-            .expect("struct not found");
-        if let TypeDef::Struct(StructDef {
-            fields: decl_fields,
-            ..
-        }) = decl
-        {
-            for field in decl_fields.keys() {
-                if !positions.contains_key(field) {
+        if let Some((_, struct_def)) = self.type_cx.resolve_struct_path(&path) {
+            let struct_name = struct_def.name.clone();
+            let decl_fields: Vec<String> = struct_def.fields.keys().cloned().collect();
+            for field in decl_fields {
+                if !positions.contains_key(&field) {
                     positions.insert(field.clone(), ordered.len());
-                    ordered.push((field.clone(), Value::Primitive(Primitive::Null)));
+                    ordered.push((field, Value::Primitive(Primitive::Null)));
                 }
             }
+            let fields = ordered
+                .into_iter()
+                .map(|(name, value)| (self.builder.make_constant(name.into()), value))
+                .collect();
+            return self.builder.make_struct(&struct_name, fields);
         }
 
-        let fields = ordered
+        let (enum_name, variant_name, field_names): (String, String, Vec<String>) =
+            match self.type_cx.resolve_variant_path(&path) {
+                Some((_, enum_def, variant)) => match &variant.fields {
+                    VariantFieldTypes::Struct(fields) => (
+                        enum_def.name.clone(),
+                        variant.name.clone(),
+                        fields.iter().map(|(name, _)| name.clone()).collect(),
+                    ),
+                    _ => unreachable!("variant is not a struct variant"),
+                },
+                None => unreachable!("struct or enum variant not found"),
+            };
+        let values: Vec<Value> = field_names
             .into_iter()
-            .map(|(name, value)| (self.builder.make_constant(name.into()), value))
+            .map(|field| {
+                positions
+                    .get(&field)
+                    .map(|&index| ordered[index].1)
+                    .unwrap_or(Value::Primitive(Primitive::Null))
+            })
             .collect();
+        let tag = format!("{enum_name}::{variant_name}");
+        self.builder.make_enum(&tag, values)
+    }
 
-        self.builder.make_struct(fields)
+    fn lower_enum_unit_path(&mut self, path: &PathExpression) -> Value {
+        let (enum_name, variant_name) = {
+            let Some((_, enum_def, variant)) = self.type_cx.resolve_variant_path(path) else {
+                unreachable!("enum variant path not found")
+            };
+            match &variant.fields {
+                VariantFieldTypes::Unit => (enum_def.name.clone(), variant.name.clone()),
+                _ => unreachable!("variant path requires fields"),
+            }
+        };
+        self.builder
+            .make_enum(&format!("{enum_name}::{variant_name}"), Vec::new())
     }
 
     fn lower_call_method(&mut self, expr: CallMethodExpression) -> Value {
@@ -649,6 +868,22 @@ impl<'a> ASTLower<'a> {
 
     fn lower_call(&mut self, expr: CallExpression) -> Value {
         let CallExpression { func, args } = expr;
+
+        if let Expression::Path(path) = &func.node {
+            let (enum_name, variant_name) = {
+                let Some((_, enum_def, variant)) = self.type_cx.resolve_variant_path(path) else {
+                    unreachable!("enum variant path not found")
+                };
+                match &variant.fields {
+                    VariantFieldTypes::Tuple(_) => (enum_def.name.clone(), variant.name.clone()),
+                    _ => unreachable!("variant is not a tuple variant"),
+                }
+            };
+            let arg_vals = self.lower_args(args);
+            return self
+                .builder
+                .make_enum(&format!("{enum_name}::{variant_name}"), arg_vals);
+        }
 
         if let Expression::Identifier(ident) = &func.node {
             let name = ident.name().to_string();
@@ -980,3 +1215,46 @@ impl Variable {
 //         })))
 //     }
 // }
+
+fn collect_pattern_bindings(pattern: &Pattern) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_pattern_bindings_into(pattern, &mut names);
+    names
+}
+
+fn collect_pattern_bindings_into(pattern: &Pattern, names: &mut BTreeSet<String>) {
+    match pattern {
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::Identifier(ident) => {
+            names.insert(ident.name().to_string());
+        }
+        Pattern::Tuple(items) => {
+            for item in items {
+                collect_pattern_bindings_into(item, names);
+            }
+        }
+        Pattern::Struct(pattern) => {
+            for field in &pattern.fields {
+                collect_pattern_bindings_into(&field.pattern, names);
+            }
+        }
+        Pattern::Enum(pattern) => match &pattern.fields {
+            PatternFields::Unit => {}
+            PatternFields::Tuple(items) => {
+                for item in items {
+                    collect_pattern_bindings_into(item, names);
+                }
+            }
+            PatternFields::Struct { fields, .. } => {
+                for field in fields {
+                    collect_pattern_bindings_into(&field.pattern, names);
+                }
+            }
+        },
+        Pattern::Or(alternatives) => {
+            if let Some(first) = alternatives.first() {
+                collect_pattern_bindings_into(first, names);
+            }
+        }
+    }
+}

@@ -38,6 +38,7 @@ pub enum ErrKind {
     UnresovledType(String),
     DuplicateName(String),
     TypeMismatch { expected: Type, actual: Type },
+    NonExhaustiveMatch(String),
 }
 
 impl ErrKind {
@@ -103,9 +104,28 @@ pub struct FunctionDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum VariantFieldTypes {
+    Unit,
+    Tuple(Vec<Type>),
+    Struct(Vec<(String, Type)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub fields: VariantFieldTypes,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnumDef {
     pub name: String,
-    pub variants: Vec<(String, Option<Type>)>,
+    pub variants: Vec<EnumVariantDef>,
+}
+
+impl EnumDef {
+    pub fn variant(&self, name: &str) -> Option<&EnumVariantDef> {
+        self.variants.iter().find(|variant| variant.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +190,50 @@ impl TypeContext {
 
     pub fn get_function_def(&self, name: &str) -> Option<&FunctionDef> {
         self.functions.get(name).map(|v| &**v)
+    }
+
+    pub fn get_struct_def(&self, id: TypeId) -> Option<&StructDef> {
+        match self.type_defs.get(&id) {
+            Some(TypeDef::Struct(def)) => Some(def),
+            _ => None,
+        }
+    }
+
+    pub fn get_enum_def(&self, id: TypeId) -> Option<&EnumDef> {
+        match self.type_defs.get(&id) {
+            Some(TypeDef::Enum(def)) => Some(def),
+            _ => None,
+        }
+    }
+
+    /// 解析单段路径（结构体名）。
+    pub fn resolve_struct_path<'a>(
+        &'a self,
+        path: &PathExpression,
+    ) -> Option<(TypeId, &'a StructDef)> {
+        let [PathSeg::Name(name)] = path.0.as_slice() else {
+            return None;
+        };
+        let id = *self.name_to_id.get(name)?;
+        match self.type_defs.get(&id) {
+            Some(TypeDef::Struct(def)) => Some((id, def)),
+            _ => None,
+        }
+    }
+
+    /// 解析两段路径 `Enum::Variant`。
+    pub fn resolve_variant_path<'a>(
+        &'a self,
+        path: &PathExpression,
+    ) -> Option<(TypeId, &'a EnumDef, &'a EnumVariantDef)> {
+        let [PathSeg::Name(enum_name), PathSeg::Name(variant_name)] = path.0.as_slice() else {
+            return None;
+        };
+        let id = *self.name_to_id.get(enum_name)?;
+        let TypeDef::Enum(def) = self.type_defs.get(&id)? else {
+            return None;
+        };
+        Some((id, def, def.variant(variant_name)?))
     }
 
     pub fn check_type_def(&mut self, stmts: &[StatementNode]) -> Result<(), TypeError> {
@@ -257,18 +321,18 @@ impl TypeContext {
 
         let type_id = self.name_to_id.get(name).unwrap();
 
-        let fields: BTreeMap<String, Type> = fields
-            .iter()
-            .map(|field| {
-                self.resolve_type(&field.ty)
-                    .map(|ty| (field.name.clone(), ty))
-            })
-            .collect::<Result<_, TypeError>>()?;
+        let mut resolved = BTreeMap::new();
+        for field in fields {
+            let ty = self.resolve_type(&field.ty)?;
+            if resolved.insert(field.name.clone(), ty).is_some() {
+                return Err(ErrKind::DuplicateName(field.name.clone()).into());
+            }
+        }
 
         match self.type_defs.get_mut(type_id) {
             Some(TypeDef::Struct(struct_def)) => {
                 // update the struct definition
-                struct_def.fields = fields;
+                struct_def.fields = resolved;
             }
             _ => {
                 return Err(ErrKind::Message(format!("Type {} is not a struct", name)).into());
@@ -284,16 +348,41 @@ impl TypeContext {
         let type_id = self.name_to_id.get(name).unwrap();
 
         let mut enum_variants = Vec::new();
+        let mut seen_variants = BTreeSet::new();
 
         for variant in variants {
-            let EnumVariant { name, variant } = variant;
+            let EnumVariant { name, fields } = variant;
+            if !seen_variants.insert(name.clone()) {
+                return Err(ErrKind::DuplicateName(name.clone()).into());
+            }
 
-            let variant_type = variant
-                .as_ref()
-                .map(|ty| self.resolve_type(ty))
-                .transpose()?;
+            let fields = match fields {
+                VariantFields::Unit => VariantFieldTypes::Unit,
+                VariantFields::Tuple(types) => {
+                    let types = types
+                        .iter()
+                        .map(|ty| self.resolve_type(ty))
+                        .collect::<Result<Vec<_>, TypeError>>()?;
+                    VariantFieldTypes::Tuple(types)
+                }
+                VariantFields::Struct(fields) => {
+                    let mut resolved = Vec::new();
+                    let mut seen_fields = BTreeSet::new();
+                    for field in fields {
+                        if !seen_fields.insert(field.name.clone()) {
+                            return Err(ErrKind::DuplicateName(field.name.clone()).into());
+                        }
+                        let ty = self.resolve_type(&field.ty)?;
+                        resolved.push((field.name.clone(), ty));
+                    }
+                    VariantFieldTypes::Struct(resolved)
+                }
+            };
 
-            enum_variants.push((name.to_string(), variant_type));
+            enum_variants.push(EnumVariantDef {
+                name: name.to_string(),
+                fields,
+            });
         }
 
         match self.type_defs.get_mut(type_id) {
@@ -476,6 +565,10 @@ impl<'a> TypeChecker<'a> {
             }
             Pattern::Wildcard => Ok(()),
             Pattern::Literal(_literal) => Ok(()),
+            Pattern::Struct(_) | Pattern::Enum(_) | Pattern::Or(_) => Err(ErrKind::Message(
+                "only binding/tuple patterns are supported in for loops".into(),
+            )
+            .with_span(Span::new(0, 0))),
         }
     }
 
@@ -598,6 +691,7 @@ impl<'a> TypeChecker<'a> {
             Expression::PropertySet(prop) => self.check_property_set(prop),
             Expression::CallMethod(call) => self.check_call_method(call),
             Expression::StructExpr(struct_) => self.check_struct_expr(struct_),
+            Expression::Match(match_expr) => self.check_match(match_expr),
             Expression::Await(expr) => self.check_expression(expr),
             Expression::Try(expr) => self.check_expression(expr),
             // _ => Err(ErrKind::Message(format!("Unsupported expression: {:?}", expr.node)).into()),
@@ -606,9 +700,22 @@ impl<'a> TypeChecker<'a> {
         ret.map_err(|err| err.with_span(expr.span))
     }
 
-    fn check_path(&self, _path: &PathExpression) -> Result<Type, TypeError> {
-        // 路径表达式类型解析逻辑
-        Ok(Type::Any) // 暂定返回Any类型
+    fn check_path(&self, path: &PathExpression) -> Result<Type, TypeError> {
+        match self.type_cx.resolve_variant_path(path) {
+            Some((id, _, variant)) => match &variant.fields {
+                VariantFieldTypes::Unit => Ok(Type::Enum(id)),
+                _ => Err(ErrKind::Message(format!(
+                    "enum variant `{}` requires fields",
+                    variant.name
+                ))
+                .into()),
+            },
+            None => Err(ErrKind::Message(format!(
+                "unknown enum variant path `{}`",
+                path_display(path)
+            ))
+            .into()),
+        }
     }
 
     fn check_tuple(&mut self, _tuple: &TupleExpression) -> Result<Type, TypeError> {
@@ -667,14 +774,48 @@ impl<'a> TypeChecker<'a> {
         self.check_expression(&index.value)
     }
 
-    fn check_property_get(&mut self, _prop: &PropertyGetExpression) -> Result<Type, TypeError> {
-        // 属性获取类型解析逻辑
-        Ok(Type::Any) // 暂定返回Any类型
+    fn check_property_get(&mut self, prop: &PropertyGetExpression) -> Result<Type, TypeError> {
+        let object_type = self.check_expression(&prop.object)?;
+        if let Type::Struct(id) = object_type {
+            let def = self
+                .type_cx
+                .get_struct_def(id)
+                .ok_or_else(|| ErrKind::Message("unknown struct type".into()))?;
+            return def.fields.get(&prop.property).cloned().ok_or_else(|| {
+                ErrKind::Message(format!(
+                    "struct `{}` has no field `{}`",
+                    def.name, prop.property
+                ))
+                .into()
+            });
+        }
+        Ok(Type::Any)
     }
 
     fn check_property_set(&mut self, prop: &PropertySetExpression) -> Result<Type, TypeError> {
-        // 属性设置类型解析逻辑
-        self.check_expression(&prop.value)
+        let object_type = self.check_expression(&prop.object)?;
+        let value_type = self.check_expression(&prop.value)?;
+        if let Type::Struct(id) = object_type {
+            let def = self
+                .type_cx
+                .get_struct_def(id)
+                .ok_or_else(|| ErrKind::Message("unknown struct type".into()))?;
+            let expected = def.fields.get(&prop.property).cloned().ok_or_else(|| {
+                ErrKind::Message(format!(
+                    "struct `{}` has no field `{}`",
+                    def.name, prop.property
+                ))
+            })?;
+            if !Self::field_type_compatible(&expected, &value_type) {
+                return Err(ErrKind::TypeMismatch {
+                    expected,
+                    actual: value_type,
+                }
+                .with_span(prop.value.span()));
+            }
+            return Ok(value_type);
+        }
+        Ok(value_type)
     }
 
     fn check_call_method(&mut self, _call: &CallMethodExpression) -> Result<Type, TypeError> {
@@ -683,38 +824,603 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_struct_expr(&mut self, struct_expr: &StructExpression) -> Result<Type, TypeError> {
-        match self.type_cx.get_type_def(struct_expr.name.node()) {
-            Some(TypeDef::Struct(struct_def)) => {
-                for field in &struct_expr.fields {
-                    let field_type = self.check_expression(&field.value)?;
-                    if let Some(expected_type) = struct_def.fields.get(&field.name.node) {
-                        match expected_type {
-                            Type::Struct(_) | Type::Any => {
-                                continue;
+        let (result_type, fields): (Type, Vec<(String, Type)>) = if let Some((id, def)) =
+            self.type_cx.resolve_struct_path(&struct_expr.path)
+        {
+            (
+                Type::Struct(id),
+                def.fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), ty.clone()))
+                    .collect(),
+            )
+        } else if let Some((id, _, variant)) = self.type_cx.resolve_variant_path(&struct_expr.path)
+        {
+            let VariantFieldTypes::Struct(fields) = &variant.fields else {
+                return Err(ErrKind::Message(format!(
+                    "enum variant `{}` is not a struct variant",
+                    variant.name
+                ))
+                .into());
+            };
+            (Type::Enum(id), fields.clone())
+        } else {
+            return Err(ErrKind::UnresovledType(format!(
+                "`{}` is not a struct or enum variant",
+                path_display(&struct_expr.path)
+            ))
+            .into());
+        };
+
+        let field_map: BTreeMap<&str, &Type> = fields
+            .iter()
+            .map(|(name, ty)| (name.as_str(), ty))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for field in &struct_expr.fields {
+            if !seen.insert(field.name.node.as_str()) {
+                return Err(
+                    ErrKind::DuplicateName(field.name.node.clone()).with_span(field.name.span())
+                );
+            }
+            let Some(expected_type) = field_map.get(field.name.node.as_str()) else {
+                return Err(
+                    ErrKind::Message(format!("unknown field `{}`", field.name.node))
+                        .with_span(field.name.span()),
+                );
+            };
+            let field_type = self.check_expression(&field.value)?;
+            if !Self::field_type_compatible(expected_type, &field_type) {
+                return Err(TypeError::new(
+                    field.value.span(),
+                    ErrKind::Message(format!(
+                        "Expected type {:?} for field {:?}, found {:?}",
+                        expected_type, field.name, field_type
+                    )),
+                ));
+            }
+        }
+
+        // 既有语言语义：省略字段在运行期补 `null`，保持向后兼容。
+        Ok(result_type)
+    }
+
+    fn check_match(&mut self, match_expr: &MatchExpression) -> Result<Type, TypeError> {
+        let scrutinee_type = self.check_expression(&match_expr.scrutinee)?;
+        let mut arm_types = Vec::new();
+
+        for arm in &match_expr.arms {
+            let bindings = self.pattern_bindings(&arm.pattern, &scrutinee_type)?;
+            self.symbols.enter_scope();
+            for (name, ty) in bindings {
+                self.symbols.insert(name, ty);
+            }
+            let result = (|| -> Result<Type, TypeError> {
+                if let Some(guard) = &arm.guard {
+                    let guard_type = self.check_expression(guard)?;
+                    if guard_type != Type::Boolean && guard_type != Type::Any {
+                        return Err(ErrKind::TypeMismatch {
+                            expected: Type::Boolean,
+                            actual: guard_type,
+                        }
+                        .with_span(guard.span()));
+                    }
+                }
+                self.check_match_arm_body(&arm.body)
+            })();
+            self.symbols.leave_scope();
+            arm_types.push(result?);
+        }
+
+        self.check_match_exhaustive(&scrutinee_type, &match_expr.arms, match_expr)?;
+
+        let mut unified = Type::Any;
+        for arm_type in arm_types {
+            if arm_type == Type::Any {
+                continue;
+            }
+            if unified == Type::Any {
+                unified = arm_type;
+            } else if unified != arm_type {
+                return Err(ErrKind::TypeMismatch {
+                    expected: unified,
+                    actual: arm_type,
+                }
+                .into());
+            }
+        }
+        Ok(unified)
+    }
+
+    fn check_match_arm_body(&mut self, body: &MatchArmBody) -> Result<Type, TypeError> {
+        match body {
+            MatchArmBody::Expression(expr) => self.check_expression(expr),
+            MatchArmBody::Block(block) => {
+                self.symbols.enter_scope();
+                let result = (|| -> Result<Type, TypeError> {
+                    let mut tail_type = Type::Any;
+                    let len = block.0.len();
+                    for (index, statement) in block.0.iter().enumerate() {
+                        if index + 1 == len {
+                            if let Statement::Expression(expr) = &statement.node {
+                                tail_type = self.check_expression(expr)?;
+                                break;
                             }
-                            _ => {
-                                if field_type != *expected_type {
-                                    return Err(TypeError::new(
-                                        field.value.span(),
-                                        ErrKind::Message(format!(
-                                            "Expected type {:?} for field {:?}, found {:?}",
-                                            expected_type, field.name, field_type
-                                        )),
-                                    ));
+                        }
+                        self.check_statement(statement)?;
+                    }
+                    Ok(tail_type)
+                })();
+                self.symbols.leave_scope();
+                result
+            }
+        }
+    }
+
+    fn pattern_bindings(
+        &self,
+        pattern: &Pattern,
+        expected: &Type,
+    ) -> Result<BTreeMap<String, Type>, TypeError> {
+        let mut bindings = BTreeMap::new();
+        self.collect_pattern_bindings(pattern, expected, &mut bindings)?;
+        Ok(bindings)
+    }
+
+    fn collect_pattern_bindings(
+        &self,
+        pattern: &Pattern,
+        expected: &Type,
+        bindings: &mut BTreeMap<String, Type>,
+    ) -> Result<(), TypeError> {
+        match pattern {
+            Pattern::Wildcard => Ok(()),
+            Pattern::Identifier(ident) => {
+                if bindings
+                    .insert(ident.name().to_string(), expected.clone())
+                    .is_some()
+                {
+                    return Err(ErrKind::Message(format!(
+                        "identifier `{}` is bound more than once in this pattern",
+                        ident.name()
+                    ))
+                    .into());
+                }
+                Ok(())
+            }
+            Pattern::Literal(literal) => {
+                let actual = self.check_literal(literal)?;
+                if *expected != Type::Any && actual != Type::Any && *expected != actual {
+                    return Err(ErrKind::TypeMismatch {
+                        expected: expected.clone(),
+                        actual,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+            Pattern::Tuple(items) => {
+                if !matches!(expected, Type::Tuple | Type::Array | Type::Any) {
+                    return Err(ErrKind::Message(format!(
+                        "tuple pattern cannot match value of type {:?}",
+                        expected
+                    ))
+                    .into());
+                }
+                for item in items {
+                    self.collect_pattern_bindings(item, &Type::Any, bindings)?;
+                }
+                Ok(())
+            }
+            Pattern::Struct(pattern) => {
+                let Some((id, def)) = self
+                    .type_cx
+                    .get_type_id(&pattern.name)
+                    .and_then(|id| self.type_cx.get_struct_def(id).map(|def| (id, def)))
+                else {
+                    return Err(ErrKind::Message(format!(
+                        "`{}` is not a struct type",
+                        pattern.name
+                    ))
+                    .into());
+                };
+                if *expected != Type::Any && *expected != Type::Struct(id) {
+                    return Err(ErrKind::Message(format!(
+                        "struct pattern `{}` cannot match value of type {:?}",
+                        pattern.name, expected
+                    ))
+                    .into());
+                }
+                let mut seen = BTreeSet::new();
+                for field in &pattern.fields {
+                    if !seen.insert(field.name.as_str()) {
+                        return Err(ErrKind::Message(format!(
+                            "field `{}` is mentioned more than once in pattern",
+                            field.name
+                        ))
+                        .into());
+                    }
+                    let Some(field_type) = def.fields.get(&field.name) else {
+                        return Err(ErrKind::Message(format!(
+                            "struct `{}` has no field `{}`",
+                            def.name, field.name
+                        ))
+                        .into());
+                    };
+                    self.collect_pattern_bindings(&field.pattern, field_type, bindings)?;
+                }
+                if !pattern.rest {
+                    for field_name in def.fields.keys() {
+                        if !seen.contains(field_name.as_str()) {
+                            return Err(ErrKind::Message(format!(
+                                "pattern does not mention field `{field_name}`; use `..` to ignore remaining fields"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Enum(pattern) => {
+                let Some((enum_id, _, variant)) = self.type_cx.resolve_variant_path(&pattern.path)
+                else {
+                    return Err(ErrKind::Message(format!(
+                        "unknown enum variant path `{}`",
+                        path_display(&pattern.path)
+                    ))
+                    .into());
+                };
+                if *expected != Type::Any && *expected != Type::Enum(enum_id) {
+                    return Err(ErrKind::Message(format!(
+                        "enum pattern `{}` cannot match value of type {:?}",
+                        path_display(&pattern.path),
+                        expected
+                    ))
+                    .into());
+                }
+                match (&pattern.fields, &variant.fields) {
+                    (PatternFields::Unit, VariantFieldTypes::Unit) => Ok(()),
+                    (PatternFields::Tuple(items), VariantFieldTypes::Tuple(types)) => {
+                        if items.len() != types.len() {
+                            return Err(ErrKind::Message(format!(
+                                "variant `{}` expects {} fields, pattern has {}",
+                                variant.name,
+                                types.len(),
+                                items.len()
+                            ))
+                            .into());
+                        }
+                        for (item, ty) in items.iter().zip(types.iter()) {
+                            self.collect_pattern_bindings(item, ty, bindings)?;
+                        }
+                        Ok(())
+                    }
+                    (PatternFields::Struct { fields, rest }, VariantFieldTypes::Struct(types)) => {
+                        let type_map: BTreeMap<&str, &Type> =
+                            types.iter().map(|(n, t)| (n.as_str(), t)).collect();
+                        let mut seen = BTreeSet::new();
+                        for field in fields {
+                            if !seen.insert(field.name.as_str()) {
+                                return Err(ErrKind::Message(format!(
+                                    "field `{}` is mentioned more than once in pattern",
+                                    field.name
+                                ))
+                                .into());
+                            }
+                            let Some(ty) = type_map.get(field.name.as_str()) else {
+                                return Err(ErrKind::Message(format!(
+                                    "variant `{}` has no field `{}`",
+                                    variant.name, field.name
+                                ))
+                                .into());
+                            };
+                            self.collect_pattern_bindings(&field.pattern, ty, bindings)?;
+                        }
+                        if !rest {
+                            for (field_name, _) in types {
+                                if !seen.contains(field_name.as_str()) {
+                                    return Err(ErrKind::Message(format!(
+                                        "pattern does not mention field `{field_name}`; use `..` to ignore remaining fields"
+                                    ))
+                                    .into());
                                 }
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => Err(ErrKind::Message(format!(
+                        "pattern shape does not match enum variant `{}`",
+                        variant.name
+                    ))
+                    .into()),
+                }
+            }
+            Pattern::Or(alternatives) => {
+                if alternatives.is_empty() {
+                    return Err(ErrKind::Message("empty or-pattern".into()).into());
+                }
+                let mut common: Option<BTreeMap<String, Type>> = None;
+                for alternative in alternatives {
+                    let mut alt_bindings = BTreeMap::new();
+                    self.collect_pattern_bindings(alternative, expected, &mut alt_bindings)?;
+                    match &common {
+                        None => common = Some(alt_bindings),
+                        Some(first) => {
+                            if first.len() != alt_bindings.len()
+                                || first
+                                    .iter()
+                                    .any(|(name, ty)| alt_bindings.get(name) != Some(ty))
+                            {
+                                return Err(ErrKind::Message(
+                                    "all or-pattern alternatives must bind the same names with the same types".into(),
+                                )
+                                .into());
                             }
                         }
                     }
                 }
-
-                Ok(self.type_cx.get_type(struct_expr.name.node()).unwrap())
+                for (name, ty) in common.unwrap_or_default() {
+                    if bindings.insert(name.clone(), ty).is_some() {
+                        return Err(ErrKind::Message(format!(
+                            "identifier `{name}` is bound more than once in this pattern"
+                        ))
+                        .into());
+                    }
+                }
+                Ok(())
             }
-            Some(ty) => Err(TypeError::new(
-                struct_expr.name.span(),
-                ErrKind::Message(format!("Expected struct type, found {:?}", ty)),
-            )),
-            None => Err(ErrKind::UnresovledType(struct_expr.name.node().clone()).into()),
         }
+    }
+
+    fn check_match_exhaustive(
+        &self,
+        scrutinee_type: &Type,
+        arms: &[MatchArm],
+        _match_expr: &MatchExpression,
+    ) -> Result<(), TypeError> {
+        let mut rows = Vec::new();
+        for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
+            for pattern in expand_pattern_alternatives(&arm.pattern) {
+                rows.push(vec![pattern]);
+            }
+        }
+
+        let effective_type = self.infer_scrutinee_type(scrutinee_type, &rows);
+        if self.pattern_matrix_exhaustive(std::slice::from_ref(&effective_type), &rows) {
+            Ok(())
+        } else {
+            Err(ErrKind::NonExhaustiveMatch(format!(
+                "match on value of type {:?} is not exhaustive",
+                scrutinee_type
+            ))
+            .into())
+        }
+    }
+
+    /// 未标注类型的参数/宿主值在类型检查里是 `Any`；若模式全部指向同一个
+    /// 枚举/结构体，就用该 ADT 类型做穷尽性分析，避免动态语言写法被迫写 `_`。
+    fn infer_scrutinee_type(&self, scrutinee_type: &Type, rows: &[Vec<Pattern>]) -> Type {
+        if *scrutinee_type != Type::Any {
+            return scrutinee_type.clone();
+        }
+        let mut inferred: Option<Type> = None;
+        for row in rows {
+            let Some(pattern) = row.first() else {
+                continue;
+            };
+            let candidate = match pattern {
+                Pattern::Wildcard | Pattern::Identifier(_) => continue,
+                Pattern::Enum(enum_pattern) => self
+                    .type_cx
+                    .resolve_variant_path(&enum_pattern.path)
+                    .map(|(id, _, _)| Type::Enum(id)),
+                Pattern::Struct(struct_pattern) => self
+                    .type_cx
+                    .get_type_def(&struct_pattern.name)
+                    .and_then(|def| match def {
+                        TypeDef::Struct(def) => {
+                            self.type_cx.get_type_id(&def.name).map(Type::Struct)
+                        }
+                        _ => None,
+                    }),
+                Pattern::Literal(LiteralExpression::Boolean(_)) => Some(Type::Boolean),
+                _ => None,
+            };
+            let Some(candidate) = candidate else {
+                return Type::Any;
+            };
+            match &inferred {
+                Some(existing) if existing != &candidate => return Type::Any,
+                None => inferred = Some(candidate),
+                _ => {}
+            }
+        }
+        inferred.unwrap_or(Type::Any)
+    }
+
+    /// 模式矩阵穷尽性：把构造器（bool / enum / struct）逐列特化，
+    /// 递归检查每个构造器分支是否都被覆盖。无限值域类型（整数等）只有
+    /// 通配模式能覆盖。
+    fn pattern_matrix_exhaustive(&self, types: &[Type], rows: &[Vec<Pattern>]) -> bool {
+        if types.is_empty() {
+            return !rows.is_empty();
+        }
+        let ty = &types[0];
+        let rest_types = &types[1..];
+
+        let catch_all_row = |row: &Vec<Pattern>| {
+            row.first().is_some_and(|pattern| {
+                matches!(pattern, Pattern::Wildcard | Pattern::Identifier(_))
+            })
+        };
+
+        if !rows.is_empty() && rows.iter().all(catch_all_row) {
+            let rest_rows: Vec<Vec<Pattern>> = rows.iter().map(|row| row[1..].to_vec()).collect();
+            return self.pattern_matrix_exhaustive(rest_types, &rest_rows);
+        }
+
+        let Some(constructors) = self.type_constructors(ty) else {
+            let wild_rows: Vec<Vec<Pattern>> = rows
+                .iter()
+                .filter(|row| catch_all_row(row))
+                .map(|row| row[1..].to_vec())
+                .collect();
+            return self.pattern_matrix_exhaustive(rest_types, &wild_rows);
+        };
+
+        if constructors.is_empty() {
+            return true;
+        }
+
+        for constructor in &constructors {
+            let mut specialized_rows = Vec::new();
+            for row in rows {
+                if catch_all_row(row) {
+                    let mut new_row = vec![Pattern::Wildcard; constructor.types.len()];
+                    new_row.extend(row[1..].iter().cloned());
+                    specialized_rows.push(new_row);
+                } else if let Some(patterns) = row
+                    .first()
+                    .and_then(|pattern| self.specialize_match_pattern(pattern, constructor))
+                {
+                    let mut new_row = patterns;
+                    new_row.extend(row[1..].iter().cloned());
+                    specialized_rows.push(new_row);
+                }
+            }
+            let mut new_types = constructor.types.clone();
+            new_types.extend(rest_types.iter().cloned());
+            if !self.pattern_matrix_exhaustive(&new_types, &specialized_rows) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn type_constructors(&self, ty: &Type) -> Option<Vec<MatchConstructor>> {
+        match ty {
+            Type::Boolean => Some(vec![
+                MatchConstructor {
+                    kind: MatchConstructorKind::Bool(true),
+                    types: Vec::new(),
+                    field_names: Vec::new(),
+                },
+                MatchConstructor {
+                    kind: MatchConstructorKind::Bool(false),
+                    types: Vec::new(),
+                    field_names: Vec::new(),
+                },
+            ]),
+            Type::Struct(id) => {
+                let def = self.type_cx.get_struct_def(*id)?;
+                Some(vec![MatchConstructor {
+                    kind: MatchConstructorKind::Struct(*id),
+                    types: def.fields.values().cloned().collect(),
+                    field_names: def.fields.keys().cloned().collect(),
+                }])
+            }
+            Type::Enum(id) => {
+                let def = self.type_cx.get_enum_def(*id)?;
+                let constructors = def
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        let (types, field_names) = match &variant.fields {
+                            VariantFieldTypes::Unit => (Vec::new(), Vec::new()),
+                            VariantFieldTypes::Tuple(types) => (types.clone(), Vec::new()),
+                            VariantFieldTypes::Struct(fields) => (
+                                fields.iter().map(|(_, ty)| ty.clone()).collect(),
+                                fields.iter().map(|(name, _)| name.clone()).collect(),
+                            ),
+                        };
+                        MatchConstructor {
+                            kind: MatchConstructorKind::EnumVariant {
+                                enum_id: *id,
+                                variant: variant.name.clone(),
+                            },
+                            types,
+                            field_names,
+                        }
+                    })
+                    .collect();
+                Some(constructors)
+            }
+            _ => None,
+        }
+    }
+
+    fn specialize_match_pattern(
+        &self,
+        pattern: &Pattern,
+        constructor: &MatchConstructor,
+    ) -> Option<Vec<Pattern>> {
+        match &constructor.kind {
+            MatchConstructorKind::Bool(expected) => match pattern {
+                Pattern::Literal(LiteralExpression::Boolean(actual)) if actual == expected => {
+                    Some(Vec::new())
+                }
+                _ => None,
+            },
+            MatchConstructorKind::Struct(expected_id) => {
+                let Pattern::Struct(struct_pattern) = pattern else {
+                    return None;
+                };
+                let (id, _) =
+                    self.type_cx
+                        .resolve_struct_path(&PathExpression(vec![PathSeg::Name(
+                            struct_pattern.name.clone(),
+                        )]))?;
+                if id != *expected_id {
+                    return None;
+                }
+                Some(self.extract_struct_fields(&constructor.field_names, &struct_pattern.fields))
+            }
+            MatchConstructorKind::EnumVariant {
+                enum_id,
+                variant: expected_variant,
+            } => {
+                let Pattern::Enum(enum_pattern) = pattern else {
+                    return None;
+                };
+                let (id, _, variant) = self.type_cx.resolve_variant_path(&enum_pattern.path)?;
+                if id != *enum_id || variant.name != *expected_variant {
+                    return None;
+                }
+                match &enum_pattern.fields {
+                    PatternFields::Unit => Some(Vec::new()),
+                    PatternFields::Tuple(items) => Some(items.clone()),
+                    PatternFields::Struct { fields, .. } => {
+                        Some(self.extract_struct_fields(&constructor.field_names, fields))
+                    }
+                }
+            }
+        }
+    }
+
+    fn extract_struct_fields(
+        &self,
+        field_names: &[String],
+        fields: &[PatternField],
+    ) -> Vec<Pattern> {
+        let mut extracted = vec![Pattern::Wildcard; field_names.len()];
+        for field in fields {
+            if let Some(index) = field_names.iter().position(|name| name == &field.name) {
+                extracted[index] = field.pattern.clone();
+            }
+        }
+        extracted
+    }
+
+    fn strict_type_compatible(expected: &Type, actual: &Type) -> bool {
+        *expected == Type::Any || expected == actual
+    }
+
+    fn field_type_compatible(expected: &Type, actual: &Type) -> bool {
+        if Self::strict_type_compatible(expected, actual) {
+            return true;
+        }
+        // 既有结构体语义允许用 `null` 初始化嵌套引用字段。
+        matches!(expected, Type::Struct(_) | Type::Enum(_)) && *actual == Type::Any
     }
 
     fn check_literal(&self, lit: &LiteralExpression) -> Result<Type, TypeError> {
@@ -833,6 +1539,46 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_call(&mut self, call: &CallExpression) -> Result<Type, TypeError> {
+        if let Expression::Path(path) = &call.func.node {
+            let Some((enum_id, _, variant)) = self.type_cx.resolve_variant_path(path) else {
+                return Err(ErrKind::Message(format!(
+                    "unknown enum variant path `{}`",
+                    path_display(path)
+                ))
+                .into());
+            };
+            let VariantFieldTypes::Tuple(field_types) = &variant.fields else {
+                return Err(ErrKind::Message(format!(
+                    "enum variant `{}` is not a tuple variant",
+                    variant.name
+                ))
+                .into());
+            };
+            if field_types.len() != call.args.len() {
+                return Err(ErrKind::Message(format!(
+                    "enum variant `{}` expects {} arguments, got {}",
+                    variant.name,
+                    field_types.len(),
+                    call.args.len()
+                ))
+                .into());
+            }
+            for (index, expected_type) in field_types.iter().enumerate() {
+                let arg_type = self.check_expression(&call.args[index])?;
+                if !Self::strict_type_compatible(expected_type, &arg_type) {
+                    return Err(ErrKind::Message(format!(
+                        "argument {} of `{}` has type {:?}, but expected {:?}",
+                        index + 1,
+                        variant.name,
+                        arg_type,
+                        expected_type
+                    ))
+                    .into());
+                }
+            }
+            return Ok(Type::Enum(enum_id));
+        }
+
         let func_type = self.check_expression(&call.func)?;
 
         // Handle Type::Any as compatible with any type
@@ -877,4 +1623,117 @@ impl<'a> TypeChecker<'a> {
             ),
         }
     }
+}
+
+fn path_display(path: &PathExpression) -> String {
+    path.0
+        .iter()
+        .map(|segment| match segment {
+            PathSeg::Name(name) => name.clone(),
+            PathSeg::Super => "super".to_string(),
+            PathSeg::Self_ => "self".to_string(),
+            PathSeg::Crate => "crate".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+struct MatchConstructor {
+    kind: MatchConstructorKind,
+    types: Vec<Type>,
+    field_names: Vec<String>,
+}
+
+enum MatchConstructorKind {
+    Bool(bool),
+    EnumVariant { enum_id: TypeId, variant: String },
+    Struct(TypeId),
+}
+
+/// 把模式里任意层级的 or-pattern 展开成不含 `Pattern::Or` 的候选模式。
+fn expand_pattern_alternatives(pattern: &Pattern) -> Vec<Pattern> {
+    match pattern {
+        Pattern::Or(alternatives) => alternatives
+            .iter()
+            .flat_map(expand_pattern_alternatives)
+            .collect(),
+        Pattern::Wildcard | Pattern::Identifier(_) | Pattern::Literal(_) => vec![pattern.clone()],
+        Pattern::Tuple(items) => expand_pattern_list(items)
+            .into_iter()
+            .map(Pattern::Tuple)
+            .collect(),
+        Pattern::Struct(struct_pattern) => expand_pattern_fields(&struct_pattern.fields)
+            .into_iter()
+            .map(|fields| {
+                Pattern::Struct(StructPattern {
+                    name: struct_pattern.name.clone(),
+                    fields,
+                    rest: struct_pattern.rest,
+                })
+            })
+            .collect(),
+        Pattern::Enum(enum_pattern) => match &enum_pattern.fields {
+            PatternFields::Unit => vec![pattern.clone()],
+            PatternFields::Tuple(items) => expand_pattern_list(items)
+                .into_iter()
+                .map(|items| {
+                    Pattern::Enum(EnumPattern {
+                        path: enum_pattern.path.clone(),
+                        fields: PatternFields::Tuple(items),
+                    })
+                })
+                .collect(),
+            PatternFields::Struct { fields, rest } => expand_pattern_fields(fields)
+                .into_iter()
+                .map(|fields| {
+                    Pattern::Enum(EnumPattern {
+                        path: enum_pattern.path.clone(),
+                        fields: PatternFields::Struct {
+                            fields,
+                            rest: *rest,
+                        },
+                    })
+                })
+                .collect(),
+        },
+    }
+}
+
+fn expand_pattern_list(patterns: &[Pattern]) -> Vec<Vec<Pattern>> {
+    let mut rows = vec![Vec::new()];
+    for pattern in patterns {
+        let alternatives = expand_pattern_alternatives(pattern);
+        rows = rows
+            .into_iter()
+            .flat_map(|row| {
+                alternatives.iter().map(move |alternative| {
+                    let mut next = row.clone();
+                    next.push(alternative.clone());
+                    next
+                })
+            })
+            .collect();
+    }
+    rows
+}
+
+fn expand_pattern_fields(fields: &[PatternField]) -> Vec<Vec<PatternField>> {
+    let mut rows = vec![Vec::new()];
+    for field in fields {
+        let alternatives = expand_pattern_alternatives(&field.pattern);
+        rows = rows
+            .into_iter()
+            .flat_map(|row| {
+                alternatives.iter().map(move |alternative| {
+                    let mut next = row.clone();
+                    next.push(PatternField {
+                        name: field.name.clone(),
+                        pattern: alternative.clone(),
+                    });
+                    next
+                })
+            })
+            .collect();
+    }
+    rows
 }

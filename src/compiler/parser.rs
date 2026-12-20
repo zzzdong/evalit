@@ -176,6 +176,11 @@ fn parse_statement(pair: Pair<Rule>) -> Result<StatementNode> {
             let stat = parse_if_statement(pair)?;
             Statement::If(stat)
         }
+        Rule::match_statement => {
+            let inner = pair.into_inner().next().unwrap();
+            let expression = parse_match_expression(inner)?;
+            Statement::Expression(expression)
+        }
         Rule::return_statement => {
             let stat = parse_return_statement(pair)?;
             Statement::Return(stat)
@@ -212,7 +217,7 @@ fn parse_enum_item(pair: Pair<Rule>) -> EnumItem {
 
     let name = pairs.next().unwrap().as_str().to_string();
 
-    // 字段列表在 grammar 里是可选的（`enum E {}`），没有 inner pair 时不能 unwrap。
+    // 变体列表在 grammar 里是可选的（`enum E {}`），没有 inner pair 时不能 unwrap。
     let variants = match pairs.next() {
         Some(list) => list.into_inner().map(parse_enum_field).collect(),
         None => Vec::new(),
@@ -224,13 +229,25 @@ fn parse_enum_item(pair: Pair<Rule>) -> EnumItem {
 fn parse_enum_field(pair: Pair<Rule>) -> EnumVariant {
     let mut pairs = pair.into_inner();
 
-    let name = pairs.next().unwrap();
-    let ty = pairs.next().map(|item| parse_type_expression(item));
+    let name = pairs.next().unwrap().as_str().to_string();
+    let fields = match pairs.next() {
+        None => VariantFields::Unit,
+        Some(list) => match list.as_rule() {
+            Rule::type_list => VariantFields::Tuple(
+                list.into_inner()
+                    .map(parse_type_expression)
+                    .collect::<Vec<_>>(),
+            ),
+            Rule::struct_field_list => VariantFields::Struct(
+                list.into_inner()
+                    .map(parse_struct_field)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => unreachable!("unknown enum variant payload: {list:?}"),
+        },
+    };
 
-    EnumVariant {
-        name: name.as_str().to_string(),
-        variant: ty,
-    }
+    EnumVariant { name, fields }
 }
 
 fn parse_struct_item(pair: Pair<Rule>) -> StructItem {
@@ -330,7 +347,8 @@ fn parse_while_statement(pair: Pair<Rule>) -> Result<WhileStatement> {
 fn parse_for_statement(pair: Pair<Rule>) -> Result<ForStatement> {
     let mut pairs = pair.into_inner();
 
-    let pat = parse_pattern(pairs.next().unwrap())?;
+    let pattern_pair = pairs.next().unwrap();
+    let pat = parse_pattern(pattern_pair)?;
     let iterable = parse_expression(pairs.next().unwrap())?;
     let body = parse_block(pairs.next().unwrap())?;
 
@@ -378,25 +396,222 @@ fn parse_return_statement(pair: Pair<Rule>) -> Result<ReturnStatement> {
 }
 
 fn parse_pattern(pair: Pair<Rule>) -> Result<Pattern> {
+    let mut alternatives = Vec::new();
+    for alt in pair.into_inner() {
+        alternatives.push(parse_alternative_pattern(alt)?);
+    }
+    if alternatives.len() == 1 {
+        Ok(alternatives.pop().unwrap())
+    } else {
+        Ok(Pattern::Or(alternatives))
+    }
+}
+
+fn parse_alternative_pattern(pair: Pair<Rule>) -> Result<Pattern> {
     let pat = pair.into_inner().next().unwrap();
 
     match pat.as_rule() {
         Rule::wildcard_pattern => Ok(Pattern::Wildcard),
         Rule::identifier => Ok(Pattern::Identifier(parse_identifier(pat)?)),
         Rule::literal => Ok(Pattern::Literal(parse_literal(pat)?)),
-        Rule::tuple_pattern => {
-            let mut tuple = Vec::new();
-            for item in pat.into_inner() {
-                match item.as_rule() {
-                    Rule::pattern => {
-                        tuple.push(parse_pattern(item)?);
-                    }
-                    _ => unreachable!("unknown tuple pattern part: {item:?}"),
-                }
+        Rule::literal_pattern => {
+            let literal_span = pat.as_span();
+            let mut inner = pat.into_inner();
+            let negative = inner
+                .peek()
+                .is_some_and(|pair| pair.as_rule() == Rule::negative_operator);
+            if negative {
+                inner.next();
             }
+            let literal = parse_literal(inner.next().unwrap())?;
+            if negative {
+                match literal {
+                    LiteralExpression::Integer(i) => {
+                        Ok(Pattern::Literal(LiteralExpression::Integer(-i)))
+                    }
+                    LiteralExpression::Float(f) => {
+                        Ok(Pattern::Literal(LiteralExpression::Float(-f)))
+                    }
+                    _ => Err(ParseError::with_message(
+                        literal_span,
+                        "only numeric literals can be negated in patterns",
+                    )),
+                }
+            } else {
+                Ok(Pattern::Literal(literal))
+            }
+        }
+        Rule::tuple_pattern => {
+            let tuple = pat
+                .into_inner()
+                .map(parse_pattern)
+                .collect::<Result<Vec<_>>>()?;
             Ok(Pattern::Tuple(tuple))
         }
+        Rule::struct_pattern => {
+            let mut inner = pat.into_inner();
+            let name_pair = inner.next().unwrap();
+            let name = name_pair.as_str().to_string();
+            let (fields, rest) = parse_pattern_fields(inner.next())?;
+            Ok(Pattern::Struct(StructPattern { name, fields, rest }))
+        }
+        Rule::enum_pattern => {
+            let mut inner = pat.into_inner();
+            let path_pair = inner.next().unwrap();
+            let path = parse_simple_path(path_pair)?;
+            let fields = match inner.next() {
+                None => PatternFields::Unit,
+                Some(list) => match list.as_rule() {
+                    Rule::enum_tuple_fields => PatternFields::Tuple(
+                        list.into_inner()
+                            .map(parse_pattern)
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                    Rule::enum_struct_fields => {
+                        let (fields, rest) = parse_pattern_fields(list.into_inner().next())?;
+                        PatternFields::Struct { fields, rest }
+                    }
+                    _ => unreachable!("unknown enum pattern fields: {list:?}"),
+                },
+            };
+            Ok(Pattern::Enum(EnumPattern { path, fields }))
+        }
         _ => unreachable!("unknown pattern: {pat:?}"),
+    }
+}
+
+fn parse_pattern_fields(pair: Option<Pair<Rule>>) -> Result<(Vec<PatternField>, bool)> {
+    let Some(list) = pair else {
+        return Ok((Vec::new(), false));
+    };
+    let mut fields = Vec::new();
+    let mut rest = false;
+    for item in list.into_inner() {
+        let item_span = item.as_span();
+        let inner = item.into_inner().next().unwrap();
+        match inner.as_rule() {
+            Rule::pattern_rest => {
+                if rest {
+                    return Err(ParseError::with_message(
+                        item_span,
+                        "`..` may appear at most once in a pattern",
+                    ));
+                }
+                rest = true;
+            }
+            Rule::pattern_field => {
+                if rest {
+                    return Err(ParseError::with_message(
+                        item_span,
+                        "`..` must be the last item in a pattern",
+                    ));
+                }
+                let mut parts = inner.into_inner();
+                let name_pair = parts.next().unwrap();
+                let name = name_pair.as_str().to_string();
+                let pattern = match parts.next() {
+                    Some(pattern_pair) => parse_pattern(pattern_pair)?,
+                    None => Pattern::Identifier(IdentifierExpression(AstNode::new(
+                        name.clone(),
+                        Span::from_pair(&name_pair),
+                    ))),
+                };
+                fields.push(PatternField { name, pattern });
+            }
+            _ => unreachable!("unknown pattern field: {inner:?}"),
+        }
+    }
+    Ok((fields, rest))
+}
+
+fn parse_match_expression(pair: Pair<Rule>) -> Result<ExpressionNode> {
+    let span = Span::from_pair(&pair);
+    let mut pairs = pair.into_inner();
+
+    let scrutinee = parse_expression(pairs.next().unwrap())?;
+    let mut arms = Vec::new();
+    for arm_pair in pairs {
+        if arm_pair.as_rule() != Rule::match_arm {
+            continue;
+        }
+        let arm_span = Span::from_pair(&arm_pair);
+        let mut parts = arm_pair.into_inner();
+        let pattern_pair = parts.next().unwrap();
+        let pattern = parse_pattern(pattern_pair)?;
+
+        let mut guard = None;
+        let mut body_pair = None;
+        for part in parts {
+            match part.as_rule() {
+                Rule::match_guard => {
+                    guard = Some(parse_expression(part.into_inner().next().unwrap())?);
+                }
+                Rule::match_arm_body => {
+                    body_pair = Some(part);
+                }
+                _ => {}
+            }
+        }
+        let body_pair = body_pair.unwrap();
+        let body_inner = body_pair.into_inner().next().unwrap();
+        let body = match body_inner.as_rule() {
+            Rule::block => MatchArmBody::Block(parse_block(body_inner)?),
+            Rule::expression | Rule::match_expression => {
+                MatchArmBody::Expression(parse_expression_node(body_inner)?)
+            }
+            Rule::match_return => {
+                let stmt_span = Span::from_pair(&body_inner);
+                let value = body_inner
+                    .into_inner()
+                    .next()
+                    .map(parse_expression)
+                    .transpose()?;
+                let stmt = Statement::Return(ReturnStatement { value });
+                MatchArmBody::Block(BlockStatement(vec![AstNode::new(stmt, stmt_span)]))
+            }
+            Rule::return_statement => {
+                let stmt_span = Span::from_pair(&body_inner);
+                let stmt = Statement::Return(parse_return_statement(body_inner)?);
+                MatchArmBody::Block(BlockStatement(vec![AstNode::new(stmt, stmt_span)]))
+            }
+            Rule::break_statement => {
+                let stmt_span = Span::from_pair(&body_inner);
+                MatchArmBody::Block(BlockStatement(vec![AstNode::new(
+                    Statement::Break,
+                    stmt_span,
+                )]))
+            }
+            Rule::continue_statement => {
+                let stmt_span = Span::from_pair(&body_inner);
+                MatchArmBody::Block(BlockStatement(vec![AstNode::new(
+                    Statement::Continue,
+                    stmt_span,
+                )]))
+            }
+            _ => unreachable!("unknown match arm body: {body_inner:?}"),
+        };
+        arms.push(MatchArm {
+            pattern,
+            guard,
+            body,
+            span: arm_span,
+        });
+    }
+
+    Ok(AstNode::new(
+        Expression::Match(MatchExpression {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        }),
+        span,
+    ))
+}
+
+fn parse_expression_node(pair: Pair<Rule>) -> Result<ExpressionNode> {
+    match pair.as_rule() {
+        Rule::expression => parse_expression(pair),
+        Rule::match_expression => parse_match_expression(pair),
+        _ => unreachable!("unexpected expression node: {pair:?}"),
     }
 }
 
@@ -463,6 +678,7 @@ fn parse_primary(pair: Pair<Rule>) -> Result<ExpressionNode> {
         Rule::expression => parse_expression(pair),
         Rule::grouped_expression => parse_expression(pair.into_inner().next().unwrap()),
         Rule::struct_expression => parse_struct_expression(pair),
+        Rule::match_expression => parse_match_expression(pair),
         _ => unreachable!("unknown primary: {:?}", pair),
     }
 }
@@ -725,21 +941,27 @@ fn parse_struct_expression(pair: Pair<Rule>) -> Result<ExpressionNode> {
 
     let mut pairs = pair.into_inner();
 
-    let name = pairs.next().unwrap();
-    let name_span = Span::from_pair(&name);
-    assert_eq!(name.as_rule(), Rule::identifier);
-    let name = name.as_str().to_string();
-
-    let fields = pairs.next().unwrap().into_inner();
-
-    let fields = fields
-        .map(|pair| parse_struct_expression_field(pair))
-        .collect::<Result<Vec<_>>>()?;
-
-    let expr = StructExpression {
-        name: AstNode::new(name, name_span),
-        fields,
+    let path_pair = pairs.next().unwrap();
+    let path_pair = if path_pair.as_rule() == Rule::struct_expression_path {
+        path_pair.into_inner().next().unwrap()
+    } else {
+        path_pair
     };
+    let path = match path_pair.as_rule() {
+        Rule::simple_path => parse_simple_path(path_pair)?,
+        Rule::identifier => PathExpression(vec![PathSeg::Name(path_pair.as_str().to_string())]),
+        _ => unreachable!("unknown struct expression path: {path_pair:?}"),
+    };
+
+    let fields = match pairs.next() {
+        Some(fields) => fields
+            .into_inner()
+            .map(parse_struct_expression_field)
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+
+    let expr = StructExpression { path, fields };
 
     Ok(AstNode::new(Expression::StructExpr(expr), span))
 }
@@ -749,8 +971,18 @@ fn parse_struct_expression_field(pair: Pair<Rule>) -> Result<StructExprField> {
 
     let name = pairs.next().unwrap();
     assert_eq!(name.as_rule(), Rule::identifier);
-    let name = AstNode::new(name.as_str().to_string(), Span::from_pair(&name));
-    let value = parse_expression(pairs.next().unwrap())?;
+    let name_span = Span::from_pair(&name);
+    let name = AstNode::new(name.as_str().to_string(), name_span);
+    let value = match pairs.next() {
+        Some(value_pair) => parse_expression(value_pair)?,
+        None => AstNode::new(
+            Expression::Identifier(IdentifierExpression(AstNode::new(
+                name.node.clone(),
+                name_span,
+            ))),
+            name_span,
+        ),
+    };
 
     Ok(StructExprField { name, value })
 }
@@ -1546,16 +1778,16 @@ mod test {
                 enum_item.variants[0],
                 EnumVariant {
                     name: "AA".to_string(),
-                    variant: None
+                    fields: VariantFields::Unit,
                 }
             );
 
-            // 检查第二个变体（值变体）
+            // 检查第二个变体（元组载荷）
             assert_eq!(
                 enum_item.variants[1],
                 EnumVariant {
                     name: "BB".to_string(),
-                    variant: Some(TypeExpression::Integer)
+                    fields: VariantFields::Tuple(vec![TypeExpression::Integer]),
                 }
             );
         } else {

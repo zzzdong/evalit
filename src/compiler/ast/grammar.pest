@@ -9,6 +9,7 @@ statement = {
   | item_statement
   | let_statement
   | if_statement
+  | match_statement
   | switch_statement
   | loop_statement
   | while_statement
@@ -47,7 +48,9 @@ enum_item = { "enum" ~ identifier ~ "{" ~ (enum_item_list ~ ","?)? ~ "}" }
 
 enum_item_list = { enum_field ~ ("," ~ enum_field)* }
 
-enum_field = { identifier ~ ("(" ~ type_expression ~ ")")?}
+enum_field = { identifier ~ ("(" ~ type_list? ~ ")" | "{" ~ (struct_field_list ~ ","?)? ~ "}")? }
+
+type_list = { type_expression ~ ("," ~ type_expression)* ~ ","? }
 
 
 /// Expression Statment
@@ -62,6 +65,25 @@ assignment = { ("=" ~ expression)? }
 
 /// If Statment
 if_statement = { "if" ~ expression ~ block ~ ("else" ~ (if_statement | block))? }
+
+/// Match Statement / Expression
+match_statement = { match_expression }
+
+match_expression = { "match" ~ scrutinee_expression ~ "{" ~ match_arm* ~ "}" }
+
+/// match 的 scrutinee 不允许裸结构体字面量（与 Rust 一致），避免把
+/// `match x { ... }` 里的 `{` 误认成 `x { ... }` 的字段列表。
+scrutinee_expression = { prefix_operator* ~ scrutinee_primary ~ postfix* ~ (infix_operator ~ prefix_operator* ~ scrutinee_primary ~ postfix*)* }
+
+scrutinee_primary = _{ grouped_expression | match_expression | atom }
+
+match_arm = { pattern ~ match_guard? ~ "=>" ~ match_arm_body ~ ","? }
+
+match_guard = { "if" ~ expression }
+
+match_arm_body = { block | match_expression | match_return | break_statement | continue_statement | expression }
+
+match_return = { "return" ~ expression? ~ ";"? }
 
 /// Switch Statment
 switch_statement = { "switch" ~ expression ~ "{" ~ case_statement_list ~ "}" }
@@ -94,13 +116,36 @@ break_statement = { "break" ~ ";" }
 block = { "{" ~ (statement | expression)* ~ "}" }
 
 /// Pattern
-pattern = { wildcard_pattern | identifier | literal | tuple_pattern }
+pattern = { alternative_pattern ~ ("|" ~ alternative_pattern)* }
+
+alternative_pattern = { wildcard_pattern | enum_pattern | struct_pattern | tuple_pattern | literal_pattern | identifier }
 
 /// Wildcard Pattern
 wildcard_pattern = { "_" }
 
+/// Literal Pattern (supports negative numeric literals)
+literal_pattern = { negative_operator? ~ literal }
+
 /// Tuple Pattern
-tuple_pattern = { "(" ~ (pattern ~ ",")* ~ pattern ~ ")" }
+tuple_pattern = { "(" ~ (pattern ~ ("," ~ pattern)* ~ ","?)? ~ ")" }
+
+/// Struct Pattern
+struct_pattern = { identifier ~ "{" ~ pattern_field_list? ~ "}" }
+
+/// Enum Variant Pattern
+enum_pattern = { simple_path ~ (enum_tuple_fields | enum_struct_fields)? }
+
+enum_tuple_fields = { "(" ~ (pattern ~ ("," ~ pattern)* ~ ","?)? ~ ")" }
+
+enum_struct_fields = { "{" ~ pattern_field_list? ~ "}" }
+
+pattern_field_list = { pattern_field_item ~ ("," ~ pattern_field_item)* ~ ","? }
+
+pattern_field_item = { pattern_rest | pattern_field }
+
+pattern_rest = { ".." }
+
+pattern_field = { identifier ~ (":" ~ pattern)? }
 
 /// Expression
 expression = { prefix_operator* ~ primary ~ postfix* ~ (infix_operator ~ prefix_operator* ~ primary ~ postfix*)* }
@@ -120,22 +165,24 @@ type_tuple        = { "(" ~ (((type_expression ~ ",")+ ~ type_expression) | (typ
 type_array        = { "[" ~ "]" ~ type_expression }
 
 /// Primary
-primary = _{ struct_expression | grouped_expression | atom }
+primary = _{ match_expression | struct_expression | grouped_expression | atom }
 
 /// Grouped Expression
 grouped_expression = { "(" ~ expression ~ ")" }
 
-/// Struct Expression
+/// Struct Expression / Enum Struct Variant Expression
 struct_expression = {
-    identifier ~ "{" ~ struct_expr_fields ~ "}"
+    struct_expression_path ~ "{" ~ struct_expr_fields? ~ "}"
 }
+
+struct_expression_path = { simple_path | identifier }
 
 struct_expr_fields = {
     struct_expr_field ~ ("," ~ struct_expr_field)* ~ ","?
 } 
 
 struct_expr_field = {
-    identifier ~ ":" ~ expression
+    identifier ~ (":" ~ expression)?
 }
 
 
@@ -453,6 +500,7 @@ keywords = _{
   | "return"
   | "if"
   | "else"
+  | "match"
   | "for"
   | "in"
   | "while"

@@ -305,11 +305,29 @@ pub enum Instruction {
     },
     MakeStruct {
         dst: Value,
+        name: Value,
     },
     MakeStructField {
         object: Value,
         field: Value,
         value: Value,
+    },
+    MakeEnum {
+        dst: Value,
+        tag: Value,
+        fields: Vec<Value>,
+    },
+    TypeTag {
+        dst: Value,
+        object: Value,
+    },
+    EnumField {
+        dst: Value,
+        object: Value,
+        index: usize,
+    },
+    Trap {
+        message: Value,
     },
 
     // Iteration Instructions
@@ -357,6 +375,7 @@ impl Instruction {
                 | Instruction::Return { .. }
                 | Instruction::Jump { .. }
                 | Instruction::BrIf { .. }
+                | Instruction::Trap { .. }
         )
     }
 
@@ -484,12 +503,16 @@ impl Instruction {
                 value,
             } => (vec![], vec![*object, *index, *value]),
             Instruction::MakeSlice { dst, object, range } => (vec![*dst], vec![*object, *range]),
-            Instruction::MakeStruct { dst } => (vec![*dst], vec![]),
+            Instruction::MakeStruct { dst, .. } => (vec![*dst], vec![]),
             Instruction::MakeStructField {
                 object,
                 field,
                 value,
             } => (vec![], vec![*object, *field, *value]),
+            Instruction::MakeEnum { dst, fields, .. } => (vec![*dst], fields.clone()),
+            Instruction::TypeTag { dst, object } => (vec![*dst], vec![*object]),
+            Instruction::EnumField { dst, object, .. } => (vec![*dst], vec![*object]),
+            Instruction::Trap { .. } => (vec![], vec![]),
             Instruction::Halt => (vec![], vec![]),
         }
     }
@@ -702,8 +725,8 @@ impl std::fmt::Display for Instruction {
             Instruction::MakeSlice { dst, object, range } => {
                 write!(f, "{dst} = make_slice {object}[{range}]")
             }
-            Instruction::MakeStruct { dst } => {
-                write!(f, "{dst} = make_struct")
+            Instruction::MakeStruct { dst, name } => {
+                write!(f, "{dst} = make_struct {name}")
             }
             Instruction::MakeStructField {
                 object,
@@ -712,6 +735,20 @@ impl std::fmt::Display for Instruction {
             } => {
                 write!(f, "{object}.{field} = {value}")
             }
+            Instruction::MakeEnum { dst, tag, fields } => {
+                write!(f, "{dst} = make_enum {tag}")?;
+                for field in fields {
+                    write!(f, ", {field}")?;
+                }
+                Ok(())
+            }
+            Instruction::TypeTag { dst, object } => {
+                write!(f, "{dst} = type_tag {object}")
+            }
+            Instruction::EnumField { dst, object, index } => {
+                write!(f, "{dst} = enum_field {object}[{index}]")
+            }
+            Instruction::Trap { message } => write!(f, "trap {message}"),
             Instruction::Halt => write!(f, "halt"),
         }
     }

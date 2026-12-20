@@ -723,9 +723,10 @@ impl VM {
             }
 
             Opcode::MakeStruct => {
+                let name = self.load_string(operands[1])?;
                 let struct_obj = self
                     .heap
-                    .alloc(Object::Struct(super::object::StructObject::new()));
+                    .alloc(Object::Struct(super::object::StructObject::with_type(name)));
                 self.set_value(operands[0], Value::Object(struct_obj))?;
             }
 
@@ -744,6 +745,62 @@ impl VM {
                 } else {
                     return Err(RuntimeError::invalid_operand(operands[0]));
                 }
+            }
+
+            Opcode::MakeEnum => {
+                let tag = self.load_string(operands[1])?;
+                let count = operands[2].as_immd();
+                if count < 0 {
+                    return Err(RuntimeError::internal("negative enum field count"));
+                }
+                let mut fields = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    fields.push(self.state.pop()?);
+                }
+                let enum_obj = self
+                    .heap
+                    .alloc(Object::Enum(super::object::EnumObject::new(tag, fields)));
+                self.set_value(operands[0], Value::Object(enum_obj))?;
+            }
+
+            Opcode::TypeTag => {
+                let value = self.get_value(operands[1])?;
+                let tag: Arc<str> = match value {
+                    Value::Object(obj) => match &*obj.borrow() {
+                        Object::Struct(st) => st.type_name_arc(),
+                        Object::Enum(en) => en.tag_arc(),
+                        _ => Arc::from(""),
+                    },
+                    _ => Arc::from(""),
+                };
+                self.set_value(operands[0], Value::String(tag))?;
+            }
+
+            Opcode::EnumField => {
+                let index = operands[2].as_immd();
+                if index < 0 {
+                    return Err(RuntimeError::internal("negative enum field index"));
+                }
+                let value = self.get_value(operands[1])?;
+                let field = match value {
+                    Value::Object(obj) => match &*obj.borrow() {
+                        Object::Enum(en) => en.get_field(index as usize),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let field = field.ok_or_else(|| {
+                    RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::IndexGet,
+                        format!("enum field {index} is not available"),
+                    )
+                })?;
+                self.set_value(operands[0], field)?;
+            }
+
+            Opcode::Trap => {
+                let message = self.load_string(operands[0])?;
+                return Err(RuntimeError::MatchError(message.to_string()));
             }
 
             Opcode::IndexSet => {
@@ -1076,7 +1133,36 @@ impl VM {
             (Value::Float(a), Value::Float(b)) => Ok(a == b),
             (Value::Char(a), Value::Char(b)) => Ok(a == b),
             (Value::String(a), Value::String(b)) => Ok(a == b),
-            (Value::Object(a), Value::Object(b)) => Ok(Gc::ptr_eq(a, b)),
+            (Value::Object(a), Value::Object(b)) => {
+                if Gc::ptr_eq(a, b) {
+                    return Ok(true);
+                }
+                let pair: Option<(Arc<str>, Vec<Value>, Arc<str>, Vec<Value>)> = {
+                    let left = a.borrow();
+                    let right = b.borrow();
+                    match (&*left, &*right) {
+                        (Object::Enum(left), Object::Enum(right)) => Some((
+                            left.tag_arc(),
+                            left.fields().to_vec(),
+                            right.tag_arc(),
+                            right.fields().to_vec(),
+                        )),
+                        _ => None,
+                    }
+                };
+                let Some((left_tag, left_fields, right_tag, right_fields)) = pair else {
+                    return Ok(false);
+                };
+                if left_tag != right_tag || left_fields.len() != right_fields.len() {
+                    return Ok(false);
+                }
+                for (left, right) in left_fields.into_iter().zip(right_fields) {
+                    if !self.equal_values(left, right)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             (Value::Object(obj), _) => obj
                 .borrow()
                 .equal(&rhs)

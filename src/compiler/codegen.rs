@@ -277,9 +277,11 @@ impl Codegen {
                         self.codes
                             .push(Bytecode::triple(Opcode::PropSet, object, property, value));
                     }
-                    Instruction::MakeStruct { dst } => {
+                    Instruction::MakeStruct { dst, name } => {
                         let dst = self.gen_operand(dst);
-                        self.codes.push(Bytecode::single(Opcode::MakeStruct, dst));
+                        let name = self.gen_operand(name);
+                        self.codes
+                            .push(Bytecode::double(Opcode::MakeStruct, dst, name));
                     }
                     Instruction::MakeStructField {
                         object,
@@ -295,6 +297,41 @@ impl Codegen {
                             field,
                             value,
                         ));
+                    }
+                    Instruction::MakeEnum { dst, tag, fields } => {
+                        let dst = self.gen_operand(dst);
+                        // 逆序压栈，VM 依次 pop 得到 fields[0..]。
+                        for field in fields.iter().rev() {
+                            let value = self.gen_operand(*field);
+                            self.codes.push(Bytecode::single(Opcode::Push, value));
+                        }
+                        let tag = self.gen_operand(tag);
+                        self.codes.push(Bytecode::triple(
+                            Opcode::MakeEnum,
+                            dst,
+                            tag,
+                            Operand::new_immd(fields.len() as isize),
+                        ));
+                    }
+                    Instruction::TypeTag { dst, object } => {
+                        let dst = self.gen_operand(dst);
+                        let object = self.gen_operand(object);
+                        self.codes
+                            .push(Bytecode::double(Opcode::TypeTag, dst, object));
+                    }
+                    Instruction::EnumField { dst, object, index } => {
+                        let dst = self.gen_operand(dst);
+                        let object = self.gen_operand(object);
+                        self.codes.push(Bytecode::triple(
+                            Opcode::EnumField,
+                            dst,
+                            object,
+                            Operand::new_immd(index as isize),
+                        ));
+                    }
+                    Instruction::Trap { message } => {
+                        let message = self.gen_operand(message);
+                        self.codes.push(Bytecode::single(Opcode::Trap, message));
                     }
 
                     // Iteration Instructions
