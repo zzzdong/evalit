@@ -13,7 +13,7 @@
 
 use super::module::{MirConstant, MirFunction, MirModule};
 
-// mod cfg_simplify;
+mod cfg_simplify;
 mod const_fold;
 mod dce;
 
@@ -171,9 +171,8 @@ impl Default for PassManager {
 pub fn build_default_pipeline() -> PassManager {
     let mut pm = PassManager::new();
     pm.add_pass(Box::new(const_fold::ConstFold));
+    pm.add_pass(Box::new(cfg_simplify::CfgSimplify));
     pm.add_pass(Box::new(dce::Dce));
-    // cfg_simplify 暂不加入（Step 3 后续补全，避免未实现模块编译失败）。
-    // pm.add_pass(Box::new(cfg_simplify::CfgSimplify));
     pm
 }
 
