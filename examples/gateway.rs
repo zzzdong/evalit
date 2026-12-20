@@ -170,12 +170,11 @@ async fn handle(
 async fn run_script(payload: EvalRequest) -> Result<serde_json::Value, String> {
     let mut env = Environment::new();
 
-    // 宿主数据 → 脚本（serde 桥接）。
+    // 宿主数据 → 脚本（serde 桥接，直通 VM 堆，无 JSON 中转）。
+    // `insert_serde` 会延迟到 VM 就绪后物化，因此这里不需要先拿到 VM。
     if let Some(vars) = payload.vars.as_object() {
         for (name, value) in vars {
-            // JSON 值可能含数组 / map（堆对象），只能在 VM 就绪后物化。
-            let value = value.clone();
-            env.insert_host(name.clone(), move |vm| evalit::json_to_value(&value, vm));
+            env.insert_serde(name.clone(), value.clone());
         }
     }
 
@@ -209,13 +208,10 @@ async fn run_script(payload: EvalRequest) -> Result<serde_json::Value, String> {
     // 超时护栏：脚本不能把请求拖死。
     let script = script.with_timeout(std::time::Duration::from_secs(5));
 
-    let value = script.run().await.map_err(|e| format!("{e:?}"))?;
-
-    // 脚本值 → JSON（serde 桥接）。
-    let json = value
-        .as_ref()
-        .map(evalit::value_to_json)
-        .transpose()
+    // 脚本值 → JSON（serde 直接反序列化，无 JSON 中转）。
+    let json = script
+        .run_serde::<serde_json::Value>()
+        .await
         .map_err(|e| format!("{e:?}"))?
         .unwrap_or(serde_json::Value::Null);
 

@@ -119,30 +119,63 @@ impl Script {
     }
 
     /// 同步执行并把结果转换成目标类型。
+    ///
+    /// 转换在 VM 析构**之前**完成：返回值里的对象持有指向 VM 堆的 GC 句柄，
+    /// VM 一旦被丢弃，句柄就不能再解引用。
     pub fn run_blocking_as<T: crate::runtime::FromValue + 'static>(
         self,
     ) -> Result<Option<T>, Error<'static>> {
-        let value = self.run_blocking()?;
-        match value {
-            Some(value) => match T::from_value(&value) {
-                Ok(converted) => Ok(Some(converted)),
-                Err(err) => Err(err.into()),
-            },
-            None => Ok(None),
-        }
+        let mut vm = self.build_vm();
+        let value = vm
+            .run()
+            .map_err(Error::from)?;
+        value
+            .map(|value| T::from_value(&value).map_err(Error::from))
+            .transpose()
     }
 
-    /// 异步执行并把结果转换成目标类型。
+    /// 异步执行并把结果转换成目标类型（转换时 VM 仍然存活）。
     pub async fn run_as<T: crate::runtime::FromValue + 'static>(
         self,
     ) -> Result<Option<T>, Error<'static>> {
-        let value = self.run().await?;
-        match value {
-            Some(value) => match T::from_value(&value) {
-                Ok(converted) => Ok(Some(converted)),
-                Err(err) => Err(err.into()),
-            },
-            None => Ok(None),
-        }
+        let mut vm = self.build_vm();
+        let value = vm
+            .run_async()
+            .await
+            .map_err(Error::from)?;
+        value
+            .map(|value| T::from_value(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    /// 同步执行并用 serde 把结果反序列化为任意 `T: DeserializeOwned`。
+    ///
+    /// 反序列化在 VM 析构前完成（对象值持有 VM 堆上的 GC 句柄）。
+    #[cfg(feature = "serde")]
+    pub fn run_blocking_serde<T: serde::de::DeserializeOwned + 'static>(
+        self,
+    ) -> Result<Option<T>, Error<'static>> {
+        let mut vm = self.build_vm();
+        let value = vm
+            .run()
+            .map_err(Error::from)?;
+        value
+            .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    /// 异步执行并用 serde 把结果反序列化为任意 `T: DeserializeOwned`。
+    #[cfg(feature = "serde")]
+    pub async fn run_serde<T: serde::de::DeserializeOwned + 'static>(
+        self,
+    ) -> Result<Option<T>, Error<'static>> {
+        let mut vm = self.build_vm();
+        let value = vm
+            .run_async()
+            .await
+            .map_err(Error::from)?;
+        value
+            .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
+            .transpose()
     }
 }

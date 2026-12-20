@@ -113,6 +113,39 @@ impl Environment {
             .insert(name.to_string(), EnvVariable::Value(value.into()));
     }
 
+    /// 注入任意 `T: Serialize` 作为脚本字段映射。
+    ///
+    /// 宿主不需要提前拿到 VM：数组 / map 会在 VM 就绪后物化（每执行一次脚本
+    /// 都重新物化一次）。字段名与 `rename` / `rename_all` / `skip` 按 serde 规则。
+    ///
+    /// ```ignore
+    /// let env = Environment::new().with_serde("user", user);
+    /// let script = Script::compile("return user.name;", env)?;
+    /// ```
+    #[cfg(feature = "serde")]
+    pub fn insert_serde<T: serde::Serialize + Send + Sync + 'static>(
+        &mut self,
+        name: impl ToString,
+        value: T,
+    ) {
+        let factory = move |vm: &mut crate::runtime::VM| super::serde_bridge::to_value(&value, vm);
+        self.symbols.insert(
+            name.to_string(),
+            EnvVariable::Deferred(DeferredValue::new(Vec::new(), Arc::new(factory))),
+        );
+    }
+
+    /// [`Environment::insert_serde`] 的链式版本。
+    #[cfg(feature = "serde")]
+    pub fn with_serde<T: serde::Serialize + Send + Sync + 'static>(
+        mut self,
+        name: impl ToString,
+        value: T,
+    ) -> Self {
+        self.insert_serde(name, value);
+        self
+    }
+
     /// 注入一个**需要堆**的宿主值。
     ///
     /// 值在 VM 就绪之后才物化（那时堆才存在），因此工厂拿到的是 `&mut VM`。

@@ -23,6 +23,13 @@ impl StructObject {
     pub fn get_field(&self, name: &str) -> Option<Value> {
         self.fields.get(name).cloned()
     }
+
+    /// 全部字段（按字段名排序），供 serde 桥接与宿主读回使用。
+    pub fn entries(&self) -> impl Iterator<Item = (String, Value)> + '_ {
+        self.fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+    }
 }
 
 impl Default for StructObject {

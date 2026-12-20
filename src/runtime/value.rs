@@ -117,10 +117,15 @@ impl Value {
     }
 
     /// 尝试作为映射获取（键值列表）。
+    ///
+    /// serde 桥接生成的是 `Ordinary` 对象，脚本结构体是 `Struct`：两者都能
+    /// 当字段映射读回，否则 `FromValue for HashMap/BTreeMap` 会误报类型错误。
     pub fn as_map(&self) -> Option<Vec<(String, Value)>> {
         match self {
             Value::Object(gc) => match &*gc.borrow() {
                 Object::Map(map) => Some(map.entries().collect()),
+                Object::Ordinary(obj) => Some(obj.properties()),
+                Object::Struct(st) => Some(st.entries().collect()),
                 _ => None,
             },
             _ => None,

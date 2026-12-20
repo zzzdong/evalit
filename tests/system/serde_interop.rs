@@ -7,7 +7,9 @@
 //! - 字段重命名（`rename` / `rename_all`）。
 #![cfg(feature = "serde")]
 
-use evalit::{Environment, Interpreter, VM, from_value, to_value};
+use std::collections::{BTreeMap, HashMap};
+
+use evalit::{Environment, Interpreter, Script, VM, from_value, to_value};
 use serde::{Deserialize, Serialize};
 
 /// 一个普通的数据 struct。
@@ -162,4 +164,118 @@ fn a_value_can_be_serialized_to_json() {
 
     let json = serde_json::to_string(&value).expect("serialization should succeed");
     assert!(json.contains("\"name\":\"Zoe\""), "unexpected json: {json}");
+}
+
+// ---------------------------------------------------------------------------
+// 直通桥接：不经 JSON 中转才能保持的语义
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_finite_floats_survive_the_bridge() {
+    let mut vm = vm();
+    let value = to_value(&f64::INFINITY, &mut vm).expect("conversion should succeed");
+    assert_eq!(from_value::<f64>(&value).expect("read back"), f64::INFINITY);
+}
+
+#[test]
+fn a_struct_object_can_be_read_back_as_a_map() {
+    let user = User {
+        id: 42,
+        name: "Ada".into(),
+        active: true,
+        tags: vec!["dev".into()],
+    };
+    let mut vm = vm();
+    let value = to_value(&user, &mut vm).expect("conversion should succeed");
+
+    let map: HashMap<String, serde_json::Value> =
+        from_value(&value).expect("deserialize object as map");
+    assert_eq!(map["id"], serde_json::Value::from(42));
+    assert_eq!(map["name"], serde_json::Value::from("Ada"));
+
+    let btree: BTreeMap<String, serde_json::Value> =
+        from_value(&value).expect("BTreeMap read back");
+    assert_eq!(btree, map.into_iter().collect());
+}
+
+#[test]
+fn serde_enums_round_trip_through_script_values() {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    enum Shape {
+        Unit,
+        Newtype(i64),
+        Pair(i64, String),
+        Named { x: i64, label: String },
+    }
+
+    let cases = [
+        Shape::Unit,
+        Shape::Newtype(9),
+        Shape::Pair(3, "three".into()),
+        Shape::Named {
+            x: 4,
+            label: "four".into(),
+        },
+    ];
+
+    let mut vm = vm();
+    for case in cases {
+        let value = to_value(&case, &mut vm).expect("enum should serialize");
+        let back: Shape = from_value(&value).expect("enum should deserialize");
+        assert_eq!(back, case);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// typed 注入 / 取回 API
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_data_can_be_injected_without_a_vm() {
+    let user = User {
+        id: 11,
+        name: "Grace".into(),
+        active: true,
+        tags: vec![],
+    };
+    let env = Environment::new().with_serde("user", user.clone());
+    let name = eval("return user.name;", env);
+    assert_eq!(name.as_string().map(|s| s.as_ref()), Some("Grace"));
+
+    // 读回整个对象要用 Script::run_blocking_serde：它在 VM 析构前完成转换。
+    let env = Environment::new().with_serde("user", user.clone());
+    let back: User = Script::compile("return user;", env)
+        .expect("compile")
+        .run_blocking_serde()
+        .expect("run")
+        .expect("script returns a value");
+    assert_eq!(back, user);
+}
+
+#[test]
+fn script_run_serde_returns_a_typed_struct() {
+    let user = User {
+        id: 12,
+        name: "Linus".into(),
+        active: true,
+        tags: vec!["os".into()],
+    };
+    let env = Environment::new().with_serde("user", user.clone());
+    let script = Script::compile("return user;", env).expect("compile");
+    let back: User = script
+        .run_blocking_serde()
+        .expect("run")
+        .expect("script returns a value");
+    assert_eq!(back, user);
+}
+
+#[test]
+fn script_run_serde_can_return_a_json_value() {
+    let env = Environment::new().with_serde("answer", 42u32);
+    let script = Script::compile("return answer;", env).expect("compile");
+    let json: serde_json::Value = script
+        .run_blocking_serde()
+        .expect("run")
+        .expect("script returns a value");
+    assert_eq!(json, serde_json::Value::from(42));
 }

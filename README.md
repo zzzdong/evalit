@@ -6,40 +6,59 @@ A toy interpreter.
 # example
 
 ```rust
-use evalit::{Interpreter, Evaluator};
+use evalit::{Environment, Interpreter};
 
 fn main() {
-    let mut env = Environment::new();
+    let env = Environment::new();
 
     let script = r#"
     fn fib(n) {
-        if n <= 0 {
-            return 0;
-        }
-        if n <= 2 {
-            return 1;
-        }
-
-        return fib(n-1) + fib(n-2);
+        if n <= 0 { return 0; }
+        if n <= 2 { return 1; }
+        return fib(n - 1) + fib(n - 2);
     }
 
     let sum = 0;
     for i in 0..=10 {
         sum += fib(i);
     }
-
     return sum;
     "#;
 
-    let retval = Interpreter::eval_script(script, env).unwrap();
-
-    println!("ret: {:?}", ret); 
-    // should output: 
-    // ret: Some(143)
+    let ret = Interpreter::eval(script, env).expect("script should evaluate");
+    println!("ret: {ret:?}");
+    // ret: Some(Int(143))
 }
-
-
 ```
+
+# Rust host 集成
+
+集成分两层：**数据**用 serde 桥接（字段映射），**行为**用宿主对象（方法与共享数据）。
+
+开启 `serde` feature 后，任意 `Serialize` / `DeserializeOwned` 的数据 struct 都能双向转换，
+且转换**直通脚本堆**，不经过 `serde_json::Value` 中转：
+
+```rust
+use evalit::{Environment, Script};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct User { id: u64, name: String }
+
+let env = Environment::new().with_serde("user", User { id: 1, name: "Ada".into() });
+let script = Script::compile("user.name = \"Bob\"; return user;", env)?;
+let user: User = script.run_blocking_serde()?.expect("script returns a value");
+assert_eq!(user.name, "Bob");
+```
+
+- `Environment::insert_serde` / `with_serde`：宿主无需先拿到 VM，数组 / map 会延迟物化。
+- `Script::run_serde` / `run_blocking_serde`：把脚本结果直接反序列化成 Rust 类型。
+- `to_value` / `from_value`：已经有 VM 或 `Value` 时的底层转换入口。
+- `HostObject`：字段读写直接落到宿主数据上，`obj.method()` 调用宿主方法，适合共享状态。
+- `json_to_value` / `value_to_json`：仅用于确实是 JSON 边界的场景（见 `examples/gateway.rs`）。
+
+需要异步执行时用 `Script::run()`（返回的 future 是 `Send`），CPU 密集脚本用
+`Script::run_blocking()` 配合 `tokio::task::spawn_blocking`。
 
 # syntax
 
