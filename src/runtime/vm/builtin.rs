@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::{stdlib::expect_exact, native::{NativeCall, NativeSpec}};
+use super::root::Root;
 
 /// 内建方法 id。
 ///
@@ -1553,14 +1554,19 @@ fn call_map(
     let result = vm.new_array(Vec::new());
     let _result_root = vm.root(&result);
 
-    // 先计算映射结果（在可变借用之外调用 vm.call_value）
+    // 先计算映射结果，每个中间结果都通过 vm.root() 钉住，并在 roots 列表中
+    // 保留直到数组填充完成，避免在 vm.call_value 触发 GC 时被回收。
     let mut mapped = Vec::new();
+    let mut roots: Vec<Root> = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
         let r = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        if let Some(r_root) = vm.root(&r) {
+            roots.push(r_root);
+        }
         mapped.push(r);
     }
 
-    // 填充结果数组
+    // 填充结果数组（此时不再调用 vm.call_value，可安全独占借用）
     let result_obj = result.as_object().unwrap();
     let mut borrowed = result_obj.borrow_mut();
     if let Object::Array(arr) = &mut *borrowed {

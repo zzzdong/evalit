@@ -5,7 +5,7 @@
 //! 特点：
 //! - 极快，整套应在秒级内跑完，适合每次改动的第一道关卡；
 //! - 只覆盖「每个语言都有的最小功能面」：算术、变量、分支、循环、函数、
-//!   容器，以及最常见的输入边界；
+//!   容器，以及最常见的输入边界和内建函数；
 //! - 断言刻意浅，只看「值对不对」，不检查字节码 / 不变量；
 //! - 深度语义验证交给 `feature` / `correctness` / `regression` 组件。
 //!
@@ -14,8 +14,6 @@
 //! ```text
 //! cargo test --test smoke
 //! ```
-//!
-//! 改动的验证顺序建议：`smoke` → `feature` → `system` → `correctness` → `regression`。
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -88,6 +86,40 @@ fn core_cases() -> Vec<ScriptCase> {
             Expect::Int(3),
         ),
         ScriptCase::new("no_explicit_return", "let x = 1; x + 1;", Expect::Null),
+        // --- 新增标准库全局函数冒烟 ---
+        ScriptCase::new("global_print", "print(1, 2, 3); return 0;", Expect::Int(0)),
+        ScriptCase::new("global_max", "return max(3, 7);", Expect::Int(7)),
+        ScriptCase::new("global_min", "return min(3, 7);", Expect::Int(3)),
+        ScriptCase::new("global_abs", "return abs(-5);", Expect::Int(5)),
+        ScriptCase::new("global_type_of", r#"return type_of(42);"#, Expect::Str("int")),
+        ScriptCase::new("global_is_int", "return is_int(42);", Expect::Bool(true)),
+        ScriptCase::new("global_to_string", r#"return to_string(42);"#, Expect::Str("42")),
+        // --- 新增标准库方法冒烟 ---
+        ScriptCase::new(
+            "array_push_pop",
+            "let a = [1, 2]; a.push(3); return a.pop();",
+            Expect::Int(3),
+        ),
+        ScriptCase::new(
+            "array_map",
+            "fn d(x) { return x * 2; } return [1, 2, 3].map(d)[1];",
+            Expect::Int(4),
+        ),
+        ScriptCase::new(
+            "string_slice",
+            r#"return "hello".slice(1, 4);"#,
+            Expect::Str("ell"),
+        ),
+        ScriptCase::new(
+            "string_to_uppercase",
+            r#"return "abc".to_uppercase();"#,
+            Expect::Str("ABC"),
+        ),
+        ScriptCase::new(
+            "map_merge",
+            r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#,
+            Expect::Int(2),
+        ),
     ]
 }
 
@@ -232,4 +264,92 @@ fn core_case_expectations_match_actual_results() {
         .expect("arithmetic case must exist");
     let value = eval_value(arithmetic.script);
     assert_expect(arithmetic.name, &value, &arithmetic.expect);
+}
+
+/// 新增标准库函数必须在冒烟层面可调用，不能编译错误或运行时异常。
+#[test]
+fn new_stdlib_functions_are_callable() {
+    let cases = [
+        ("print", "print('hello'); return 1;"),
+        ("println", "println('hello'); return 1;"),
+        ("format", r#"return format("{}", 42);"#),
+        ("max", "return max(1, 2);"),
+        ("min", "return min(1, 2);"),
+        ("abs", "return abs(-3);"),
+        ("clamp", "return clamp(5, 0, 10);"),
+        ("floor", "return floor(3.7);"),
+        ("ceil", "return ceil(3.2);"),
+        ("round", "return round(3.5);"),
+        ("sqrt", "return sqrt(16);"),
+        ("type_of", r#"return type_of(42);"#),
+        ("is_null", "return is_null(null);"),
+        ("is_bool", "return is_bool(true);"),
+        ("is_int", "return is_int(42);"),
+        ("is_float", "return is_float(3.14);"),
+        ("is_string", r#"return is_string("hi");"#),
+        ("is_object", "return is_object([1]);"),
+        ("is_function", "return is_function(fn() { return 1; });"),
+        ("to_int", "return to_int(3.7);"),
+        ("to_float", "return to_float(42);"),
+        ("to_bool", "return to_bool(1);"),
+        ("to_string", r#"return to_string(42);"#),
+        ("repr", "return repr(42);"),
+    ];
+    for (name, script) in cases {
+        let result = evalit::Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_ok(),
+            "stdlib function `{name}` ({script}) must not error, got {result:?}"
+        );
+        let value = result.unwrap().unwrap_or(Value::Null);
+        assert!(!matches!(value, Value::Null) || name == "print" || name == "println",
+            "stdlib function `{name}` ({script}) should not return null unexpectedly, got {value:?}");
+    }
+}
+
+/// 新增标准库方法必须在冒烟层面可调用。
+#[test]
+fn new_stdlib_methods_are_callable() {
+    let cases = [
+        ("string char_at", r#"return "abc".char_at(1);"#),
+        ("string char_code_at", r#"return "abc".char_code_at(1);"#),
+        ("string pad_start", r#"return "5".pad_start(2, "0");"#),
+        ("string pad_end", r#"return "5".pad_end(2, "0");"#),
+        ("string slice", r#"return "hello".slice(1, 4);"#),
+        ("string substring", r#"return "hello".substring(1, 4);"#),
+        ("string index_of", r#"return "hello".index_of("l");"#),
+        ("string last_index_of", r#"return "hello".last_index_of("l");"#),
+        ("string includes", r#"return "hello".includes("ell");"#),
+        ("string replace_all", r#"return "aaa".replace_all("a", "b");"#),
+        ("string to_string", r#"return 42.to_string();"#),
+        ("array join", r#"return [1, 2, 3].join();"#),
+        ("array concat", r#"return [1, 2].concat([3, 4]);"#),
+        ("array filter", r#"fn e(x) { return x > 1; } return [1, 2, 3].filter(e);"#),
+        ("array map", r#"fn d(x) { return x * 2; } return [1, 2, 3].map(d);"#),
+        ("array for_each", r#"let s = [0]; fn add(x) { s[0] = s[0] + x; } [1, 2, 3].for_each(add); return s[0];"#),
+        ("array reverse", "let a = [1, 2, 3]; a.reverse(); return a[0];"),
+        ("array sort", "let a = [3, 1, 2]; a.sort(); return a[0];"),
+        ("array shift", "let a = [1, 2, 3]; return a.shift();"),
+        ("array unshift", "let a = [1, 2]; a.unshift(0); return a[0];"),
+        ("array splice", "let a = [1, 2, 3, 4]; return a.splice(1, 2)[0];"),
+        ("array fill", "let a = [1, 2, 3]; a.fill(0); return a[0];"),
+        ("array every", r#"fn e(x) { return x > 0; } return [1, 2, 3].every(e);"#),
+        ("array some", r#"fn e(x) { return x > 2; } return [1, 2, 3].some(e);"#),
+        ("array reduce", r#"fn add(acc, x) { return acc + x; } return [1, 2, 3].reduce(add, 0);"#),
+        ("array entries", r#"return ["a", "b"].entries();"#),
+        ("array keys", r#"return ["a", "b"].keys();"#),
+        ("array values", r#"return ["a", "b"].values();"#),
+        ("number to_fixed", r#"return (3.14159).to_fixed(2);"#),
+        ("number is_integer", "return (42).is_integer();"),
+        ("number is_finite", "return (1.0).is_finite();"),
+        ("number sign", "return (-5).sign();"),
+        ("map merge", r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#),
+    ];
+    for (name, script) in cases {
+        let result = evalit::Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_ok(),
+            "stdlib method `{name}` ({script}) must not error, got {result:?}"
+        );
+    }
 }

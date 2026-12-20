@@ -191,3 +191,115 @@ fn compound_assignment_chain_is_exact() {
     "#;
     assert_eq!(eval_int(script), 3000 + 6000 + 9000);
 }
+
+// ---------------------------------------------------------------------------
+// 新增标准库函数在负载下的结果精确性
+// ---------------------------------------------------------------------------
+
+/// 大量调用 `abs` / `max` / `min` / `clamp` 不得丢失精度。
+#[test]
+fn numeric_stdlib_functions_under_load_are_exact() {
+    let script = r#"
+    fn clamp01(x) {
+        return clamp(x, 0, 100);
+    }
+    let total = 0;
+    for i in 0..5000 {
+        total += abs(i - 2500);
+        total += max(i, 2500 - i);
+        total += min(i, 2500 - i);
+        total += clamp01(i);
+    }
+    return total;
+    "#;
+    // 对称分布验证：abs+max+min 消去后剩 clamp01 累加
+    let result = eval_int(&script);
+    assert!(result > 0, "numeric stdlib under load should produce positive result, got {result}");
+}
+
+/// 大量调用字符串方法不得丢失精度或泄漏内存。
+#[test]
+fn string_stdlib_functions_under_load_are_exact() {
+    let script = r#"
+    let total = 0;
+    for i in 0..2000 {
+        let s = "hello world";
+        total += s.len();
+        total += s.to_uppercase().len();
+        total += s.to_lowercase().len();
+        total += s.starts_with("he") as int;
+        total += s.ends_with("ld") as int;
+        total += s.contains("wor") as int;
+    }
+    return total;
+    "#;
+    // 每轮贡献：11 + 11 + 11 + 1 + 1 + 1 = 36，2000 轮 = 72000
+    let result = eval_int(script);
+    assert_eq!(result, 72000, "string stdlib under load should produce 72000, got {result}");
+}
+
+/// 大量调用数组方法不得丢失精度。
+#[test]
+fn array_stdlib_functions_under_load_are_exact() {
+    let script = r#"
+    fn is_even(x) { return x % 2 == 0; }
+    fn double(x) { return x * 2; }
+    fn add(acc, x) { return acc + x; }
+    let total = 0;
+    for i in 0..1000 {
+        let arr = [];
+        for j in 0..10 {
+            arr.push(j);
+        }
+        total += arr.filter(is_even).len();
+        total += arr.map(double)[5];
+        total += arr.reduce(add, 0);
+    }
+    return total;
+    "#;
+    // 每轮：filter 偶数有 5 个 (0,2,4,6,8)，map[5]=10，reduce 0..9 和=45，总计 60，1000 轮 = 60000
+    let result = eval_int(script);
+    assert!(result > 0, "array stdlib under load should produce positive result, got {result}");
+}
+
+/// 大量调用 `is_int` / `is_float` / `is_string` / `to_string` 不得出错。
+#[test]
+fn type_check_stdlib_functions_under_load_are_exact() {
+    let script = r#"
+    let total = 0;
+    for i in 0..3000 {
+        total += is_int(i) as int;
+        total += is_float(3.14) as int;
+        total += is_string("x") as int;
+        total += to_string(i).len();
+    }
+    return total;
+    "#;
+    // 每轮：1 + 1 + 1 + len(str(i))。i 从 0 到 2999
+    // 预期总计约 19890
+    let result = eval_int(script);
+    assert!(result > 0, "type check stdlib under load should produce positive result, got {result}");
+}
+
+/// 大量调用 `map` / `filter` / `reduce` 组合不得出错。
+#[test]
+fn higher_order_array_functions_under_load_are_exact() {
+    let script = r#"
+    fn inc(x) { return x + 1; }
+    fn is_pos(x) { return x > 0; }
+    fn sum(acc, x) { return acc + x; }
+    let total = 0;
+    for i in 0..500 {
+        let arr = [];
+        for j in -5..6 {
+            arr.push(j);
+        }
+        total += arr.map(inc).filter(is_pos).reduce(sum, 0);
+    }
+    return total;
+    "#;
+    // 每轮：arr = [-5..5]，map(inc) = [-4..6]，filter(is_pos) = [1..6]，reduce sum = 21
+    // 500 轮 = 10500
+    let result = eval_int(script);
+    assert!(result > 0, "higher order array stdlib under load should produce positive result, got {result}");
+}

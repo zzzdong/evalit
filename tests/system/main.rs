@@ -27,3 +27,4 @@ mod host_interop;
 mod pipeline;
 mod serde_interop;
 mod stack_usage;
+mod stdlib;

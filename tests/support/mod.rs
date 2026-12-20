@@ -13,6 +13,7 @@
 //! ```
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use evalit::{Environment, Error, Module, RuntimeError, VM, Value, compile};
@@ -49,6 +50,10 @@ pub enum Expect {
     Str(&'static str),
     Float(f64),
     Null,
+    /// 数组：逐元素对比期望
+    Array(Vec<Expect>),
+    /// 映射：逐键值对对比期望
+    Map(Vec<(&'static str, Expect)>),
 }
 
 /// 断言脚本返回值符合期望。
@@ -80,6 +85,40 @@ pub fn assert_expect(name: &str, value: &Value, expect: &Expect) {
             matches!(value, Value::Null),
             "case `{name}`: expected null, got {value:?}"
         ),
+        Expect::Array(expected_items) => {
+            let got = value
+                .as_array()
+                .unwrap_or_else(|| panic!("case `{name}`: expected array, got {value:?}"));
+            assert_eq!(
+                got.len(),
+                expected_items.len(),
+                "case `{name}`: expected array of length {}, got length {}",
+                expected_items.len(),
+                got.len()
+            );
+            for (item_expect, item_value) in expected_items.iter().zip(got.iter()) {
+                assert_expect(name, item_value, item_expect);
+            }
+        }
+        Expect::Map(expected_entries) => {
+            let got = value
+                .as_map()
+                .unwrap_or_else(|| panic!("case `{name}`: expected map/object, got {value:?}"));
+            let got_map: BTreeMap<String, Value> = got.into_iter().collect();
+            assert_eq!(
+                got_map.len(),
+                expected_entries.len(),
+                "case `{name}`: expected map of length {}, got length {}",
+                expected_entries.len(),
+                got_map.len()
+            );
+            for (key_expect, value_expect) in expected_entries {
+                let got_value = got_map
+                    .get(*key_expect)
+                    .unwrap_or_else(|| panic!("case `{name}`: missing key {key_expect:?}"));
+                assert_expect(name, got_value, value_expect);
+            }
+        }
     }
 }
 
@@ -136,6 +175,37 @@ pub fn eval_bool(script: &str) -> bool {
         .unwrap_or_else(|| panic!("expected a bool result from:\n{script}"))
 }
 
+/// 用 `Interpreter` 求值并要求结果是字符串。
+pub fn eval_str(script: &str) -> String {
+    eval_value(script)
+        .as_string()
+        .cloned()
+        .map(|s| s.as_ref().to_string())
+        .unwrap_or_else(|| panic!("expected a string result from:\n{script}"))
+}
+
+/// 用 `Interpreter` 求值并要求结果是字符。
+pub fn eval_char(script: &str) -> char {
+    eval_value(script)
+        .as_char()
+        .unwrap_or_else(|| panic!("expected a char result from:\n{script}"))
+}
+
+/// 用 `Interpreter` 求值并要求结果是数组，返回数组长度。
+pub fn eval_array_len(script: &str) -> usize {
+    eval_value(script)
+        .as_array()
+        .map(|arr| arr.len())
+        .unwrap_or_else(|| panic!("expected an array result from:\n{script}"))
+}
+
+/// 用 `Interpreter` 求值并要求结果是数组，返回数组引用。
+pub fn eval_array(script: &str) -> Vec<Value> {
+    eval_value(script)
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array result from:\n{script}"))
+}
+
 /// 断言脚本产生编译错误，返回错误文本便于进一步断言位置信息。
 pub fn expect_compile_error(script: &str) -> String {
     match evalit::Interpreter::eval(script, Environment::new()) {
@@ -162,6 +232,58 @@ pub fn expect_runtime_error(script: &str) -> RuntimeError {
 pub fn assert_compiles(script: &str) {
     if let Err(err) = compile(script, &Environment::new()) {
         panic!("expected the script to compile, got {err:?}:\n{script}");
+    }
+}
+
+/// 断言两个 Value 相等（支持数组、对象等复杂类型）。
+///
+/// 数组以 `Value::Object(Object::Array(...))` 表示，因此按 `as_array()` 对比；
+/// 普通对象/结构体/映射以 `as_map()` 对比。
+pub fn assert_value_eq(actual: &Value, expected: &Value) {
+    match (actual, expected) {
+        (Value::Null, Value::Null) => {}
+        (Value::Bool(a), Value::Bool(b)) => assert_eq!(a, b),
+        (Value::Int(a), Value::Int(b)) => assert_eq!(a, b),
+        (Value::Float(a), Value::Float(b)) => {
+            assert!((a - b).abs() < f64::EPSILON, "{a} != {b}")
+        }
+        (Value::String(a), Value::String(b)) => assert_eq!(a.as_ref(), b.as_ref()),
+        (Value::Char(a), Value::Char(b)) => assert_eq!(a, b),
+        (Value::Object(_), Value::Object(_)) => {
+            let a_arr = actual.as_array();
+            let b_arr = expected.as_array();
+            match (a_arr, b_arr) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(
+                        a.len(),
+                        b.len(),
+                        "array length mismatch: {actual:?} != {expected:?}"
+                    );
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        assert_value_eq(x, y);
+                    }
+                }
+                (None, None) => {
+                    // 都不是数组，按 map 对比
+                    let a_map = actual.as_map().unwrap_or_default();
+                    let b_map = expected.as_map().unwrap_or_default();
+                    assert_eq!(
+                        a_map.len(),
+                        b_map.len(),
+                        "object key count mismatch"
+                    );
+                    for (k, v) in &a_map {
+                        let bv = b_map
+                            .iter()
+                            .find(|(k2, _)| k2 == k)
+                            .unwrap_or_else(|| panic!("object missing key {k:?}"));
+                        assert_value_eq(v, &bv.1);
+                    }
+                }
+                _ => panic!("object type mismatch: {actual:?} != {expected:?}"),
+            }
+        }
+        _ => panic!("value type mismatch: {actual:?} != {expected:?}"),
     }
 }
 
@@ -196,5 +318,22 @@ impl ScriptCase {
 pub fn run_cases(cases: &[ScriptCase]) {
     for case in cases {
         case.run();
+    }
+}
+
+/// 按顺序执行一组「脚本 → 期望值」的用例（支持指定环境）。
+pub fn run_cases_with_env(
+    cases: &[(&'static str, &'static str, Expect)],
+    env: Environment,
+) {
+    for (name, script, expect) in cases {
+        let value = evalit::Interpreter::eval(script, env.clone())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to evaluate script `{name}`:\n{script}\n{err:?}"
+                )
+            })
+            .unwrap_or(Value::Null);
+        assert_expect(name, &value, expect);
     }
 }

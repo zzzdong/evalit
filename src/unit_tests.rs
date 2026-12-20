@@ -357,3 +357,207 @@ mod errors {
         assert!(format!("{err:?}").contains("Overflow"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 新增标准库纯函数单元测试
+// ---------------------------------------------------------------------------
+
+/// 新增标准库函数通过 `Interpreter::eval` 验证其纯计算逻辑。
+/// 每个用例独立编译求值，互不污染状态。
+mod stdlib {
+    use crate::{Environment, Interpreter, Value};
+
+    fn eval(script: &str) -> Value {
+        Interpreter::eval(script, Environment::new())
+            .unwrap_or_else(|err| panic!("failed to evaluate {script:?}: {err:?}"))
+            .unwrap()
+    }
+
+    fn eval_int(script: &str) -> i64 {
+        eval(script)
+            .as_int()
+            .unwrap_or_else(|| panic!("expected an int result from {script:?}"))
+    }
+
+    #[test]
+    fn global_max_min_abs_clamp() {
+        assert_eq!(eval_int("return max(3, 7);"), 7);
+        assert_eq!(eval_int("return min(3, 7);"), 3);
+        assert_eq!(eval_int("return abs(-5);"), 5);
+        assert_eq!(eval_int("return clamp(5, 0, 10);"), 5);
+        assert_eq!(eval_int("return clamp(-5, 0, 10);"), 0);
+        assert_eq!(eval_int("return clamp(15, 0, 10);"), 10);
+    }
+
+    #[test]
+    fn global_floor_ceil_round() {
+        assert_eq!(eval_int("return floor(3.7);"), 3);
+        assert_eq!(eval_int("return floor(-3.7);"), -4);
+        assert_eq!(eval_int("return ceil(3.2);"), 4);
+        assert_eq!(eval_int("return ceil(-3.2);"), -3);
+        assert_eq!(eval_int("return round(3.5);"), 4);
+        assert_eq!(eval_int("return round(3.4);"), 3);
+        assert_eq!(eval_int("return round(3);"), 3);
+    }
+
+    #[test]
+    fn global_sqrt() {
+        assert!((eval("return sqrt(16);").as_float().unwrap() - 4.0).abs() < f64::EPSILON);
+        assert!((eval("return sqrt(2);").as_float().unwrap() - 1.41421356).abs() < 1e-4);
+    }
+
+    #[test]
+    fn global_type_of_and_is() {
+        assert_eq!(eval("return type_of(42);").as_string().unwrap().as_ref(), "int");
+        assert_eq!(eval("return type_of(3.14);").as_string().unwrap().as_ref(), "float");
+        assert_eq!(eval(r#"return type_of("hi");"#).as_string().unwrap().as_ref(), "string");
+        assert_eq!(eval("return type_of(true);").as_string().unwrap().as_ref(), "bool");
+        assert_eq!(eval("return type_of(null);").as_string().unwrap().as_ref(), "null");
+
+        assert!(eval("return is_null(null);").as_bool().unwrap());
+        assert!(!eval("return is_null(0);").as_bool().unwrap());
+        assert!(eval("return is_int(42);").as_bool().unwrap());
+        assert!(eval("return is_float(3.14);").as_bool().unwrap());
+        assert!(eval(r#"return is_string("hi");"#).as_bool().unwrap());
+    }
+
+    #[test]
+    fn global_to_conversions() {
+        assert_eq!(eval_int("return to_int(3.7);"), 3);
+        assert_eq!(eval_int("return to_int(\"42\");"), 42);
+        assert_eq!(eval("return to_float(42);").as_float().unwrap(), 42.0);
+        assert!(eval("return to_bool(1);").as_bool().unwrap());
+        assert!(!eval("return to_bool(0);").as_bool().unwrap());
+        assert_eq!(eval(r#"return to_string(42);"#).as_string().unwrap().as_ref(), "42");
+    }
+
+    #[test]
+    fn global_repr() {
+        assert_eq!(eval(r#"return repr(42);"#).as_string().unwrap().as_ref(), "Int(42)");
+        assert_eq!(
+            eval(r#"return repr("hi");"#).as_string().unwrap().as_ref(),
+            r#"String("hi")"#
+        );
+    }
+
+    #[test]
+    fn string_char_at_and_code_at() {
+        assert_eq!(eval(r#"return "abc".char_at(1);"#).as_char().unwrap(), 'b');
+        assert_eq!(eval(r#"return "abc".char_code_at(1);"#), 'b' as i64);
+        assert_eq!(eval(r#"return "abc".char_at(5);"#), Value::Null);
+    }
+
+    #[test]
+    fn string_slice_and_substring() {
+        assert_eq!(
+            eval(r#"return "hello".slice(1, 4);"#).as_string().unwrap().as_ref(),
+            "ell"
+        );
+        assert_eq!(
+            eval(r#"return "hello".substring(1, 4);"#).as_string().unwrap().as_ref(),
+            "ell"
+        );
+    }
+
+    #[test]
+    fn string_index_of_and_includes() {
+        assert_eq!(eval_int(r#"return "hello".index_of("l");"#), 2);
+        assert_eq!(eval_int(r#"return "hello".index_of("x");"#), -1);
+        assert!(eval(r#"return "hello".includes("ell");"#).as_bool().unwrap());
+        assert!(!eval(r#"return "hello".includes("xyz");"#).as_bool().unwrap());
+    }
+
+    #[test]
+    fn string_replace_all() {
+        assert_eq!(
+            eval(r#"return "aaa".replace_all("a", "b");"#).as_string().unwrap().as_ref(),
+            "bbb"
+        );
+    }
+
+    #[test]
+    fn array_join_concat() {
+        assert_eq!(
+            eval(r#"return [1, 2, 3].join("-");"#).as_string().unwrap().as_ref(),
+            "1-2-3"
+        );
+        // concat 返回合并后的新数组（长度检查）
+        assert_eq!(
+            eval(r#"return [1, 2].concat([3, 4]);"#).as_array().unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn array_filter_map_reduce() {
+        // filter 和 map 返回新数组（长度检查）
+        let script = r#"
+        fn e(x) { return x % 2 == 0; }
+        return [1, 2, 3, 4].filter(e).len();
+        "#;
+        assert_eq!(eval_int(&script), 2);
+
+        let script = r#"
+        fn d(x) { return x * 2; }
+        return [1, 2, 3].map(d)[1];
+        "#;
+        assert_eq!(eval_int(&script), 4);
+
+        // reduce 返回累加结果
+        let script = r#"
+        fn add(acc, x) { return acc + x; }
+        return [1, 2, 3, 4].reduce(add, 0);
+        "#;
+        assert_eq!(eval_int(&script), 10);
+    }
+
+    #[test]
+    fn array_every_some() {
+        assert!(eval(r#"fn e(x) { return x % 2 == 0; } return [2, 4, 6].every(e);"#).as_bool().unwrap());
+        assert!(!eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].every(e);"#).as_bool().unwrap());
+        assert!(eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].some(e);"#).as_bool().unwrap());
+    }
+
+    #[test]
+    fn number_is_checks() {
+        assert!(eval("return (42).is_integer();").as_bool().unwrap());
+        assert!(!eval("return (3.14).is_integer();").as_bool().unwrap());
+        assert!(eval("return (1.0).is_finite();").as_bool().unwrap());
+        assert!(eval("return (42).is_safe_integer();").as_bool().unwrap());
+        assert_eq!(eval_int("return (5).sign();"), 1);
+        assert_eq!(eval_int("return (-5).sign();"), -1);
+        assert_eq!(eval_int("return (0).sign();"), 0);
+    }
+
+    #[test]
+    fn map_merge() {
+        assert_eq!(
+            eval(r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#),
+            Value::Int(2)
+        );
+    }
+
+    #[test]
+    fn global_error_boundaries() {
+        // max/min 需要 2 个参数
+        assert!(matches!(
+            Interpreter::eval("return max(1);", Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+        // abs 需要 1 个参数
+        assert!(matches!(
+            Interpreter::eval("return abs();", Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+        // abs 的参数必须是数字
+        assert!(matches!(
+            Interpreter::eval(r#"return abs("hello");"#, Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+        // sqrt 的参数必须是数字
+        assert!(matches!(
+            Interpreter::eval(r#"return sqrt("hello");"#, Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+    }
+}
