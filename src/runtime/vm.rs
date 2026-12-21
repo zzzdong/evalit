@@ -156,6 +156,30 @@ fn account_value(
     }
 }
 
+/// 小实参数组：≤4 个实参时不分配 `Vec`，减少宿主/内建调用每次的堆分配。
+const INLINE_CALL_ARGS: usize = 4;
+
+enum CallArgs {
+    Inline([Value; INLINE_CALL_ARGS], usize),
+    Heap(Vec<Value>),
+}
+
+impl CallArgs {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Inline(values, len) => &values[..*len],
+            Self::Heap(values) => values,
+        }
+    }
+
+    fn into_vec(self) -> Vec<Value> {
+        match self {
+            Self::Inline(values, len) => values[..len].to_vec(),
+            Self::Heap(values) => values,
+        }
+    }
+}
+
 /// 扁平函数表上限：编译产物函数 id 连续且远小于此；超过时退回 `BTreeMap`，
 /// 避免畸形 `Module` 用超大 FunctionId 逼出巨额分配。
 const MAX_FLAT_FUNCTIONS: usize = 1 << 16;
@@ -1374,12 +1398,9 @@ impl VM {
                             }
                         }
                         if let Some(nf) = native_fn {
-                            let mut args = Vec::with_capacity(argc);
-                            for i in 0..argc {
-                                args.push(self.state.call_arg(i, argc)?);
-                            }
+                            let args = self.take_call_args(argc)?;
                             let program = self.program.clone();
-                            let ret = nf.call(self, Value::Null, &args, &program)?;
+                            let ret = nf.call(self, Value::Null, args.as_slice(), &program)?;
                             self.state.set_register(RETURN_REGISTER, ret)?;
                         }
                     }
@@ -2300,7 +2321,7 @@ impl VM {
         &mut self,
         op: CallbackOp,
         receiver: Value,
-        args: Vec<Value>,
+        args: &[Value],
     ) -> Result<(), RuntimeError> {
         let caller = self.caller_state();
         let (predicate, initial) = match op {
@@ -2390,10 +2411,7 @@ impl VM {
         let object = self.get_value(operands[0])?;
         let method_key = operands[1].as_immd();
         let arg_count = operands[2].as_immd() as usize;
-        let mut args = Vec::with_capacity(arg_count);
-        for i in 0..arg_count {
-            args.push(self.state.call_arg(i, arg_count)?);
-        }
+        let args = self.take_call_args(arg_count)?;
 
         if method_key >= 0 {
             let index = method_key as usize;
@@ -2404,11 +2422,11 @@ impl VM {
             }
             let method = builtin::BUILTIN_METHODS[index].method;
             if let Some(op) = CallbackOp::from_method(method) {
-                return self.start_array_continuation(op, object, args);
+                return self.start_array_continuation(op, object, args.as_slice());
             }
             let spec = builtin::BUILTIN_METHODS[index].spec;
             let program = self.program.clone();
-            let ret = (spec.call)(self, object, &args, &program)?;
+            let ret = (spec.call)(self, object, args.as_slice(), &program)?;
             self.state.set_register(RETURN_REGISTER, ret)?;
             self.state.jump_offset(1);
             Ok(())
@@ -2416,7 +2434,7 @@ impl VM {
             // 宿主方法：按名字在接收者的方法表里找。
             let const_index = (-(method_key + 1)) as usize;
             let name = self.load_string(Operand::new_immd(const_index as isize))?;
-            let ret = self.call_host_method(object, &name, &args)?;
+            let ret = self.call_host_method(object, &name, args.as_slice())?;
             self.state.set_register(RETURN_REGISTER, ret)?;
             self.state.jump_offset(1);
             Ok(())
@@ -2430,10 +2448,7 @@ impl VM {
         let Value::Object(native_obj) = func else {
             return Err(RuntimeError::invalid_operand(operands[0]));
         };
-        let mut args = Vec::with_capacity(arg_count);
-        for i in 0..arg_count {
-            args.push(self.state.call_arg(i, arg_count)?);
-        }
+        let args = self.take_call_args(arg_count)?;
         let native = {
             let obj = native_obj.borrow();
             match &*obj {
@@ -2442,10 +2457,10 @@ impl VM {
             }
         };
         if matches!(&native, NativeFunctionObject::Builtin(spec) if spec.name == "pcall") {
-            return self.start_pcall(args);
+            return self.start_pcall(args.into_vec());
         }
         let program = self.program.clone();
-        let ret = native.call(self, Value::Null, &args, &program)?;
+        let ret = native.call(self, Value::Null, args.as_slice(), &program)?;
         self.state.set_register(RETURN_REGISTER, ret)?;
         self.state.jump_offset(1);
         Ok(())
@@ -2469,11 +2484,8 @@ impl VM {
         if !is_pcall {
             return Ok(false);
         }
-        let mut args = Vec::with_capacity(argc);
-        for i in 0..argc {
-            args.push(self.state.call_arg(i, argc)?);
-        }
-        self.start_pcall(args)?;
+        let args = self.take_call_args(argc)?;
+        self.start_pcall(args.into_vec())?;
         Ok(true)
     }
 
@@ -2618,6 +2630,23 @@ impl VM {
             Operand::Register(reg) => self.state.set_register(reg, value),
             Operand::Stack(offset) => self.state.set_value_to_stack(offset, value),
             op => Err(RuntimeError::invalid_operand(op)),
+        }
+    }
+
+    /// 从数据栈取当前调用的实参；小实参（≤4）用栈上数组，避免 Vec 分配。
+    fn take_call_args(&self, argc: usize) -> Result<CallArgs, RuntimeError> {
+        if argc <= INLINE_CALL_ARGS {
+            let mut values = std::array::from_fn(|_| Value::Null);
+            for (index, slot) in values.iter_mut().enumerate().take(argc) {
+                *slot = self.state.call_arg(index, argc)?;
+            }
+            Ok(CallArgs::Inline(values, argc))
+        } else {
+            let mut values = Vec::with_capacity(argc);
+            for index in 0..argc {
+                values.push(self.state.call_arg(index, argc)?);
+            }
+            Ok(CallArgs::Heap(values))
         }
     }
 
