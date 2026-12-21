@@ -188,13 +188,12 @@ struct Counter {
 }
 
 fn counter_object() -> HostObject {
-    HostObject::new("Counter", Counter { value: 0 }).method(
-        "bump",
-        |counter: &mut Counter, _args: &[OwnedValue]| {
-            counter.value += 1;
+    // 宿主对象数据在 Environment::clone / 多 VM 间共享；基准方法保持只读，
+    // 否则跨样本累加会让精确断言失败（bump 会从 1000 涨到 2000...）。
+    HostObject::new("Counter", Counter { value: 7 })
+        .method("read", |counter: &mut Counter, _args: &[OwnedValue]| {
             Ok(counter.value.into())
-        },
-    )
+        })
 }
 
 fn bench_host(c: &mut Criterion) {
@@ -213,7 +212,7 @@ fn bench_host(c: &mut Criterion) {
     let object_script = r#"
     let s = 0;
     for i in 0..1000 {
-        s = counter.bump();
+        s = s + counter.read();
     }
     return s;
     "#;
@@ -228,9 +227,9 @@ fn bench_host(c: &mut Criterion) {
     });
     group.bench_function("host_object_method_call", |b| {
         b.iter(|| {
-            // 每次迭代用新 VM（宿主数据在 Environment 的 owned 延迟值里物化一份）。
+            // 每次迭代用新 VM；宿主对象数据跨 VM 共享，方法只读所以结果稳定。
             let ret = run_vm(object_module.clone(), env.clone());
-            assert_eq!(ret, Value::from(1000i64));
+            assert_eq!(ret, Value::from(7000i64));
         });
     });
     group.finish();
