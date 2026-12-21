@@ -22,6 +22,7 @@
 mod support;
 
 mod basic_types;
+mod consistency;
 mod control_flow;
 mod embedded;
 mod functions;

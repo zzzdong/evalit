@@ -1488,7 +1488,7 @@ impl VM {
             Opcode::MakeSlice => {
                 let object = self.get_value(operands[1])?;
                 let range = self.get_value(operands[2])?;
-                let slice = object.make_slice(range)?;
+                let slice = self.make_slice_value(object, range)?;
                 self.set_value(operands[0], slice)?;
             }
 
@@ -1826,6 +1826,66 @@ impl VM {
         Ok(())
     }
 
+    /// 执行切片：数组返回新数组（从堆分配），字符串返回子串；范围越界报 RangeError。
+    fn make_slice_value(&mut self, object: Value, range: Value) -> Result<Value, RuntimeError> {
+        let Value::Object(range_obj) = range else {
+            return Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::MakeSlice,
+                "not a range",
+            ));
+        };
+        let get_range = |len: usize| -> Result<(usize, usize), RuntimeError> {
+            let borrowed = range_obj.borrow();
+            match &*borrowed {
+                Object::Range(r) => r.get_range(len),
+                _ => Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::MakeSlice,
+                    "not a range",
+                )),
+            }
+        };
+        let mut elements: Option<Vec<Value>> = None;
+        let mut text: Option<String> = None;
+        match &object {
+            Value::String(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                let (start, end) = get_range(chars.len())?;
+                text = Some(chars[start..end].iter().collect());
+            }
+            Value::Object(gc) => {
+                let borrowed = gc.borrow();
+                match &*borrowed {
+                    Object::Array(arr) => {
+                        let (start, end) = get_range(arr.len())?;
+                        elements =
+                            Some(arr.iter().skip(start).take(end - start).cloned().collect());
+                    }
+                    Object::String(s) => {
+                        let chars: Vec<char> = s.as_str().chars().collect();
+                        let (start, end) = get_range(chars.len())?;
+                        text = Some(chars[start..end].iter().collect());
+                    }
+                    other => {
+                        return Err(RuntimeError::invalid_operation(
+                            crate::bytecode::OperateKind::MakeSlice,
+                            format!("not sliceable: {}", other.type_name()),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::MakeSlice,
+                    format!("not sliceable: {}", other.type_name()),
+                ));
+            }
+        }
+        if let Some(elements) = elements {
+            return Ok(self.new_array(elements));
+        }
+        Ok(Value::String(Arc::from(text.unwrap_or_default())))
+    }
+
     fn get_value(&mut self, operand: Operand) -> Result<Value, RuntimeError> {
         match operand {
             Operand::Primitive(primitive) => Ok(Value::from_primitive(primitive)),
@@ -1874,7 +1934,12 @@ impl VM {
     // 值运算辅助方法（委托给 Object）
     fn add_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
         match (&lhs, &rhs) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_add(*b))),
+            // 整数运算统一 checked：溢出返回 Overflow（与除法/取余/abs 一致），
+            // 浮点遵循 IEEE 754（可产生 inf/NaN）。
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_add(*b)
+                .map(Value::Int)
+                .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
@@ -1891,7 +1956,10 @@ impl VM {
 
     fn sub_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
         match (&lhs, &rhs) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_sub(*b))),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_sub(*b)
+                .map(Value::Int)
+                .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 - b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - *b as f64)),
@@ -1905,7 +1973,10 @@ impl VM {
 
     fn mul_values(&self, lhs: Value, rhs: Value) -> Result<Value, RuntimeError> {
         match (&lhs, &rhs) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_mul(*b))),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_mul(*b)
+                .map(Value::Int)
+                .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 * b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * *b as f64)),
@@ -1941,6 +2012,8 @@ impl VM {
                 None => Err(RuntimeError::Overflow),
             },
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a % b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 % b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a % *b as f64)),
             (Value::Object(obj), _) => obj.borrow().rem(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Remainder,
@@ -1952,7 +2025,10 @@ impl VM {
     /// 数值取负。`Not` 走独立的 truthiness 分支，不再共用这个实现。
     fn negate_value(&self, value: Value) -> Result<Value, RuntimeError> {
         match value {
-            Value::Int(i) => Ok(Value::Int(i.saturating_neg())),
+            Value::Int(i) => i
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or(RuntimeError::Overflow),
             Value::Float(f) => Ok(Value::Float(-f)),
             Value::Object(obj) => obj.borrow().negate(),
             _ => Err(RuntimeError::invalid_operation(
@@ -1987,6 +2063,8 @@ impl VM {
                     ))
             }
             (Value::String(a), Value::String(b)) => Ok(a.as_ref().cmp(b.as_ref())),
+            // Char 按 Unicode 标量值排序；与相等比较（==/!=）策略一致。
+            (Value::Char(a), Value::Char(b)) => Ok(a.cmp(b)),
             (Value::Object(obj), _) => obj.borrow().compare(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Compare,

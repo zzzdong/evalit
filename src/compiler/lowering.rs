@@ -976,13 +976,56 @@ impl<'a> ASTLower<'a> {
     }
 
     fn lower_assign(&mut self, expr: AssignExpression) -> Value {
-        let AssignExpression { object, value } = expr;
+        let AssignExpression { object, op, value } = expr;
 
-        // 求值顺序：目标 → 右值（目标目前只支持标识符，仍统一顺序）。
-        let object = self.lower_expression(*object);
-        let value = self.lower_expression(*value);
-        self.builder.assign(object, value);
-        value
+        let Some(op) = op else {
+            // 普通赋值：目标只能是标识符（semantic 已保证）。
+            let object = self.lower_expression(*object);
+            let value = self.lower_expression(*value);
+            self.builder.assign(object, value);
+            return value;
+        };
+
+        let mir_op = match op {
+            BinOp::Add => MirBinaryOp::Add,
+            BinOp::Sub => MirBinaryOp::Sub,
+            BinOp::Mul => MirBinaryOp::Mul,
+            BinOp::Div => MirBinaryOp::Div,
+            BinOp::Rem => MirBinaryOp::Rem,
+            other => unreachable!("compound assignment operator not supported: {other:?}"),
+        };
+
+        // 复合赋值：目标/索引只求值一次；先读旧值，再求右值，计算后写回。
+        // 求值顺序与普通赋值/索引赋值一致：目标（对象 → 索引）→ 右值。
+        let target = *object;
+        match target.node.clone() {
+            Expression::Identifier(_) => {
+                let old = self.lower_expression(target.clone());
+                let rhs = self.lower_expression(*value);
+                let result = self.builder.binop(mir_op, old, rhs);
+                let dst = self.lower_expression(target);
+                self.builder.assign(dst, result);
+                result
+            }
+            Expression::PropertyGet(prop) => {
+                let object = self.lower_expression(*prop.object);
+                let old = self.builder.get_property(object, &prop.property);
+                let rhs = self.lower_expression(*value);
+                let result = self.builder.binop(mir_op, old, rhs);
+                self.builder.set_property(object, &prop.property, result);
+                result
+            }
+            Expression::IndexGet(index) => {
+                let object = self.lower_expression(*index.object);
+                let index = self.lower_expression(*index.index);
+                let old = self.builder.index_get(object, index);
+                let rhs = self.lower_expression(*value);
+                let result = self.builder.binop(mir_op, old, rhs);
+                self.builder.index_set(object, index, result);
+                result
+            }
+            _ => unreachable!("semantic analyzer rejects unsupported assignment targets"),
+        }
     }
 
     fn lower_closure(&mut self, expr: ClosureExpression) -> Value {

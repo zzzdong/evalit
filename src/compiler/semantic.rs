@@ -722,10 +722,18 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     fn analyze_assign_expression(&mut self, expr: &AssignExpression) -> Result<(), SemanticError> {
-        // 只有标识符能作为赋值目标。`1 = 2` 之类会生成以 Primitive 为 dst 的
-        // 非法字节码，直到运行期才报 InvalidOperand。
-        if !matches!(expr.object.node(), Expression::Identifier(_)) {
-            return Err(ErrKind::Unsupported("non-identifier assignment target").into());
+        // 普通 `=` 只支持标识符目标（属性/索引赋值在 parser 里已降成
+        // PropertySet/IndexSet）。复合赋值支持标识符、属性、索引三种 lvalue，
+        // 由 lowering 一次求值后写回；其他目标在编译期拒绝。
+        match (&expr.object.node, expr.op) {
+            (Expression::Identifier(_), _) => {}
+            (Expression::PropertyGet(_) | Expression::IndexGet(_), Some(_)) => {}
+            (Expression::PropertyGet(_) | Expression::IndexGet(_), None) => {
+                return Err(ErrKind::Unsupported("non-identifier assignment target").into());
+            }
+            _ => {
+                return Err(ErrKind::Unsupported("non-identifier assignment target").into());
+            }
         }
 
         self.analyze_expression(&expr.object)?;

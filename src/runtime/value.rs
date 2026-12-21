@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use super::awaitable::HostAwaitable;
 use super::gc::Gc;
-use super::object::{Enumerator, Object, StringObject};
+use super::object::{Enumerator, Object};
 use crate::RuntimeError;
 use crate::bytecode::{Constant, OperateKind, Primitive};
 
@@ -402,20 +402,6 @@ impl Value {
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeIterator,
                 format!("not iterable: {self:?}"),
-            )),
-        }
-    }
-
-    /// 委派到底层 Object 的 make_slice。
-    pub fn make_slice(&self, range: Value) -> Result<Value, RuntimeError> {
-        match self {
-            Value::Object(gc) => gc.borrow().make_slice(range),
-            Value::String(text) => {
-                Object::String(StringObject::new(Arc::clone(text))).make_slice(range)
-            }
-            _ => Err(RuntimeError::invalid_operation(
-                OperateKind::MakeSlice,
-                format!("not sliceable: {self:?}"),
             )),
         }
     }

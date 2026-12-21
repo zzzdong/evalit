@@ -326,6 +326,25 @@ AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注�
 栈高度）；宿主自行构造 `Module` 时用 `Script::from_module` / `VM::try_new`（二者都会先校验），
 低层 `VM::new` 不重复校验。
 
+**语言语义约定（P1-G）**：
+- 复合赋值 `op=` 在 AST 中保留为 `AssignExpression { object, op: Some(op), value }`（parser 不再
+  展开成 `Assign + Binary` 的两次求值）；semantic 允许标识符/属性/索引三种 lvalue，lowering
+  对目标对象/索引只求值一次、读旧值→求右值→写回，结果值为新值；普通 `=` 仍只允许标识符
+  （属性/索引 `=` 在 parser 降为 `PropertySet`/`IndexSet`）。golden 脚本不含复合赋值。
+- 数组切片在 VM `MakeSlice` 中分配**新数组**（`VM::make_slice_value`；`Object::make_slice`/
+  `Value::make_slice` 已移除），字符串切片保持子串；越界 `IndexOutOfBounds`，`start > end`
+  为 `InvalidOperation(MakeSlice)`。
+- 整数算术全部 checked（`+ - * / %`、一元 `-`、`abs`），溢出/除零/取余零/`i64::MIN / -1` 返回
+  `RuntimeError::Overflow`；浮点遵循 IEEE 754（inf/NaN 允许，NaN 大小比较报 `InvalidOperation`）；
+  `Char` 大小比较按 Unicode 标量值（`compare_values` 与 `equal_values` 策略一致）。静态类型
+  仍严格（`int`/`float` 不隐式互转；`type_system.rs` 固定该策略），`Any` 动态值走运行期规则。
+- TypeChecker 补盲区：`check_closure` 检查参数/闭包体（保存/恢复返回类型上下文）；`check_index_get`/
+  `check_index_set`/`check_call_method` 检查全部子表达式（元素/返回类型仍为 `Any`，接收者错误
+  维持运行期 `MissingMethod`）；`check_for_statement` 给循环变量建独立作用域；复合赋值复用
+  `check_binary_types` 推导结果类型并检查可写回。`for` 循环变量在 semantic/lowering/typechecker
+  三层都不泄漏。
+- 闭包捕获语义明确为**按值捕获**（创建时快照，堆对象/容器共享 Gc 身份）；见 README 语义约定。
+
 **编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
 词法括号嵌套深度（`(` `[` `{`，跳过字符串/字符/注释）≤ 128、解析后 AST 深度 ≤ 256。
 解析前的检查用于防止 pest 在 debug 构建下的大栈帧绕过其原生栈守卫把 2MB 线程打爆；

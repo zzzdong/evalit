@@ -748,14 +748,15 @@ fn parse_infix(
             }
             _ => Expression::Assign(AssignExpression {
                 object: Box::new(lhs),
+                op: None,
                 value: Box::new(rhs),
             }),
         },
-        Rule::add_assign_operator => create_assign_binary_expression(lhs, rhs, span, BinOp::Add),
-        Rule::sub_assign_operator => create_assign_binary_expression(lhs, rhs, span, BinOp::Sub),
-        Rule::mul_assign_operator => create_assign_binary_expression(lhs, rhs, span, BinOp::Mul),
-        Rule::div_assign_operator => create_assign_binary_expression(lhs, rhs, span, BinOp::Div),
-        Rule::rem_assign_operator => create_assign_binary_expression(lhs, rhs, span, BinOp::Rem),
+        Rule::add_assign_operator => compound_assign(lhs, rhs, BinOp::Add),
+        Rule::sub_assign_operator => compound_assign(lhs, rhs, BinOp::Sub),
+        Rule::mul_assign_operator => compound_assign(lhs, rhs, BinOp::Mul),
+        Rule::div_assign_operator => compound_assign(lhs, rhs, BinOp::Div),
+        Rule::rem_assign_operator => compound_assign(lhs, rhs, BinOp::Rem),
         _ => {
             // grammar 里还有 pow 等尚未实现的运算符，BinOp::from_str 会失败；
             // 显式报编译错误，不要让 unwrap 把解释器带崩。
@@ -776,48 +777,14 @@ fn parse_infix(
     Ok(AstNode::new(expr, span))
 }
 
-fn create_assign_binary_expression(
-    lhs: ExpressionNode,
-    rhs: ExpressionNode,
-    span: Span,
-    bin_op: BinOp,
-) -> Expression {
-    let lhs_expr = lhs;
-    let rhs_expr = rhs;
-
-    if let Expression::PropertyGet(PropertyGetExpression { object, property }) =
-        &lhs_expr.clone().node
-    {
-        // 构造 BinaryExpression 作为 PropertySet 的 value
-        let binary = Expression::Binary(BinaryExpression {
-            op: bin_op,
-            lhs: Box::new(lhs_expr),
-            rhs: Box::new(rhs_expr),
-        });
-
-        let binary_node = AstNode::new(binary, span);
-
-        // 构造 PropertySetExpression
-        Expression::PropertySet(PropertySetExpression {
-            object: object.clone(),
-            property: property.clone(),
-            value: Box::new(binary_node),
-        })
-    } else {
-        // 否则构造普通的 Assign + Binary 操作
-        let binary = Expression::Binary(BinaryExpression {
-            op: bin_op,
-            lhs: Box::new(lhs_expr.clone()),
-            rhs: Box::new(rhs_expr),
-        });
-
-        let binary_node = AstNode::new(binary, span);
-
-        Expression::Assign(AssignExpression {
-            object: Box::new(lhs_expr),
-            value: Box::new(binary_node),
-        })
-    }
+/// 复合赋值：保留为单个 `Assign { object, op: Some(op), value }` 节点，
+/// 由 lowering 保证目标/索引只求值一次并读旧值后写回。
+fn compound_assign(lhs: ExpressionNode, rhs: ExpressionNode, op: BinOp) -> Expression {
+    Expression::Assign(AssignExpression {
+        object: Box::new(lhs),
+        op: Some(op),
+        value: Box::new(rhs),
+    })
 }
 
 fn parse_postfix(lhs: Result<ExpressionNode>, op: Pair<Rule>) -> Result<ExpressionNode> {

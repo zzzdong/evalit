@@ -963,43 +963,6 @@ impl Object {
         }
     }
 
-    pub fn make_slice(&self, range: Value) -> Result<Value, RuntimeError> {
-        if let Value::Object(range_obj) = range {
-            if let Object::Range(r) = &*range_obj.borrow() {
-                match self {
-                    Object::Array(arr) => {
-                        let (start, end) = r.get_range(arr.len())?;
-                        let _slice = ArrayObject {
-                            elements: arr.elements[start..end].to_vec(),
-                        };
-                        // TODO: 需要 Heap 分配，暂时返回 null
-                        Ok(Value::Null)
-                    }
-                    Object::String(s) => {
-                        let chars: Vec<char> = s.as_str().chars().collect();
-                        let (start, end) = r.get_range(chars.len())?;
-                        let slice: String = chars[start..end].iter().collect();
-                        Ok(Value::String(Arc::from(slice)))
-                    }
-                    _ => Err(RuntimeError::invalid_operation(
-                        OperateKind::MakeSlice,
-                        "not sliceable",
-                    )),
-                }
-            } else {
-                Err(RuntimeError::invalid_operation(
-                    OperateKind::MakeSlice,
-                    "not a range",
-                ))
-            }
-        } else {
-            Err(RuntimeError::invalid_operation(
-                OperateKind::MakeSlice,
-                "not a range",
-            ))
-        }
-    }
-
     pub fn add(&self, _other: &Value) -> Result<Value, RuntimeError> {
         Err(RuntimeError::invalid_operation(
             OperateKind::Add,

@@ -552,9 +552,12 @@ impl<'a> TypeChecker<'a> {
     // 新增方法：检查 for 循环语句
     fn check_for_statement(&mut self, for_stmt: &ForStatement) -> Result<(), TypeError> {
         self.check_expression(&for_stmt.iterable)?;
+        // 循环变量只属于 for 语句作用域，不能泄漏到循环之后（与 semantic/lowering 一致）。
+        self.symbols.enter_scope();
         self.check_pattern(&for_stmt.pat)?;
-        self.check_block_statement(&for_stmt.body)?;
-        Ok(())
+        let result = self.check_block_statement(&for_stmt.body);
+        self.symbols.leave_scope();
+        result
     }
 
     fn check_pattern(&mut self, pattern: &Pattern) -> Result<(), TypeError> {
@@ -749,15 +752,20 @@ impl<'a> TypeChecker<'a> {
         Ok(Type::Any)
     }
 
-    fn check_closure(&mut self, _closure: &ClosureExpression) -> Result<Type, TypeError> {
-        // // 闭包类型解析逻辑
-        // Ok(Type::Function(Box::new(FunctionDef {
-        //     name: "".to_string(),
-        //     params: vec![],
-        //     return_type: None,
-        // })))
-
-        Ok(Type::Any) // 临时返回 Any 类型
+    fn check_closure(&mut self, closure: &ClosureExpression) -> Result<Type, TypeError> {
+        // 闭包体必须参与类型检查：参数在独立作用域内为 Any，可读取外层已声明变量
+        // （按值捕获语义不影响类型可见性）；闭包自身没有返回类型标注，return 不受
+        // 外层函数返回类型约束。闭包表达式整体类型仍为 Any（动态调用）。
+        let old_return_type = self.current_function_return_type.take();
+        self.symbols.enter_scope();
+        for param in &closure.params {
+            self.symbols.insert(param.name.clone(), Type::Any);
+        }
+        let result = self.check_block_statement(&closure.body);
+        self.symbols.leave_scope();
+        self.current_function_return_type = old_return_type;
+        result?;
+        Ok(Type::Any)
     }
 
     fn check_slice(&mut self, slice: &SliceExpression) -> Result<Type, TypeError> {
@@ -771,10 +779,22 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_assign(&mut self, assign: &AssignExpression) -> Result<Type, TypeError> {
-        // 赋值表达式类型解析逻辑
         let target_type = self.check_expression(&assign.object)?;
         let source_type = self.check_expression(&assign.value)?;
-        if target_type != source_type && (target_type != Type::Any && source_type != Type::Any) {
+        if let Some(op) = assign.op {
+            // 复合赋值：按二元运算规则推导新值类型，并要求可写回目标类型。
+            let result_type =
+                self.check_binary_types(op, target_type.clone(), source_type, assign.value.span())?;
+            if !Self::assignable(&target_type, &result_type) {
+                return Err(ErrKind::TypeMismatch {
+                    expected: target_type,
+                    actual: result_type,
+                }
+                .with_span(assign.value.span()));
+            }
+            return Ok(result_type);
+        }
+        if !Self::assignable(&target_type, &source_type) {
             return Err(ErrKind::TypeMismatch {
                 expected: target_type,
                 actual: source_type,
@@ -785,13 +805,25 @@ impl<'a> TypeChecker<'a> {
         Ok(target_type)
     }
 
-    fn check_index_get(&mut self, _index: &IndexGetExpression) -> Result<Type, TypeError> {
-        // 索引获取类型解析逻辑
-        Ok(Type::Any) // 暂定返回Any类型
+    /// 赋值兼容性：同类型或任一侧为 `Any`；结构体/枚举字段允许 `Any`（null 初始化等）。
+    fn assignable(target: &Type, source: &Type) -> bool {
+        *target == *source
+            || *target == Type::Any
+            || *source == Type::Any
+            || Self::field_type_compatible(target, source)
+    }
+
+    fn check_index_get(&mut self, index: &IndexGetExpression) -> Result<Type, TypeError> {
+        // 索引表达式必须检查 object 与 index 子表达式（此前是盲区：`a[1 + true]`
+        // 会绕过类型检查直到运行期）；元素类型动态，结果保持 Any。
+        self.check_expression(&index.object)?;
+        self.check_expression(&index.index)?;
+        Ok(Type::Any)
     }
 
     fn check_index_set(&mut self, index: &IndexSetExpression) -> Result<Type, TypeError> {
-        // 索引设置类型解析逻辑
+        self.check_expression(&index.object)?;
+        self.check_expression(&index.index)?;
         self.check_expression(&index.value)
     }
 
@@ -839,9 +871,14 @@ impl<'a> TypeChecker<'a> {
         Ok(value_type)
     }
 
-    fn check_call_method(&mut self, _call: &CallMethodExpression) -> Result<Type, TypeError> {
-        // 调用方法类型解析逻辑
-        Ok(Type::Any) // 暂定返回Any类型
+    fn check_call_method(&mut self, call: &CallMethodExpression) -> Result<Type, TypeError> {
+        // 接收者与每个实参都必须检查（此前方法调用是类型检查盲区）；方法名已在
+        // 语义分析阶段校验，接收者类型错误保持运行期 MissingMethod 语义。
+        self.check_expression(&call.object)?;
+        for arg in &call.args {
+            self.check_expression(arg)?;
+        }
+        Ok(Type::Any)
     }
 
     fn check_struct_expr(&mut self, struct_expr: &StructExpression) -> Result<Type, TypeError> {
@@ -1465,16 +1502,31 @@ impl<'a> TypeChecker<'a> {
     fn check_binary(&mut self, bin: &BinaryExpression) -> Result<Type, TypeError> {
         let lhs_type = self.check_expression(&bin.lhs)?;
         let rhs_type = self.check_expression(&bin.rhs)?;
+        self.check_binary_types(
+            bin.op,
+            lhs_type,
+            rhs_type,
+            bin.lhs.span().merge(&bin.rhs.span()),
+        )
+    }
 
+    /// 二元运算的类型规则（`check_binary` 与复合赋值共用，保证写回类型与表达式一致）。
+    fn check_binary_types(
+        &self,
+        op: BinOp,
+        lhs_type: Type,
+        rhs_type: Type,
+        _span: Span,
+    ) -> Result<Type, TypeError> {
         // Handle Type::Any as compatible with any type
         if lhs_type == Type::Any || rhs_type == Type::Any {
             return Ok(Type::Any);
         }
 
-        match bin.op {
+        match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lhs_type == rhs_type || rhs_type == Type::Any || lhs_type == Type::Any {
-                    Ok(lhs_type) // Simplified for demonstration
+                if lhs_type == rhs_type {
+                    Ok(lhs_type)
                 } else {
                     Err(ErrKind::Message(format!(
                         "Type mismatch in binary operation: {:?} and {:?}",
@@ -1521,7 +1573,7 @@ impl<'a> TypeChecker<'a> {
                     .into())
                 }
             }
-            _ => Err(ErrKind::Message(format!("Unsupported binary operator: {:?}", bin.op)).into()),
+            _ => Err(ErrKind::Message(format!("Unsupported binary operator: {:?}", op)).into()),
         }
     }
 

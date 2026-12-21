@@ -276,6 +276,11 @@ pub struct ClosureExpression {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignExpression {
     pub object: Box<ExpressionNode>,
+    /// 复合赋值运算符（`+=` / `-=` / `*=` / `/=` / `%=`）；普通 `=` 为 `None`。
+    ///
+    /// 复合赋值保留为单个 AST 节点，lowering 对 `object`/`index` 只求值一次，
+    /// 再读取旧值、计算并写回；不再把 `a[f()] += 1` 展开成两次求值。
+    pub op: Option<BinOp>,
     pub value: Box<ExpressionNode>,
 }
 
