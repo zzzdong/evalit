@@ -561,4 +561,58 @@ mod stdlib {
             crate::Error::Runtime(_)
         ));
     }
+
+    #[test]
+    fn json_roundtrip() {
+        assert_eq!(eval(r#"return json_parse("null");"#), Value::Null);
+        assert_eq!(eval(r#"return json_parse("true");"#), Value::Bool(true));
+        assert_eq!(eval(r#"return json_parse("42");"#), Value::Int(42));
+        assert_eq!(eval(r#"return json_parse("3.5");"#), Value::Float(3.5));
+        assert_eq!(
+            eval(r#"return json_parse("\"hi\"");"#),
+            Value::String("hi".into())
+        );
+
+        // 嵌套数组 / 对象；数组是 GC 对象，跨 VM 边界只取标量。
+        assert_eq!(
+            eval_int(r#"return json_parse("[1, 2, 3]").len();"#),
+            3
+        );
+        assert_eq!(
+            eval_int(r#"let v = json_parse("{\"a\": 1, \"b\": [2, 3]}"); return v.b[1];"#),
+            3
+        );
+
+        // 序列化：字符串 / 数组 / 对象 / 函数报错。
+        assert_eq!(
+            eval(r#"return json_stringify([1, true, null, "x"]);"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
+            "[1,true,null,\"x\"]"
+        );
+        assert_eq!(
+            eval(r#"return json_stringify({"a": 1, "b": [2, 3]});"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
+            "{\"a\":1,\"b\":[2,3]}"
+        );
+        assert!(matches!(
+            Interpreter::eval("return json_stringify(len);", Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+    }
+
+    #[test]
+    fn json_invalid_input() {
+        assert!(matches!(
+            Interpreter::eval(r#"return json_parse("{");"#, Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+        assert!(matches!(
+            Interpreter::eval("return json_parse(42);", Environment::new()).unwrap_err(),
+            crate::Error::Runtime(_)
+        ));
+    }
 }

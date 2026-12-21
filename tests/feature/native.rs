@@ -566,3 +566,31 @@ fn global_invalid_argument_type() {
     let err = Interpreter::eval("return sqrt(\"hello\");", Environment::new()).unwrap_err();
     assert!(matches!(err, evalit::Error::Runtime(_)));
 }
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+#[test]
+fn global_json() {
+    assert_eq!(eval(r#"return json_parse("true");"#), Value::Bool(true));
+    assert_eq!(eval(r#"return json_parse("12");"#), Value::Int(12));
+    assert_eq!(eval_int(r#"return json_parse("{\"a\": 7}").a;"#), 7);
+    assert_eq!(
+        eval(r#"return json_stringify({"a": 1, "b": [2, 3]});"#)
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "{\"a\":1,\"b\":[2,3]}"
+    );
+}
+
+#[test]
+fn global_json_errors() {
+    let err = Interpreter::eval(r#"return json_parse("{");"#, Environment::new()).unwrap_err();
+    assert!(matches!(err, evalit::Error::Runtime(_)));
+    let err = Interpreter::eval("return json_parse(42);", Environment::new()).unwrap_err();
+    assert!(matches!(err, evalit::Error::Runtime(_)));
+    let err = Interpreter::eval("return json_stringify(len);", Environment::new()).unwrap_err();
+    assert!(matches!(err, evalit::Error::Runtime(_)));
+}

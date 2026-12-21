@@ -62,6 +62,19 @@ assert_eq!(user.name, "Bob");
 需要异步执行时用 `Script::run()`（返回的 future 是 `Send`），CPU 密集脚本用
 `Script::run_blocking()` 配合 `tokio::task::spawn_blocking`。
 
+# JSON 标准库
+
+脚本内直接使用 `json_parse` / `json_stringify`，无需开启任何 feature：
+
+```text
+let data = json_parse("{\"name\": \"Ada\", \"tags\": [1, 2]}");
+return data.name;            // "Ada"
+return json_stringify(data); // "{\"name\":\"Ada\",\"tags\":[1,2]}"
+```
+
+JSON 对象解析为脚本对象（字段用点号访问），数组解析为脚本数组；
+函数、promise 等值无法序列化为 JSON，会返回运行时错误。
+
 # syntax
 
 ## primitive type

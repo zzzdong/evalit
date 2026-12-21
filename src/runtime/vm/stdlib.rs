@@ -53,6 +53,8 @@ pub fn install_builtins(env: &mut Environment) {
     env.define_builtin_function("to_string", &SPEC_TO_STRING);
     env.define_builtin_function("repr", &SPEC_REPR);
     env.define_builtin_function("panic", &SPEC_PANIC);
+    env.define_builtin_function("json_parse", &SPEC_JSON_PARSE);
+    env.define_builtin_function("json_stringify", &SPEC_JSON_STRINGIFY);
 }
 
 static SPEC_TYPE: NativeSpec = NativeSpec::function("type", call_type as NativeCall, 1);
@@ -89,6 +91,10 @@ static SPEC_TO_BOOL: NativeSpec = NativeSpec::function("to_bool", call_to_bool a
 static SPEC_TO_STRING: NativeSpec = NativeSpec::function("to_string", call_to_string as NativeCall, 1);
 static SPEC_REPR: NativeSpec = NativeSpec::function("repr", call_repr as NativeCall, 1);
 static SPEC_PANIC: NativeSpec = NativeSpec::function("panic", call_panic as NativeCall, 1);
+static SPEC_JSON_PARSE: NativeSpec =
+    NativeSpec::function("json_parse", call_json_parse as NativeCall, 1);
+static SPEC_JSON_STRINGIFY: NativeSpec =
+    NativeSpec::function("json_stringify", call_json_stringify as NativeCall, 1);
 
 pub(crate) fn expect_exact(args: &[Value], expected: usize) -> Result<(), RuntimeError> {
     if args.len() != expected {
@@ -736,6 +742,30 @@ fn tonumber_helper(value: &Value) -> Result<Value, RuntimeError> {
         return Ok(Value::Int(value as i64));
     }
     Ok(Value::Null)
+}
+
+fn call_json_parse(
+    vm: &mut VM,
+    _receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    expect_exact(args, 1)?;
+    let text = args[0]
+        .as_string()
+        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
+    crate::runtime::json::parse(text.as_ref(), vm)
+}
+
+fn call_json_stringify(
+    _vm: &mut VM,
+    _receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    expect_exact(args, 1)?;
+    let text = crate::runtime::json::stringify(&args[0])?;
+    Ok(Value::from(text.as_str()))
 }
 
 pub fn error_value(err: RuntimeError) -> Value {

@@ -72,39 +72,7 @@ fn serde_error(err: serde_json::Error) -> RuntimeError {
     RuntimeError::internal(format!("serde error: {err}"))
 }
 
-/// `serde_json::Value` → 脚本值（JSON 边界专用；数组 / map 在堆上分配）。
-pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, RuntimeError> {
-    match json {
-        serde_json::Value::Null => Ok(Value::Null),
-        serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(Value::Int(i))
-            } else if let Some(u) = n.as_u64().and_then(|u| i64::try_from(u).ok()) {
-                Ok(Value::Int(u))
-            } else if let Some(f) = n.as_f64() {
-                Ok(Value::Float(f))
-            } else {
-                Err(RuntimeError::internal("unsupported JSON number"))
-            }
-        }
-        serde_json::Value::String(s) => Ok(Value::from(s.as_str())),
-        serde_json::Value::Array(items) => {
-            let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                values.push(json_to_value(item, vm)?);
-            }
-            Ok(vm.new_array(values))
-        }
-        serde_json::Value::Object(fields) => {
-            let mut entries = BTreeMap::new();
-            for (key, item) in fields {
-                entries.insert(key.clone(), json_to_value(item, vm)?);
-            }
-            Ok(vm.new_object(entries))
-        }
-    }
-}
+pub use crate::runtime::json::json_to_value;
 
 /// 脚本值 → `serde_json::Value`（JSON 边界专用，或直接返回给宿主）。
 pub fn value_to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {

@@ -3,6 +3,7 @@ use std::any::type_name_of_val;
 mod convert;
 mod environment;
 mod host;
+mod json;
 mod object;
 #[cfg(feature = "serde")]
 mod serde_bridge;

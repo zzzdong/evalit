@@ -1,0 +1,122 @@
+//! 脚本层 JSON 支持：JSON 文本 ↔ 脚本值。
+//!
+//! 标准库全局函数 `json_parse` / `json_stringify` 走这里的实现。转换只依赖
+//! `serde_json`，不依赖 `serde` feature（后者是 Rust 数据结构的桥接层）。
+//! 解析出的数组 / 对象在 VM 堆上分配，调用期间没有脚本回调，因此不需要额外钉根。
+
+use std::collections::BTreeMap;
+
+use crate::runtime::{Object, RuntimeError, Value, vm::VM};
+
+/// JSON 文本 → 脚本值。
+pub(crate) fn parse(text: &str, vm: &mut VM) -> Result<Value, RuntimeError> {
+    let json: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| RuntimeError::internal(format!("invalid JSON: {err}")))?;
+    json_to_value(&json, vm)
+}
+
+/// 脚本值 → JSON 文本。
+pub(crate) fn stringify(value: &Value) -> Result<String, RuntimeError> {
+    let json = to_json(value)?;
+    serde_json::to_string(&json)
+        .map_err(|err| RuntimeError::internal(format!("cannot serialize value to JSON: {err}")))
+}
+
+/// `serde_json::Value` → 脚本值（数组 / 对象在 VM 堆上分配）。
+pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, RuntimeError> {
+    match json {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Int(i))
+            } else if let Some(u) = n.as_u64().and_then(|u| i64::try_from(u).ok()) {
+                Ok(Value::Int(u))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Value::Float(f))
+            } else {
+                Err(RuntimeError::internal("unsupported JSON number"))
+            }
+        }
+        serde_json::Value::String(s) => Ok(Value::from(s.as_str())),
+        serde_json::Value::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(json_to_value(item, vm)?);
+            }
+            Ok(vm.new_array(values))
+        }
+        serde_json::Value::Object(fields) => {
+            let mut entries = BTreeMap::new();
+            for (key, item) in fields {
+                entries.insert(key.clone(), json_to_value(item, vm)?);
+            }
+            Ok(vm.new_object(entries))
+        }
+    }
+}
+
+/// 脚本值 → `serde_json::Value`。
+///
+/// 与 `serde_bridge` 的 `Serialize` 实现保持同样的对象白名单：数组、map、
+/// table、普通对象、struct、字符串包装；函数 / promise 等无法映射到 JSON。
+fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
+    match value {
+        Value::Null => Ok(serde_json::Value::Null),
+        Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Int(i) => Ok(serde_json::Value::Number((*i).into())),
+        Value::Float(f) => Ok(serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null)),
+        Value::Char(c) => Ok(serde_json::Value::String(c.to_string())),
+        Value::String(s) => Ok(serde_json::Value::String(s.as_ref().to_string())),
+        Value::Promise(id) => Err(RuntimeError::internal(format!(
+            "a promise ({id}) cannot be serialized to JSON"
+        ))),
+        Value::Object(gc) => {
+            let obj = gc.borrow();
+            match &*obj {
+                Object::Array(arr) => {
+                    let items = arr
+                        .iter()
+                        .map(to_json)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(serde_json::Value::Array(items))
+                }
+                Object::Map(map) => {
+                    let mut fields = serde_json::Map::new();
+                    for (key, item) in map.entries() {
+                        fields.insert(key, to_json(&item)?);
+                    }
+                    Ok(serde_json::Value::Object(fields))
+                }
+                Object::Table(table) => {
+                    let mut fields = serde_json::Map::new();
+                    for (key, item) in table.string_entries() {
+                        fields.insert(key, to_json(&item)?);
+                    }
+                    Ok(serde_json::Value::Object(fields))
+                }
+                Object::Ordinary(ordinary) => {
+                    let mut fields = serde_json::Map::new();
+                    for (key, item) in ordinary.properties() {
+                        fields.insert(key, to_json(&item)?);
+                    }
+                    Ok(serde_json::Value::Object(fields))
+                }
+                Object::Struct(st) => {
+                    let mut fields = serde_json::Map::new();
+                    for (key, item) in st.entries() {
+                        fields.insert(key, to_json(&item)?);
+                    }
+                    Ok(serde_json::Value::Object(fields))
+                }
+                Object::String(s) => Ok(serde_json::Value::String(s.as_str().to_string())),
+                other => Err(RuntimeError::internal(format!(
+                    "a {} object cannot be serialized to JSON",
+                    other.type_name()
+                ))),
+            }
+        }
+    }
+}

@@ -344,6 +344,8 @@ fn new_stdlib_methods_are_callable() {
         ("number is_finite", "return (1.0).is_finite();"),
         ("number sign", "return (-5).sign();"),
         ("map merge", r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#),
+        ("json parse", r#"return json_parse("{\"a\": 1}").a;"#),
+        ("json stringify", r#"return json_stringify([1, 2]);"#),
     ];
     for (name, script) in cases {
         let result = evalit::Interpreter::eval(script, Environment::new());

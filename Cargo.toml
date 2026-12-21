@@ -19,7 +19,8 @@ keywords = ["interpreter", "scripting"]
 [features]
 default = []
 # serde 支持：让 Rust 的数据 struct 能双向转换成脚本值。
-serde = ["dep:serde", "dep:serde_json"]
+# serde_json 是标准库 json_parse / json_stringify 的依赖，因此始终启用。
+serde = ["dep:serde"]
 
 [dependencies]
 log = "0.4"
@@ -27,7 +28,7 @@ pest = "2"
 pest_derive = "2"
 petgraph = "0.8"
 serde = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 
 
 [dev-dependencies]
