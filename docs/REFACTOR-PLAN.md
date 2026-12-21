@@ -30,7 +30,7 @@
 - 引擎不支持脚本 `spawn`，不内置多任务调度；一个 VM 同时只有一个活动脚本执行状态。
 - 脚本不创建 Promise；Future/Promise 只来自 host 封装，Resolver 模式由 host 调度。
 - `Gc`/VM 内部 `Value` 不得逃逸到 host 线程；host 边界只传 owned 数据。
-- 异常处理、AOT/Cranelift、弱引用/finalizer、完整模块系统继续后置。
+- 异常处理、弱引用/finalizer、完整模块系统继续后置；**AOT/Cranelift 已按 2026-12-21 用户裁决放弃**（项目定位可嵌入脚本引擎，只保留字节码 VM 后端）。
 - 每个工作包独立测试、独立提交；改动契约时同步专题文档。
 
 ## 3. P0 工作包（阻断安全/正确性）
@@ -120,7 +120,7 @@ P0-A 和 P0-B 属于同一次契约变更，必须作为一个里程碑完成：
 ## 7. 明确后置
 
 - `try/catch/finally/throw`（按既有裁决暂缓）；
-- AOT/Cranelift（只保留接口占位）；
+- AOT/Cranelift（已放弃，不保留接口占位）；
 - 弱引用/finalizer/代际或增量 GC；
 - 完整模块系统/imports、字节码序列化、热重载；
 - C ABI/wasm/`no_std`、完整调试器/REPL。

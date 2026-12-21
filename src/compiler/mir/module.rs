@@ -162,7 +162,7 @@ pub struct MirModule {
     pub functions: Vec<MirFunction>,
     pub constants: Vec<MirConstant>,
     pub main: MirFunctionId,
-    /// 命名函数的稳定映射（便于错误信息与 AOT 导出）。
+    /// 命名函数的稳定映射（便于错误信息与宿主按名调用）。
     pub function_symbols: BTreeMap<MirFunctionId, String>,
 }
 

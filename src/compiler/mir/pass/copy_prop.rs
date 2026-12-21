@@ -38,7 +38,7 @@ fn resolve_operand(
     operand: &MirOperand,
     map: &BTreeMap<MirValueId, MirOperand>,
 ) -> Option<MirOperand> {
-    let mut current = operand.clone();
+    let mut current = *operand;
     let mut visited = BTreeSet::new();
     loop {
         match &current {
@@ -48,7 +48,7 @@ fn resolve_operand(
                     return None;
                 }
                 match map.get(value) {
-                    Some(next) => current = next.clone(),
+                    Some(next) => current = *next,
                     None => return Some(current),
                 }
             }
@@ -61,7 +61,7 @@ fn rewrite_operand(operand: &mut MirOperand, map: &BTreeMap<MirValueId, MirOpera
     if let MirOperand::Value(value) = operand
         && let Some(replacement) = map.get(value)
     {
-        *operand = replacement.clone();
+        *operand = *replacement;
     }
 }
 
@@ -98,7 +98,7 @@ impl MirPass for CopyProp {
                 {
                     continue;
                 }
-                raw.insert(*dst, src.clone());
+                raw.insert(*dst, *src);
             }
         }
         if raw.is_empty() {

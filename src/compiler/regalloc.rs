@@ -17,9 +17,9 @@
 //! 5. codegen 每条指令/终结符前调用 `begin_instruction(index)`，与 liveness
 //!    索引对齐；没有活跃区间的死 def / 未知临时只写不读，共享最后一个 scratch 槽。
 //!
-//! 预留：AOT 阶段应把「寄存器 / 栈槽」抽象成 `Location`，这里分配的 R0..R15
-//! 是虚拟机寄存器，重定位到物理寄存器的入口留在本模块；异常边一旦引入，
-//! handler 入口同样走「清空 reg_set + 从栈槽 Restore」这条路径。
+//! 嵌入式字节码引擎的混合寄存器/栈槽分配：分配池为 R0 + R9..R31（R1..R8 固定为
+//! 实参寄存器）；这里分配的是虚拟机寄存器。异常边若将来引入，handler 入口同样走
+//! 「清空 reg_set + 从栈槽 Restore」这条路径。
 
 use std::{
     collections::{BTreeMap, BTreeSet},

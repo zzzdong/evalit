@@ -34,7 +34,7 @@ pub use tableobject::TableObject;
 /// 所有堆分配的对象类型都作为枚举变体，便于：
 /// - 精确 GC 枚举（无需 dyn Any）
 /// - 模式匹配分派（无虚表开销）
-/// - 确定性内存布局（利于 AOT）
+/// - 确定性遍历/布局语义（便于调试、快照与内存统计）
 pub enum Object {
     /// 普通对象：Shape + properties（当前用 HashMap 近似）
     Ordinary(OrdinaryObject),

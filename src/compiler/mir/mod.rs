@@ -3,15 +3,13 @@
 //! 管线：
 //! ```text
 //! parser → AST → semantic/typing → ASTLower(MirBuilder) → MirModule
-//!   → mir::ssa → verify_mir → optimize_mir
-//!        ├→ mir::codegen → bytecode::Module → VM
-//!        └→ mir::aot (Cranelift 预留) → native
+//!   → mir::ssa → verify_mir → optimize_mir → mir::codegen → bytecode::Module → VM
 //! ```
 //!
-//! 没有旧 HIR/SSA IR、没有 MIR→legacy 桥接、没有二次 codegen IR：
-//! `mir::cfg` 只是对 MIR 的纯 CFG 分析/块布局工具。
+//! 这是面向嵌入式脚本引擎的唯一编译主线（不做 AOT/Cranelift）：没有旧 HIR/SSA IR、
+//! 没有 MIR→legacy 桥接、没有二次 codegen IR；`mir::cfg` 只是对 MIR 的纯 CFG
+//! 分析/块布局工具。
 
-pub mod aot;
 pub mod builder;
 pub mod cfg;
 pub mod codegen;

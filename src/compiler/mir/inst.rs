@@ -60,7 +60,7 @@ impl Effects {
     };
 }
 
-/// 来源位置（字节偏移），用于运行时错误与 AOT 调试映射。
+/// 来源位置（字节偏移），用于运行时错误定位与调试映射。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceSpan {
     pub start: usize,

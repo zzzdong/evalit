@@ -48,7 +48,7 @@
 
 ### 入口与编译产物
 
-`evalit` 是自有脚本语法的 toy 解释器（edition 2024，MSRV 1.88——edition 2024 基线 1.85 +
+`evalit` 是自有脚本语法的可嵌入脚本引擎（toy 解释器；edition 2024，MSRV 1.88——edition 2024 基线 1.85 +
 代码库使用的 let-chains 1.88；`Cargo.toml` 的 `rust-version` 固定，CI `msrv` 作业验证；默认开启
 `serde` feature，可用 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
 `Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、
@@ -73,17 +73,18 @@ README 的主示例已更新为 `Script::compile` + `run_blocking`，并导入 `
 pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analyze_program` →
 `TypeChecker::check_program` → `ASTLower::lower_program` 通过 `MirBuilder` **直接构造 MIR**
 （唯一 IR）→ `mir::ssa::convert_module_to_ssa`（支配树版本化 / block params phi / 边实参 /
-参数 / flags）→ `verify_mir` → `mir::optimize_mir`（const_fold / cfg_simplify / dce 固定点，
-每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` → 字节码
-`verifier::verify`。
+参数 / flags）→ `verify_mir` → `mir::optimize_mir`（copy_prop → const_fold → cfg_simplify →
+dce 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` →
+字节码 `verifier::verify`。
 
 **单一 IR 约定**：旧的 `compiler/ir*`、旧 `compiler/codegen.rs`、MIR→legacy 桥接与
 `verify_phi_arguments` 已全部移除；不要再引入 HIR/SSA 旧类型或让 bytecode 后端造第二套
 Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 SSA 值 / 内联常量 /
 函数引用，静态名字用 `MirConstantId`）、`module.rs`、`builder.rs`（终结符后自动封块）、
 `cfg.rs`（MIR 纯分析：前驱 / 可达 / 支配 / 块布局，不是 IR）、`ssa.rs`、`verify.rs`、
-`pass/`、`codegen.rs`（`MirCodegen` 直接消费 MIR 生成字节码，`RegAlloc` 也直接消费 MIR）、
-`aot.rs`（Cranelift 预留接口与能力校验）。
+`pass/`（含 `copy_prop.rs`）、`codegen.rs`（`MirCodegen` 直接消费 MIR 生成字节码，`RegAlloc`
+也直接消费 MIR）。本项目定位为**可嵌入的脚本引擎**，**不做 AOT/Cranelift 后端**；MIR 与
+bytecode 仍是唯一编译主线。
 
 `Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab`
 记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数、`live_slots` 记录 pc→活跃局部槽（GC 扫描用）（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
@@ -103,10 +104,10 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 - phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）；
   `handle_jump_args` 找不到前驱版本时要明确报错，不能静默丢实参。
 
-### 寄存器分配与调用约定（reg + stack，为 AOT 保留）
+### 寄存器分配与调用约定（32 寄存器 + 寄存器传参）
 
-用户已明确裁决：**保留寄存器分配与 reg+stack 混合模式，不走 biujs 的 `FrameSlots`
-全内存驻留**，因为后续要做 AOT。不要「顺手简化」成纯栈帧。
+本项目是嵌入式字节码引擎，**不做 AOT/Cranelift**；保留寄存器分配与 reg+stack 混合模式是
+为了解释执行性能（不退回纯栈帧），不是为 AOT 预留抽象。
 
 `src/compiler/regalloc.rs` 直接消费 `MirFunction` + `mir::cfg::MirBlockLayout` 计算 liveness。
 契约（文件头有完整不变量）：每个变量在生成期间有稳定栈槽，不同变量按 live interval 复用槽位
@@ -118,51 +119,81 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 在块入口不可信。`alloc` 返回**按序**的
 `Vec<Action>`（先 Spill 被驱逐者、再 Restore 目标），`codegen.emit_actions` 必须全部发射；
 同一条 IR 指令内已生成的操作数寄存器进入 `locked`，驱逐与固定寄存器分配都不得抢占。
-活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠。
+活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠。**块参数在块入口定义：
+块参数可以从 `live_out` 流向 successor，但计算 `live_in` 时要从 `cur` 移除**——不要把块参数
+从本块的 `live_out` 删掉（否则块参数活跃区间与块内临时值会重叠、栈槽复用会破坏循环变量；
+回归见 `repeat`/`match` 测试与 `copy_prop`）。
 
-寄存器模型向真实机器靠拢：`Register::general()` 是 16 个虚拟通用寄存器 R0..R15，
-`RETURN_REGISTER = Register::R0`（类比 x86-64 RAX / AArch64 x0），**没有专用 Rv**；
-`Rsp`/`Rbp` 是栈寻址伪寄存器，不在 16 槽寄存器文件里。`Return` 无论有无值都写 R0（无值写
-`Primitive::Null`），顶层 `Ret` 从 R0 取结果，`Halt` 返回 null。R0 是 caller-clobbered：
-调用点 `spill_return_register()` 把活跃值落槽，`in_use_registers()` 排除 R0 以免 `Pop`
-备份时覆盖返回值，result 目标走 `alloc_def()` 避免 Restore 抢先覆写 R0。四类调用序列
-（`gen_call`/`gen_call_ex`/`gen_call_native`/`gen_method_call`）共享同一约定：**先**装填
-callable/receiver（它若绑定在活跃寄存器上必须进入备份集），再 `Push` 备份
-`in_use_registers()`（不含 R0），按逆序压入实参（每个实参生成后立即 `Push` 并
-`release_operand_register`），`spill_return_register()`，发 `Call*`，`SubC` 清实参，逆序
-`Pop` 恢复备份，最后 `gen_operand_def` 把 R0 写到结果寄存器。`Call*` 会破坏全部通用寄存器；
-native/method 调用可能回调脚本（`pcall`、`map` 等），备份绝不能省略。
-`CallEx` 的 `operands[1]` 编码实参个数；脚本函数对象携带 `param_count`（`Module.param_counts`
-供静态函数值/符号调用使用），间接调用与 `call_value` 缺参/多参统一返回
-`InvalidArgumentCount`；`CallEx` 也支持原生函数值（此前只接受脚本函数）。内建高阶方法经
-`VM::callback_args` 按脚本回调声明的参数个数截断多余实参（`|x|` 不接收索引、`|x,i|` 接收），
-缺参仍报错；`pcall`/宿主显式调用不走适配。回调的调用/恢复现在由 `resume_continuation` 驱动
-（见异步章节「调用帧/续体」），不再有 `call_callback`。
+**寄存器文件与 ABI（32 个通用寄存器）**：
 
-预留但**不要实现**：AOT 阶段把寄存器 / 栈槽抽象成 `Location`；异常边引入后 handler 入口复用
-「清空 reg_set + 从栈槽 Restore」。Cranelift 路线只预留 `src/compiler/mir/aot.rs`
-（`AotCapabilities`/`validate_aot_subset`/`AotBackend`/`CraneliftBackend` 占位与错误类型）；
-MIR 保持后端无关（effects / flags / 常量 / 操作数），未来直接消费 MIR 降 CLIF，不复用
-regalloc/bytecode 约定。
+- `Register::general()` = R0..R31（32 个）；`Register::allocatable()` = R0 + R9..R31（24 个），
+  `MirCodegen` 只用分配池；`Rsp`/`Rbp` 是栈寻址伪寄存器。
+- `R0` = `RETURN_REGISTER`，同时是 `CallEx`/`CallNative`/`CallMethod` 的 callable/receiver
+  寄存器：调用前把 callable/receiver 装入 R0，被调函数把返回值写回 R0。`Return` 无值写
+  `Primitive::Null`，顶层 `Ret` 从 R0 取结果、`Halt` 返回 null。
+- **实参寄存器 R1..R8**（`ARG_REGISTERS`，`ARG_REGISTER_COUNT = 8`），**不参与寄存器分配**，
+  因此调用点装载实参/被调函数 `LoadArg` 搬运实参时不会覆盖尚未读取的其他实参。
+  `arg[i]`（i<8）在 `ARG_REGISTERS[i]`；超过 8 个的实参由调用方**逆序 Push** 到数据栈
+  （arg[8] 位于 `rsp-1`，arg[i] 位于 `rsp-1-(i-8)`），被调函数 `LoadArg`/`State::call_arg`
+  走溢出栈路径；调用方只对溢出个数发 `SubC rsp -= overflow`。
+- **四类调用序列**（`gen_call`/`gen_call_ex`/`gen_call_native`/`gen_method_call`）共用：
+  1. `emit_call_args`：装载溢出实参（逆序 Push）与 R1..R8 实参（Mov；`unlock_operand_register`
+     只解除 `locked`、保留寄存器绑定，避免同一值作为多个实参/callable 时重复读取旧栈槽）；
+  2. `load_callable_into_r0`（间接/native/method）：若 callable 已在 R0 只处理绑定；否则先
+     `spill_return_register()` 腾出 R0 再搬到 R0；
+  3. `spill_live_registers_for_call()`：把**调用后仍活跃**的寄存器绑定写回固定栈槽并清空
+     `reg_set`；死亡绑定直接丢弃。`Call*` 破坏全部通用寄存器，因此不再 Push/Pop 备份；
+  4. 发 `Call*`（`Call` 操作数 = 函数 id；`CallEx`/`CallNative` 操作数 = argc；
+     `CallMethod` 操作数 = method_key, argc）；溢出实参才 `SubC`；
+  5. `gen_operand_def(result)` + `Mov result, R0`（result 直接在 R0 时省略）。
+- 调用点不再用 `Push/Pop` 备份寄存器、也不再为前 8 个实参发 `SubC`；`Push/Pop` 仍用于
+  闭包捕获、枚举字段、溢出实参等栈传递。
+- `CallEx`/`CallNative`/`CallMethod` 的字节码操作数分别改为 `[argc]`、`[argc]`、
+  `[method_key, argc]`；callable/receiver 固定走 R0。`CallEx` 既支持脚本函数值（开帧，
+  校验 `param_count`），也支持原生函数值（直接调用并读 R1..R8/溢出栈实参）。
+- 脚本函数对象携带 `param_count`（`Module.param_counts`）；`CallEx` 与 `call_value` 缺参/
+  多参统一返回 `InvalidArgumentCount`。内建高阶方法经 `VM::callback_args` 按脚本回调声明
+  参数个数截断多余实参（`|x|` 不接收索引、`|x,i|` 接收），缺参仍报错；`pcall`/宿主显式
+  调用不走适配。回调的调用/恢复由 `resume_continuation` 驱动（见异步章节「调用帧/续体」），
+  没有 `call_callback`。
+- 宿主重入：`VM::call_value` → `invoke_script_sync` 保存调用方寄存器/栈/PC，把旧寄存器压栈
+  作为 GC 根，再按同一 ABI 装载溢出实参、写入 R1..R8 后开帧；`open_cont_callback` 打开脚本
+  回调帧前同样装载寄存器/溢出实参。
+- **验证器**：函数入口按 `Module.param_counts` 预置 R1..R8 中前 `min(param_count, 8)` 个为已写；
+  `Call` 期望的实参寄存器个数取目标函数 `param_counts`，`CallEx`/`CallNative` 取 `operands[0]`
+  的 argc，`CallMethod` 取 `operands[1]` 的 argc；callable/receiver 读 R0；`Call*` 之后仍只
+  重新定义 R0。`LoadArg` 不再有专用字节码，codegen 生成 `Mov dst, R1+i`（溢出实参走栈槽）。
+
+**MIR 优化 pass**：`copy_prop` 传播纯 `Move { dst, src }`（仅当 `dst` 不是函数/块参数；链式解析
+需先收集全部原始映射再统一解析，不能按块文本顺序边收集边解析），改写指令/终结符全部使用点
+并删除被传播的 Move；`const_fold`/`cfg_simplify`/`dce` 保持既有顺序。新增 MIR 指令/操作数
+位置要同步 `mir_inst_uses`/`mir_inst_operands_mut` 等 helper。
+
+异常处理（`try/catch/finally`）仍暂缓；若将来引入，handler 入口复用「清空 reg_set + 从栈槽
+Restore」。
 
 ### 运行时：单栈 + 显式帧
 
-`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: Box<[Value]>`（值、实参、局部槽、
-寄存器备份都在其中；`Value` 是 `Clone` 枚举（不是 `Copy`），数据栈**放堆上**，否则 VM 移动一次要在栈上拷 ~100KB）
-+ `registers: [Value; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与
+`src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: Box<[Value]>`（值、局部槽、溢出实参、
+闭包捕获/枚举字段的 Push 临时值、宿主重入时的寄存器快照都在其中；`Value` 是 `Clone` 枚举
+（不是 `Copy`），数据栈**放堆上**，否则 VM 移动一次要在栈上拷 ~100KB）
++ `registers: [Value; 32]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与
 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
 
-`open_frame(callee_pc)` 保存返回地址、令 `rbp = rsp`（参数顶）并跳到被调函数；
+`open_frame(callee_pc)` 保存返回地址、令 `rbp = rsp`（局部槽基址；溢出实参之上）并跳到被调函数；
 `close_frame()` 一次回退 `rsp`/`rbp`/`pc`，返回 `false` 表示已是最外层。不变量：`rbp` 只在
-开帧写，退帧时由帧派生。`Operand::Stack(offset)` 是 `[rbp+offset]`：函数参数在负偏移
-（`LoadArg` 用 `[rbp-1-i]`），局部槽在正偏移（函数入口 `AddC rsp += stack_size`）；
-native/method 调用不改 rbp，实参按 `rsp-1-i` 由 `State::call_arg` 读取。`AddC/SubC` 只操作
-rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `Pop` 备份寄存器、
+开帧写，退帧时由帧派生。`Operand::Stack(offset)` 是 `[rbp+offset]`：局部槽在正偏移（函数入口
+`AddC rsp += stack_size`）；前 8 个实参在 R1..R8，仅第 9 个及之后的溢出实参在负偏移
+`[rbp-1-(i-8)]`，由被调函数 `LoadArg`（codegen 生成栈槽 Mov）或 `State::call_arg` 读取。
+`AddC/SubC` 只操作 rsp 且已做越界检查。调用方 cleanup：仅溢出实参发 `SubC rsp -= overflow`；
+无 Push/Pop 备份（调用前由 `spill_live_after_and_clear` 把活跃值落回固定栈槽），最后
 `Mov result, R0`。
 
 `VM::run` 循环开头包含 **GC 安全点** 与 **三档护栏** 检查（step/timeout/memory，间隔
-`GUARD_CHECK_INTERVAL=1024`）。主循环与 `run_sync_until_depth`（宿主 `call_value` 同步重入）
-共享同一份全局 `guard_steps` 与检查阈值，重入不能重置步数/超时预算；内存护栏统计从 VM 根
+`GUARD_CHECK_INTERVAL=1024`）。主循环把 `guard_steps`/`next_guard_check` 放在局部变量里
+（每条指令只做寄存器自增/比较），在检查点、可能进入宿主/native 代码的 `CallNative`/
+`CallMethod`/`CallEx` 执行前后、以及所有返回路径同步回 `self`；`run_sync_until_depth` 仍用
+`tick_guard()` 读写 `self` 上的同一份全局计数，重入不会重置步数/超时预算。内存护栏统计从 VM 根
 可达对象的真实字节（`Slot` + `Object::payload_bytes()`：容器容量、键、字符串、`Enumerator`
 快照、闭包捕获等），而不是只数对象个数。`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
 
@@ -189,6 +220,23 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   （`VM::root_named` / `Root::name` / `VM::root_names`）
 - `HostObject` 的字段 getter/setter 与方法实参/返回值都是 `OwnedValue`，宿主数据里不出现
   属于 VM 的 `Gc`；VM 在 `PropGet` / `PropSet` / 宿主方法边界做快照与物化
+
+### 性能实现要点（保持语义的优化）
+
+- **指令选择/字节码体积**：MIR 定义位置统一走 `alloc_def`（不先 Restore 旧值）；`emit_mov` 跳过
+  `dst == src` 自拷贝；`copy_prop` 删除纯 Move 并做跨块链式解析（见上）。
+- **常量/函数/实参**：`bytecode::Constant::String` 直接持有 `Arc<str>`（`load_const`/属性名克隆
+  句柄不分配）；VM 构造时按 `FunctionId` 建平铺入口/参数表（超过 64K 函数回退 `BTreeMap`）；
+  `Call`/`CallEx`/`CallMethod`/`CallNative` 的 loader 避免每次调用分配小 `Vec`（`CallArgs`
+  栈上缓冲 ≤4 个实参）。
+- **调用约定**：32 寄存器 + R1..R8 传参 + 溢出栈；调用点只把调用后仍活跃的绑定落槽，不再
+  Push/Pop 备份（见寄存器分配章节）。
+- **护栏**：主循环局部计数（见运行时章节）；`tick_guard` 快路径 `#[inline]`，慢路径
+  `#[cold]`/`#[inline(never)]`。
+- **基准**：`cargo bench --bench vm_benchmark` 分组 compile/startup/steady/gc/host；手工对比
+  Lua 的临时 harness 不入库（WSL 环境噪声大，跨实现比较应交替运行取中位数）。不追求
+  LuaJIT/Cranelift 级性能；CPU 密集脚本的进一步优化方向是减少字节码/值搬运与表/GC 成本，
+  而不是引入 AOT。
 
 ### 零名字分派与验证器
 
@@ -322,9 +370,9 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 `MakeEnum` / `TypeTag` / `EnumField` opcode 与 `EnumObject`，测试见
 `tests/feature/match_and_enums.rs`。`try/catch/finally/throw`
 在 grammar 里只是保留字，**没有语法、AST、lowering 或 VM 实现**。异常处理方案调研结论
-（推荐 Exception Region 静态区域表、不搬 biujs 的 `seh_stack`）已存档，用户明确「暂时不开工」；
-AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注释里的 `eh_regions`
-侧表入口。除非用户改口，不要动手实现这两块。
+（推荐 Exception Region 静态区域表、不搬 biujs 的 `seh_stack`）已存档，用户明确「暂时不开工」。
+**AOT/Cranelift 已按用户裁决放弃**：本项目只做可嵌入的字节码 VM 引擎，不保留 `mir/aot.rs`、
+Cranelift 占位或为 AOT 预留的抽象；除非用户改口，不要重新引入 AOT 后端或相关占位。
 
 `CompileError` 对外暴露 `kind()`（`CompileErrorKind`：parse / type / semantic / verify / limit）、
 `line()`、`col()`、`span_text()`、`detail()`；`Script::run_blocking` / `Script::run` 原样透传

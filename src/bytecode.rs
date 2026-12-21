@@ -37,8 +37,8 @@ impl fmt::Display for SourceLocation {
 ///
 /// 预留（本轮不实现，位置先钉住）：
 /// - 异常处理：`eh_regions` 侧表，用「区域身份 + 出口集合」描述受保护范围，
-///   与指令流分离；AOT 重定位时只需把表中 pc 换成 native offset。
-/// - AOT：`symtab` 与 `Jump`/`BrIf` 操作数目前都是字节码 pc，重定位入口放这里。
+///   与指令流分离，便于验证器/调试器/宿主诊断直接查表和定位函数边界。
+/// - `symtab` 与 `Jump`/`BrIf` 操作数都是字节码 pc，VM 通过平铺入口表直接索引。
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: Option<String>,

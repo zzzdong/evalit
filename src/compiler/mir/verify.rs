@@ -484,7 +484,7 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
     }
     // 函数参数：若参数值由入口 LoadArg 指令定义（正常 lowering 路径），
     // 它是同一 SSA 定义的元数据别名，不重复登记；否则按函数参数定义登记
-    // （兼容手工构造的 MIR / AOT 入口约定）。
+    // （兼容手工构造的 MIR 入口约定）。
     let mut seen_params: BTreeSet<MirValueId> = BTreeSet::new();
     for (index, param) in function.params.iter().enumerate() {
         if !seen_params.insert(*param) {
