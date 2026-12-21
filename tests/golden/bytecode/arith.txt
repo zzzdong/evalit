@@ -2,10 +2,8 @@
 === symtab ===
 === instructions ===
 0	: addc rsp, rsp, 2
-1	: mov r0, [rbp+0], 0
-2	: mov r0, 3, 0
-3	: mov r1, [rbp+1], 0
-4	: mov r1, r0, 0
-5	: mov [rbp+1], r1, 0
-6	: mov r0, r1, 0
-7	: ret 0, 0, 0
+1	: mov r0, 3, 0
+2	: mov r1, r0, 0
+3	: mov [rbp+1], r1, 0
+4	: mov r0, r1, 0
+5	: ret 0, 0, 0

@@ -535,6 +535,7 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::Mov
         | Opcode::Not
         | Opcode::Neg
+        | Opcode::Len
         | Opcode::Addx
         | Opcode::Subx
         | Opcode::Mulx

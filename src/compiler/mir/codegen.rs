@@ -123,6 +123,13 @@ impl MirCodegen {
         }
     }
 
+    /// 发射 `Mov`，但跳过 `dst == src` 的自拷贝（运行期可省一次 get+set）。
+    fn emit_mov(&mut self, dst: Operand, src: Operand) {
+        if dst != src {
+            self.codes.push(Bytecode::double(Opcode::Mov, dst, src));
+        }
+    }
+
     /// 调用前：R0 是 ABI 返回值寄存器且 caller-clobbered，先把它上面可能存在的
     /// 活跃值写回固定栈槽并解绑，调用方之后从槽 Restore，不会丢值。
     fn spill_return_register(&mut self) {
@@ -188,8 +195,9 @@ impl MirCodegen {
         }
     }
 
-    /// 定义位置：与旧 `Codegen::gen_operand_def` 对齐。只有调用结果需要
-    /// 避免 Restore 抢先覆写 R0；其他定义仍走 `gen_operand` 保持字节码一致。
+    /// 定义位置：SSA 变量只在此处被写入，旧值不会被读取，因此统一走
+    /// `alloc_def`（不发射无用的 Restore）；调用结果也使用它，避免 Restore
+    /// 抢先覆写 R0 里的返回值。读取位置仍走 `gen_operand`。
     fn gen_operand_def(&mut self, value: MirValueId) -> Result<Operand, String> {
         let (register, actions) = self.reg_alloc.alloc_def(value, &self.locked)?;
         self.emit_actions(&actions);
@@ -197,12 +205,8 @@ impl MirCodegen {
         Ok(Operand::new_register(register))
     }
 
-    fn gen_value_operand(
-        &mut self,
-        value: MirValueId,
-        ctx: &MirCodegenCtx<'_>,
-    ) -> Result<Operand, String> {
-        self.gen_operand(&MirOperand::Value(value), ctx)
+    fn gen_value_operand(&mut self, value: MirValueId) -> Result<Operand, String> {
+        self.gen_operand_def(value)
     }
 
     /// 每条边把实参写进目标块参数的固定栈槽，并作废参数在寄存器里的旧副本。
@@ -324,7 +328,7 @@ impl MirCodegen {
     fn emit_mir_inst(&mut self, inst: &MirInst, ctx: &MirCodegenCtx<'_>) -> Result<(), String> {
         match &inst.kind {
             MirInstKind::LoadArg { dst, index } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let stack = self.reg_alloc.load_arg(*index);
                 self.codes.push(Bytecode::double(
                     Opcode::Mov,
@@ -333,7 +337,7 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::LoadConst { dst, constant } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let value = ctx
                     .module
                     .constants
@@ -356,13 +360,13 @@ impl MirCodegen {
                 }
             }
             MirInstKind::LoadEnv { dst, name } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let name_op = self.gen_const_operand(*name, ctx)?;
                 self.codes
                     .push(Bytecode::double(Opcode::LoadEnv, dst_op, name_op));
             }
             MirInstKind::LoadCapture { dst, index } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::double(
                     Opcode::LoadCapture,
                     dst_op,
@@ -370,7 +374,7 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::LoadCurrentClosure { dst } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes
                     .push(Bytecode::single(Opcode::LoadCurrentClosure, dst_op));
             }
@@ -382,7 +386,7 @@ impl MirCodegen {
                 for capture in captures.iter().rev() {
                     self.push_value_operand(capture, ctx)?;
                 }
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeFuncObj,
                     dst_op,
@@ -392,27 +396,26 @@ impl MirCodegen {
             }
             MirInstKind::Move { dst, src } => {
                 let src_op = self.gen_operand(src, ctx)?;
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
-                self.codes
-                    .push(Bytecode::double(Opcode::Mov, dst_op, src_op));
+                let dst_op = self.gen_value_operand(*dst)?;
+                self.emit_mov(dst_op, src_op);
             }
             MirInstKind::Unary { op, dst, src } => {
                 let src_op = self.gen_operand(src, ctx)?;
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let opcode = mir_unary_op_to_opcode(*op);
                 self.codes.push(Bytecode::double(opcode, dst_op, src_op));
             }
             MirInstKind::Binary { op, dst, lhs, rhs } => {
                 let src1 = self.gen_operand(lhs, ctx)?;
                 let src2 = self.gen_operand(rhs, ctx)?;
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let opcode = mir_binary_op_to_opcode(*op);
                 self.codes
                     .push(Bytecode::triple(opcode, dst_op, src1, src2));
             }
             MirInstKind::Await { promise, dst } => {
                 let promise_op = self.gen_operand(promise, ctx)?;
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes
                     .push(Bytecode::double(Opcode::Await, dst_op, promise_op));
             }
@@ -442,7 +445,7 @@ impl MirCodegen {
                 object,
                 property,
             } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let object_op = self.gen_operand(object, ctx)?;
                 let property_op = self.gen_const_operand(*property, ctx)?;
                 self.codes.push(Bytecode::triple(
@@ -468,7 +471,7 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::IndexGet { dst, object, index } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let object_op = self.gen_operand(object, ctx)?;
                 let index_op = self.gen_operand(index, ctx)?;
                 self.codes.push(Bytecode::triple(
@@ -494,7 +497,7 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::MakeArray { dst } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::single(Opcode::MakeArray, dst_op));
             }
             MirInstKind::ArrayPush { array, value } => {
@@ -504,15 +507,15 @@ impl MirCodegen {
                     .push(Bytecode::double(Opcode::ArrayPush, array_op, value_op));
             }
             MirInstKind::MakeMap { dst } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::single(Opcode::MakeMap, dst_op));
             }
             MirInstKind::MakeTable { dst } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::single(Opcode::MakeTable, dst_op));
             }
             MirInstKind::MakeSlice { dst, object, range } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let object_op = self.gen_operand(object, ctx)?;
                 let range_op = self.gen_operand(range, ctx)?;
                 self.codes.push(Bytecode::triple(
@@ -523,7 +526,7 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::MakeStruct { dst, name } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let name_op = self.gen_const_operand(*name, ctx)?;
                 self.codes
                     .push(Bytecode::double(Opcode::MakeStruct, dst_op, name_op));
@@ -547,7 +550,7 @@ impl MirCodegen {
                 for field in fields.iter().rev() {
                     self.push_value_operand(field, ctx)?;
                 }
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let tag_op = self.gen_const_operand(*tag, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeEnum,
@@ -557,13 +560,13 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::TypeTag { dst, object } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let object_op = self.gen_operand(object, ctx)?;
                 self.codes
                     .push(Bytecode::double(Opcode::TypeTag, dst_op, object_op));
             }
             MirInstKind::EnumField { dst, object, index } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 let object_op = self.gen_operand(object, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::EnumField,
@@ -581,20 +584,20 @@ impl MirCodegen {
                 (Some(begin), Some(end)) => {
                     let src1 = self.gen_operand(begin, ctx)?;
                     let src2 = self.gen_operand(end, ctx)?;
-                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst)?;
                     let opcode = mir_range_op_to_opcode(*op);
                     self.codes
                         .push(Bytecode::triple(opcode, dst_op, src1, src2));
                 }
                 (Some(begin), None) => {
                     let src1 = self.gen_operand(begin, ctx)?;
-                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst)?;
                     self.codes
                         .push(Bytecode::double(Opcode::RangeFrom, dst_op, src1));
                 }
                 (None, Some(end)) => {
                     let src1 = self.gen_operand(end, ctx)?;
-                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst)?;
                     let opcode = match op {
                         MirRangeOp::RangeInclusive | MirRangeOp::RangeToInclusive => {
                             Opcode::RangeToInclusive
@@ -607,13 +610,13 @@ impl MirCodegen {
                     self.codes.push(Bytecode::double(opcode, dst_op, src1));
                 }
                 (None, None) => {
-                    let dst_op = self.gen_value_operand(*dst, ctx)?;
+                    let dst_op = self.gen_value_operand(*dst)?;
                     self.codes.push(Bytecode::single(Opcode::RangeFull, dst_op));
                 }
             },
             MirInstKind::MakeIterator { dst, src } => {
                 let src_op = self.gen_operand(src, ctx)?;
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                let dst_op = self.gen_value_operand(*dst)?;
                 self.codes
                     .push(Bytecode::double(Opcode::MakeIter, dst_op, src_op));
             }
@@ -623,8 +626,8 @@ impl MirCodegen {
                 iter,
             } => {
                 let src = self.gen_operand(iter, ctx)?;
-                let dst_op = self.gen_value_operand(*item, ctx)?;
-                let has_next_op = self.gen_value_operand(*has_next, ctx)?;
+                let dst_op = self.gen_value_operand(*item)?;
+                let has_next_op = self.gen_value_operand(*has_next)?;
                 self.codes
                     .push(Bytecode::triple(Opcode::IterNext, dst_op, has_next_op, src));
             }
@@ -702,8 +705,7 @@ impl MirCodegen {
                     Some(value) => self.gen_operand(value, ctx)?,
                     None => Operand::new_primitive(Primitive::Null),
                 };
-                self.codes
-                    .push(Bytecode::double(Opcode::Mov, RETURN_REGISTER.into(), ret));
+                self.emit_mov(RETURN_REGISTER.into(), ret);
                 self.codes.push(Bytecode::empty(Opcode::Ret));
             }
             MirTerminator::Halt => {
@@ -803,11 +805,7 @@ impl MirCodegen {
 
         // 6. Move return value to destination（alloc_def 避免 Restore 覆写 R0）。
         let result_reg = self.gen_operand_def(result)?;
-        self.codes.push(Bytecode::double(
-            Opcode::Mov,
-            result_reg,
-            RETURN_REGISTER.into(),
-        ));
+        self.emit_mov(result_reg, RETURN_REGISTER.into());
         Ok(())
     }
 
@@ -848,11 +846,7 @@ impl MirCodegen {
         }
 
         let result_reg = self.gen_operand_def(result)?;
-        self.codes.push(Bytecode::double(
-            Opcode::Mov,
-            result_reg,
-            RETURN_REGISTER.into(),
-        ));
+        self.emit_mov(result_reg, RETURN_REGISTER.into());
         Ok(())
     }
 
@@ -894,11 +888,7 @@ impl MirCodegen {
         }
 
         let result_reg = self.gen_operand_def(result)?;
-        self.codes.push(Bytecode::double(
-            Opcode::Mov,
-            result_reg,
-            RETURN_REGISTER.into(),
-        ));
+        self.emit_mov(result_reg, RETURN_REGISTER.into());
         Ok(())
     }
 
@@ -951,11 +941,7 @@ impl MirCodegen {
         }
 
         let result_reg = self.gen_operand_def(result)?;
-        self.codes.push(Bytecode::double(
-            Opcode::Mov,
-            result_reg,
-            RETURN_REGISTER.into(),
-        ));
+        self.emit_mov(result_reg, RETURN_REGISTER.into());
         Ok(())
     }
 }
