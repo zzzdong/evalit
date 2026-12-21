@@ -6,6 +6,7 @@
 //! - 宿主注册的错误要能原样传回脚本；
 //! - 错误文本要带足够的定位信息，便于宿主展示。
 use std::sync::Arc;
+use std::thread;
 
 use evalit::{Environment, Error, Module, RuntimeError, Script, Value, compile};
 
@@ -170,4 +171,84 @@ async fn script_async_entry_point_preserves_runtime_error_variants() {
         matches!(err, Error::Runtime(RuntimeError::Overflow)),
         "unexpected error: {err:?}"
     );
+}
+
+/// 编译输入的资源上限：深嵌套 / 长链 / 超大源码必须返回可捕获的编译错误，
+/// 而不是在 2MB 线程栈（tokio 工作线程默认栈）上 abort 进程。
+#[test]
+fn oversized_or_deeply_nested_sources_are_rejected_without_stack_overflow() {
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "delimiter nesting",
+            format!("return {}1{};", "[".repeat(500), "]".repeat(500)),
+        ),
+        (
+            "block nesting",
+            format!(
+                "let x = 0; {}x = 1;{} return x;",
+                "if true {".repeat(500),
+                "}".repeat(500)
+            ),
+        ),
+        (
+            "operator chain",
+            format!("return 1{};", " + 1".repeat(1000)),
+        ),
+        (
+            "else-if chain",
+            format!(
+                "let x = 0; if false {{ x = 1; }} {} else {{ x = 1; }} return x;",
+                "else if false { x = 1; }".repeat(1000)
+            ),
+        ),
+        (
+            "oversized source",
+            {
+                let mut src = String::from("return 1;");
+                src.push_str(&" ".repeat(1024 * 1024));
+                src
+            },
+        ),
+    ];
+    let handle = thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            cases
+                .into_iter()
+                .map(|(name, src)| {
+                    let env = Environment::new();
+                    let text = compile(&src, &env).err().map(|err| err.to_string());
+                    (name, text)
+                })
+                .collect::<Vec<_>>()
+        })
+        .expect("thread should spawn");
+    let results = handle.join().expect("compilation must not abort the process");
+    for (name, text) in results {
+        let text = text.unwrap_or_else(|| panic!("{name} must be rejected by compile limits"));
+        assert!(
+            text.to_lowercase().contains("limit"),
+            "{name}: unexpected error: {text}"
+        );
+    }
+}
+
+/// 字符串、字符字面量与注释里的括号不计入嵌套深度；上限内的正常代码仍可编译。
+#[test]
+fn brackets_in_strings_and_comments_do_not_count_toward_nesting_limit() {
+    let scripts = [
+        format!("let s = \"{}\"; return s.len();", "(".repeat(200)),
+        format!("/* {} */ return 1;", "[".repeat(200)),
+        format!("// {}\nreturn 1;", "{".repeat(200)),
+        "let c = '('; return 1;".to_string(),
+        format!("return 1{};", " + 1".repeat(100)),
+        format!("return {}1{};", "[".repeat(120), "]".repeat(120)),
+    ];
+    for script in scripts {
+        assert!(
+            compile(&script, &Environment::new()).is_ok(),
+            "should compile: {}",
+            &script[..script.len().min(60)]
+        );
+    }
 }

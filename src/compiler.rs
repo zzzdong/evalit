@@ -1,4 +1,5 @@
 mod ast;
+mod limits;
 mod lowering;
 mod mir;
 mod parser;
@@ -109,6 +110,8 @@ pub enum ErrorKind {
     Type(TypeError),
     Semantic(SemanticError),
     Verify(String),
+    /// 输入超过编译期静态资源上限（源码大小、括号嵌套深度、AST 深度）。
+    Limit(String),
 }
 
 impl ErrorKind {
@@ -118,6 +121,7 @@ impl ErrorKind {
             ErrorKind::Type(TypeError { span, .. }) => span.line_col(input).map(Into::into),
             ErrorKind::Semantic(SemanticError { span, .. }) => span.line_col(input).map(Into::into),
             ErrorKind::Verify(_) => Some(LineCol { line: 1, col: 1 }),
+            ErrorKind::Limit(_) => Some(LineCol { line: 1, col: 1 }),
         }
     }
 
@@ -127,6 +131,7 @@ impl ErrorKind {
             ErrorKind::Type(TypeError { span, .. }) => *span,
             ErrorKind::Semantic(SemanticError { span, .. }) => *span,
             ErrorKind::Verify(_) => Span { start: 0, end: 0 },
+            ErrorKind::Limit(_) => Span { start: 0, end: 0 },
         }
     }
 }
@@ -156,6 +161,7 @@ impl std::fmt::Display for ErrorKind {
             ErrorKind::Type(error) => write!(f, "Type error: {error:?}"),
             ErrorKind::Semantic(error) => write!(f, "Semantic error: {error:?}"),
             ErrorKind::Verify(msg) => write!(f, "Verify error: {msg}"),
+            ErrorKind::Limit(msg) => write!(f, "Limit error: {msg}"),
         }
     }
 }
@@ -185,8 +191,15 @@ impl Compiler {
     }
 
     fn compile_inner(&self, input: &str, env: &Environment) -> Result<Arc<Module>, ErrorKind> {
+        // 解析前的静态资源上限：避免大输入 / 深嵌套把解析器或后续递归阶段
+        // 的 Rust 栈打爆（abort 不可捕获）。
+        limits::check_source_limits(input).map_err(ErrorKind::Limit)?;
+
         // 解析输入
         let ast = parser::parse_file(input)?;
+
+        // 解析后的 AST 深度上限：拦截不增加括号深度的长链结构。
+        limits::check_ast_depth(&ast).map_err(ErrorKind::Limit)?;
 
         debug!("AST: {ast:?}");
 

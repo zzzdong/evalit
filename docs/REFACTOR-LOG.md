@@ -95,3 +95,23 @@
   - 偏差：`run_instruction` 自身仍是约 50KB 的 debug 栈帧（非重入路径）；
     彻底消除 Rust 递归属于 P1-E 的统一帧改造。回调递归超过 128 层会报
     `StackOverflow`，而纯字节码递归仍由数据栈上限约束。
+
+- P0-E（部分）：编译输入静态资源上限，深嵌套 / 长链 / 超大源码返回 `CompileError`。
+  - 复现（2MB 线程）：`return [[[...1...]]];`（500 层）在 **parse** 阶段 abort
+    （pest 的 native stack guard 按每检查点 64KB 估算，debug 下深层 `[`/`{` 的语法
+    规则帧远大于该值，守卫来不及触发）；`return 1 + 1 + ...`（1000 项）、
+    `else if` 链（1000）、`f(1)(1)...`（1000 层）在 typecheck / lowering 递归中 abort。
+  - 新增 `src/compiler/limits.rs`：
+    - 解析前：源码 ≤ `MAX_SOURCE_BYTES = 1MB`；词法括号嵌套深度（`(` `[` `{` 合计）
+      ≤ `MAX_NESTING_DEPTH = 128`，扫描时跳过字符串 / 字符字面量 / 行注释 / 嵌套块注释。
+    - 解析后：AST 深度 ≤ `MAX_AST_DEPTH = 256`，遍历语句 / 表达式 / 模式 / 类型 /
+      item / match arm 全部节点，拦截不增加括号深度的长链。
+  - `ErrorKind` 新增 `Limit(String)`；`compile_inner` 在 parse 前后接入检查。
+  - 验证：2MB 线程上此前 abort 的输入全部返回 `Limit` 编译错误；边界内输入
+    （128 层数组 / 块 / 括号，250 项运算符链，125 层 `else if` / 调用链）编译成功；
+    字符串 / 注释 / 字符字面量里的括号不计深度；`cargo test --all-targets
+    --no-fail-fast` 全绿。
+  - 偏差：AST 深度上限 256 会把一些原本能编译的超长链（如 1000 层 `o.a.a...`、
+    1000 个 `!`/`-` 前缀）从「可用」收紧为编译错误；这是有意的静态资源上限。
+    嵌套块注释 4000 层仍由 pest 返回 ParseError（`stack limit reached`），仍是可捕获的
+    `CompileError`，未单独加词法上限。

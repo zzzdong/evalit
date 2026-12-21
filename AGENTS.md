@@ -240,6 +240,11 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注释里的 `eh_regions`
 侧表入口。除非用户改口，不要动手实现这两块。
 
+**编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
+词法括号嵌套深度（`(` `[` `{`，跳过字符串/字符/注释）≤ 128、解析后 AST 深度 ≤ 256。
+解析前的检查用于防止 pest 在 debug 构建下的大栈帧绕过其原生栈守卫把 2MB 线程打爆；
+AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括号深度的长链。
+
 ## 测试体系
 
 按**组件**划分，每个组件是独立 Cargo 测试 target（`tests/<组件名>/main.rs`），共用辅助代码
