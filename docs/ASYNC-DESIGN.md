@@ -1,0 +1,343 @@
+# evalit Async 支持系统设计
+
+> 状态：**目标设计（待实施）**。当前仓库仍保留旧的 VM 内置 `TaskTable`、`Value::Promise` 和脚本 `spawn` 实现；本文描述的是实施后的目标契约，实施完成前不要把它当成当前行为。
+>
+> 关联文档：`AGENTS.md`、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/REFACTOR-PLAN.md`。
+
+## 1. 决策摘要
+
+本设计采用以下不可回退的原则：
+
+1. **架构优先**：允许破坏性 API 变更，不为旧 Promise/TaskTable 保留兼容层。
+2. **脚本引擎不提供 Promise**：没有语言层 Promise 构造、组合、resolve、缓存或任务表。
+3. **没有 `spawn`**：脚本不能创建任务，引擎内部也不做多任务调度。
+4. **host 拥有异步工作**：真实 Future/Task 由 host 调度，通过 `Resolver` 把结果交回引擎。
+5. **Resolver 模式**：host 异步函数返回一个 opaque awaitable，host 在任意线程/任务中 resolve/reject/cancel；VM 只负责挂起和恢复。
+6. **host 驱动 VM**：`VM` 暴露有预算的 `poll_run`，host 用 tokio 或自己的 executor 调度它；引擎不做嵌套 executor。
+7. **单执行上下文**：一个 VM 同一时刻只有一个脚本执行状态；需要并行脚本时由 host 创建多个 VM/Session。
+
+**非目标**：脚本 Promise、脚本任务抢占、任务公平性、任务表、脚本 `spawn`、Promise 组合器、引擎内置 executor、自动依赖 tokio、跨 VM 异步句柄。
+
+## 2. 术语
+
+| 术语 | 含义 |
+|---|---|
+| `HostAwaitable` | host 提供的 opaque 异步值；脚本只能持有、传递和 `await`，不能构造或解析 |
+| `Resolver` | host 持有的控制端；`resolve` / `reject` / `cancel` 一次 awaitable |
+| `OwnedValue` | VM 无关的 owned 数据值，用于跨 VM/host 线程边界传递结果 |
+| `HostContext` | host 函数在 VM 线程上拿到的上下文，可创建 awaitable、访问 VM 能力 |
+| `poll_run` | 宿主调度的 VM 单次推进入口，有指令预算，返回 `Ready` 或 `Pending` |
+| `Session` | 宿主持有并可多次驱动 VM 的会话；一个 Session 同一时刻只有一个活动脚本调用 |
+
+## 3. 总体架构
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ host executor（tokio / 自定义）                             │
+│  - 调度 host async task / IO                                │
+│  - poll VmRun / Session::poll                               │
+│  - timeout / select! / cancel                               │
+└───────────────┬─────────────────────────────────────────────┘
+                │ poll_run(cx, budget) / waker
+                ▼
+┌─────────────────────────────────────────────────────────────┐
+│ VM 执行引擎（单状态机）                                      │
+│  - 单一 State：数据栈、寄存器、帧、pc                       │
+│  - await 遇到未完成 HostAwaitable → 登记 waker 并挂起        │
+│  - 预算耗尽 → self-wake + Pending，向 host 让出调度权        │
+│  - 无 TaskTable、无脚本任务、无内部时间片/公平调度            │
+└───────────────┬─────────────────────────────────────────────┘
+                │ HostAwaitable 共享状态（Arc）
+                ▼
+┌─────────────────────────────────────────────────────────────┐
+│ HostAwaitableState                                          │
+│  Pending → Resolved(OwnedValue) | Failed(RuntimeError)      │
+│          | Cancelled → Consumed                             │
+└───────────────▲─────────────────────────────────────────────┘
+                │ resolve/reject/cancel + wake
+┌───────────────┴─────────────────────────────────────────────┐
+│ Resolver（host 持有，Send）                                 │
+│  - host 自己调度真实 Future                                  │
+│  - 完成后写入 owned 结果并唤醒 VM                            │
+└─────────────────────────────────────────────────────────────┘
+```
+
+异步边界只发生在两处：
+
+- **VM → host**：脚本 `await` host 提供的 awaitable；host Resolver 唤醒 VM。
+- **host → VM**：host 通过 `poll_run`/`VmRun` 驱动 VM，并可在最后 await 脚本执行结果。
+
+引擎不拥有 host Future，也不创建 Promise。
+
+## 4. 值表示与所有权
+
+### 4.1 内部值
+
+`Value` 仍是 VM 内部运行时值，保留标量、字符串、`Gc<Object>` 等表示；**删除 `Value::Promise(TaskId)`**。
+
+新增 opaque 的 host awaitable 值，建议形态：
+
+```rust
+pub enum Value {
+    // ... existing variants
+    HostAwaitable(HostAwaitable),
+}
+```
+
+`HostAwaitable` 内部是 `Arc<HostAwaitableState>`：
+
+- 它不是 GC 对象，不参与 GC Trace；
+- 它不包含 `Gc`/`Value`；
+- 脚本不能构造它，只能从 host 函数返回值或 host context 获得；
+- 它可以被脚本保存在变量/数组/对象中并稍后 `await`；
+- VM 销毁时，若 Resolver 仍持有 `Arc`，host 侧解析仍安全；没有 VM 指针可悬垂。
+
+`HostAwaitable` 不是语言层 Promise：不提供 `then/all/race/resolve`，不暴露给脚本创建，也不实现结果缓存。
+
+### 4.2 Host 边界数据
+
+host 与 VM 跨线程/跨生命周期传递结果使用 `OwnedValue`（具体类型名可在实现时确定）：
+
+- 只包含 VM 无关的 owned 数据（标量、字符串、容器等深拷贝）；
+- **不包含 `Gc`、`Value`、`HostAwaitable`**；
+- 由 VM 在恢复执行时转换为 `Value` 并分配 GC 对象；
+- 失败结果使用不含 `Gc` 的 owned `RuntimeError`；`Thrown` 若保留，应携带 owned 错误值。
+
+因此 host future 不需要 root 任何脚本对象；不要再要求“future 捕获 `Value` 时调用 `vm.root`”。
+
+## 5. HostAwaitable 生命周期
+
+### 5.1 状态机
+
+```text
+Pending
+  ├─ resolve(OwnedValue) ──> Resolved(OwnedValue)
+  ├─ reject(RuntimeError) ─> Failed(RuntimeError)
+  └─ cancel / Resolver drop ─> Cancelled
+
+Resolved / Failed / Cancelled
+  └─ VM await 取走结果 ─────> Consumed
+```
+
+规则：
+
+1. **one-shot**：一个 awaitable 只能成功 `await` 一次；第二次 await 返回已消费/无效 awaitable 错误。
+2. `Resolver` 不实现 `Clone`，`resolve`/`reject`/`cancel` 消费自身；状态机在锁内拒绝重复终态转换。
+3. `Resolver` 未 resolve 就被 drop，等价于 `cancel`，必须唤醒等待者，避免 VM 永久挂起。
+4. resolve-before-await 合法：先保存结果，脚本之后 await 时立即完成。
+5. VM 在 await 后丢弃/销毁也是安全的：awaitable 状态只在 `Arc` 内，不访问已释放的 VM 堆。
+6. 需要多次读取结果时，由 host 提供自己的 shared awaitable 或业务对象；引擎不实现 Promise 缓存。
+
+### 5.2 Waker 协议
+
+`HostAwaitableState` 内部使用同步原语（例如 `Mutex<AwaitableInner>`）保护状态和 `Option<Waker>`：
+
+- VM poll 到 `Pending` 时，在**同一把锁内**检查状态并登记/替换 `cx.waker()`；不能先检查再锁外登记，否则会丢 wake。
+- Resolver 写入终态时，在锁内取出 waker，**释放锁后**调用 `wake()`。
+- waker 来自宿主 executor 对 VM future/Session 的 poll 上下文，可以被 host 从其他线程唤醒。
+- waker 只负责唤醒“驱动 VM 的任务”，不直接调用 VM。
+
+## 6. VM 执行模型
+
+### 6.1 单状态
+
+一个 VM 只有一个活动 `State` 和帧栈：
+
+- 删除 `TaskTable`、`TaskSlot`、脚本任务 `State` 切换、`suspended_main`、`spare_state`；
+- 删除脚本任务队列、时间片、任务公平性、脚本任务取消和 deadlock 检测；
+- `await` 挂起的是整个 VM 状态，不是某个脚本任务；
+- 同一 VM 同一时刻只允许一个活动脚本调用；并行脚本由 host 创建多个 VM/Session。
+
+### 6.2 `await`
+
+执行 `await expr` 时：
+
+1. 要求 `expr` 是 `HostAwaitable`。建议严格化：非 awaitable 返回明确错误，不再保留旧 `7.await` 直通语义；需要统一链时 host 可返回已 resolved 的 awaitable。
+2. 轮询 awaitable 共享状态：
+   - `Resolved(value)`：在 VM 线程把 `OwnedValue` 物化为 `Value`，标记 `Consumed`，继续执行；
+   - `Failed(err)`：把 owned 错误映射为 `RuntimeError`，标记 `Consumed`，抛给脚本；
+   - `Cancelled`：返回取消/awaitable 已关闭错误；
+   - `Pending`：登记 waker，挂起 VM 状态，`poll_run` 返回 `Pending`；
+   - `Consumed`：返回已消费错误。
+3. `await` 不能在 native 回调的 Rust 递归栈中挂起，直到调用模型统一（见第 9 节）。
+
+### 6.3 `poll_run` 与预算
+
+```rust
+impl VM {
+    /// 同步执行：不替 host 驱动异步工作；遇到 pending awaitable 返回明确错误。
+    pub fn run_blocking(&mut self) -> Result<Option<OwnedValue>, RuntimeError>;
+
+    /// 宿主调度入口：一次 poll 最多执行一个有界预算。
+    pub fn poll_run(
+        &mut self,
+        cx: &mut Context<'_>,
+        budget: PollBudget,
+    ) -> Poll<Result<Option<OwnedValue>, RuntimeError>>;
+}
+```
+
+契约：
+
+- `poll_run` 执行脚本直到完成、等待 host awaitable 或预算耗尽；
+- 预算耗尽必须 `cx.waker().wake_by_ref()` 后返回 `Pending`，不能在一次 poll 中无限执行；
+- 等待未完成 awaitable 时返回 `Pending`，并保证已经登记 waker；
+- 不得无 wake 来源地返回 `Pending`；
+- 主脚本完成后返回 `Ready`；之后再次 poll 属于调用方错误（wrapper 可标记完成）；
+- `run_async`/`Script::run` 是 `poll_run` 的薄 `Future` 包装，不包含隐藏的同步长循环；
+- `run_blocking` 走直接同步循环，不经过 `poll_fn`，不 poll host Future；若脚本 await 未完成的 host awaitable 则返回明确错误；
+- VM 自身仍保留 step/timeout 等“脚本执行预算”，但它们只覆盖脚本执行边界，不覆盖 host awaitable 的等待时间；等待超时由 host executor/Resolver 负责。
+
+### 6.4 调度权
+
+`poll_run` 返回 `Pending` 有两种原因：
+
+1. **等待 host awaitable**：waker 由 Resolver 触发；
+2. **本轮预算用尽**：self-wake 后返回 `Pending`，让宿主 executor 有机会运行其他 host 任务。
+
+因此 tokio 的 `select!`、超时、其他并发任务和取消能与脚本公平调度；不再需要 VM 内部 256 指令时间片循环。
+
+## 7. Host API 与 Resolver 模式
+
+### 7.1 host 异步函数
+
+host 函数返回一个 `HostAwaitable`，并在 host 侧自行调度真实工作：
+
+```rust
+env.define_async_host("fetch", |cx: &mut HostContext, url: String| {
+    let (awaitable, resolver) = cx.create_awaitable();
+    // host 自行选择 runtime、线程、oneshot 或手动 resolve
+    host_runtime.spawn(async move {
+        match fetch(url).await {
+            Ok(body) => resolver.resolve(OwnedValue::from(body)),
+            Err(err) => resolver.reject(RuntimeError::internal(err)),
+        }
+    });
+    Ok(awaitable)
+});
+```
+
+`HostContext::create_awaitable()` 在 VM 线程上创建对象/句柄并返回：
+
+- `Value`/opaque awaitable，交给脚本；
+- `Resolver`，host 可以移动到任意线程或任务。
+
+核心引擎不依赖 tokio；host 若使用 tokio，可自行捕获 runtime handle，或使用可选的宿主适配层。
+
+### 7.2 链的归属
+
+- host 可以把多个 Future、重试、并发、超时全部封装在自己的 async task 中，最后只 resolve 一个 awaitable；
+- 脚本只看到“调用 host 函数 → await 一个 awaitable → 取结果”；
+- 脚本没有 Promise 组合器、没有 `spawn`、没有任务对象；
+- 若业务需要脚本侧“并发”，由 host 提供返回 awaitable 的函数，或使用多个 VM；引擎不提供任务并发。
+
+### 7.3 host 驱动 VM
+
+host 可以用：
+
+```rust
+let result = tokio::spawn(async move { script.run().await }).await;
+```
+
+或用手动 `Session::poll(&mut cx, budget)` 把 VM 纳入自己的事件循环、`select!` 或超时包装：
+
+```rust
+let mut session = session;
+let fut = poll_fn(|cx| session.poll(cx, PollBudget::steps(256)));
+tokio::time::timeout(Duration::from_secs(5), fut).await
+```
+
+`Script::run`/`Session` 的最终结果是脚本执行结果，host 可作为异步链的最后一节来 await。
+
+### 7.4 取消与超时
+
+- 单个 awaitable：host 调用 `Resolver::cancel`/`reject`，或 drop Resolver；等待中的 VM 会收到取消错误。
+- 整次 VM 执行：host 在 executor 层 timeout/abort 或丢弃 `VmRun`；VM 内部 step/deadline 只覆盖 CPU 执行。
+- VM 不再承诺“在 await host future 时触发 VM 内部 timeout”；这是 host executor 的职责。
+- 引擎可提供 `Cancelled` 等结构化错误，不能让取消变成脚本可达 panic。
+
+## 8. 错误语义
+
+建议新增/明确以下错误分类，避免把 async/cancel 混进 `RangeError(String)` 或 `Internal`：
+
+- await 非 awaitable；
+- await 已消费 awaitable；
+- awaitable 被取消/Resolver 关闭；
+- host reject 携带的 owned `RuntimeError`；
+- 资源限流（step/timeout/memory）与脚本执行错误分离。
+
+所有跨 host 边界的错误都不含 `Gc`。`RuntimeError::Thrown` 若保留，必须使用 owned 值。
+
+## 9. 调用边界与重入
+
+当前实现中，`pcall`、数组 `map/filter/reduce` 和 `VM::call_value` 通过 Rust 递归的 `run_sync_until_depth` 进入脚本执行。这条路径不能与 `poll_run` 的单状态机 async 正确组合：
+
+- 无法在回调中挂起 await；
+- 会绕过脚本帧上限和 step 计数；
+- 形成第二个执行模型。
+
+目标架构：
+
+1. `Session::call` / host→script 调用也通过 VM 帧栈和同一状态机驱动，返回可 poll 的调用结果；同步调用用 `run_blocking` 语义。
+2. 所有脚本函数调用最终都在 VM 的帧栈上；`await` 只挂起 VM 状态，不依赖 Rust 调用栈。
+3. `pcall`、`map/filter/reduce` 等若要支持 `await`，必须改成 VM 帧/续体驱动，不能继续用 Rust 递归调用。
+4. 在统一调用帧完成前，native 回调路径遇到未完成 awaitable 必须返回明确错误（不得假装可以挂起）。
+
+这是 P1 的调用模型重构工作；它同时解决原生递归导致 2MB tokio 栈溢出和 step 计数局部化的问题。
+
+## 10. 删除/替换清单
+
+| 旧实现 | 新设计 |
+|---|---|
+| `Value::Promise(TaskId)` | 删除；由 opaque `HostAwaitable` 表示 host 异步值 |
+| `TaskId` 公共导出 | 删除；host 不感知内部句柄 |
+| `runtime/vm/task.rs` 的 `TaskTable`/`TaskSlot` | 删除；由 `HostAwaitableState` + `Resolver` 替代 |
+| 脚本任务 `TaskSlot::Script/Ready/Failed` | 删除；引擎无脚本任务 |
+| `spawn` 全局函数、`spawn_script_call`、`VM::spawn_task`、`VM::tasks` | 删除 |
+| VM 内部时间片、任务公平性、deadlock 检测 | 删除；host executor 负责调度 |
+| `AsyncFunction`/`AsyncCallable` 持有 `Future` 由 VM poll | 改为 host 调度 + `HostContext::create_awaitable` + `Resolver` |
+| future 捕获 `Value` 需 `vm.root` | 删除该规则；future 只处理 owned 数据，结果由 Resolver 交回 |
+| 重复 await promise 的内建语义 | 删除；one-shot awaitable，需要缓存由 host 提供 |
+| 旧 async feature 测试 | 替换为 Resolver/宿主调度测试 |
+
+## 11. 不变量与测试矩阵
+
+实现必须维持：
+
+- `I1`：引擎内部无脚本任务、无 Promise、无 `spawn`、无嵌套 executor。
+- `I2`：`poll_run` 返回 `Pending` 必有 wake 来源；预算用尽必须 self-wake。
+- `I3`：`HostAwaitableState` 的终态转换和 waker 登记在同一同步原语下完成；wake 在锁外。
+- `I4`：Resolver 不持有 VM 指针，不调用 VM；只写共享状态并唤醒 waker。
+- `I5`：`OwnedValue`/error 不含 `Gc`；VM 恢复执行时才物化 GC 对象。
+- `I6`：一个 awaitable 只能被成功 await 一次；Resolver drop 必须变成 Cancelled。
+- `I7`：一个 VM 同一时刻只有一个活动脚本执行状态。
+
+测试矩阵：
+
+1. resolve-before-await；
+2. pending-await 后由 Resolver 唤醒；
+3. Resolver 在另一线程 resolve；
+4. reject 错误传播；
+5. Resolver drop → await 收到取消错误；
+6. 重复 await 返回已消费错误；
+7. awaitable 存入数组/对象/闭包，GC 后仍可 await（按 VM 根保障）；
+8. VM drop 后 Resolver 仍可安全 resolve（无 UB）；
+9. 预算耗尽返回 `Pending` 且随后可继续；
+10. tokio spawn 驱动、`select!`/timeout/取消；
+11. host 手动 poll `Session`；
+12. 无 `spawn`、无 Promise 构造与组合器的编译/运行测试；
+13. native 回调路径的 await 限制显式测试；
+14. `EVALIT_GC_STRESS=1` 下 host awaitable 结果物化与容器 GC 压测。
+
+## 12. 与既有 P0/P1 计划的融合
+
+**能融合，而且 async 重构应直接并入 P0-A（值所有权）与 P0-B（async 重构）；但不是原清单简单叠加，必须删除/改写旧计划中假设 VM 内部有多任务的部分。** 详表见 `docs/REFACTOR-PLAN.md`，关键调整：
+
+- 保留：P0-A owned value/跨 VM 边界、P0-C GC root（去掉异步 future 部分）、P0-D 编译器、P0-E panic/abort、P0-G 错误、P0-H 测试 CI。
+- 改写：P0-F 不再处理 TaskTable 上限/回收；改为 host awaitable 生命周期由 Resolver 管理，VM 内存计费仍覆盖脚本侧对象。
+- 删除：旧 P1-4 的脚本任务生命周期、任务公平性、任务取消、任务表回收、deadlock 检测。
+- 替换：P1-D 的 host async API 采用 `HostContext::create_awaitable` + Resolver；`Session::poll` 成为宿主驱动入口。
+- 新增/强化：P1-E 调用帧统一，移除 `run_sync_until_depth` 作为 async 脚本入口；`await` 在 native 回调中的规则在统一前必须显式报错。
+- 语言层：P1-G 要求 `await` 严格只接受 `HostAwaitable`，旧 Promise 测试删除或迁移到 host awaitable 测试。
+
+旧计划中的 async 部分不再独立存在；它是“值所有权 + 单状态 VM + Host Resolver + poll_run”这一条主线的组成部分。

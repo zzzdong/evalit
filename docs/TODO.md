@@ -19,6 +19,11 @@
 
 ## 开放项
 
+### 当前主线
+
+- [ ] 按 `docs/REFACTOR-PLAN.md` 执行 P0/P1 改造；async 目标设计见 `docs/ASYNC-DESIGN.md`
+      （目标为无脚本 Promise/`spawn`、host Resolver 调度、单状态 VM + `poll_run`）。
+
 ### 暂不开工（用户已裁决）
 
 - **AOT / Cranelift**：只保留 `src/compiler/mir/aot.rs` 的能力校验与占位接口，

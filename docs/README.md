@@ -7,6 +7,8 @@
 | `AGENTS.md`（仓库根目录） | 命令、架构、不变量、仓库约定；**唯一总入口** | 接手项目 / 改代码前 |
 | `TESTING.md` | 测试组件划分、各组件职责、运行方式、推荐工作顺序 | 改代码后决定跑哪些测试 |
 | `GC-DESIGN.md` | GC 数据结构、不变量、契约、Trace 协议、调试手段 | 改运行时 / 堆 / 根守卫 |
+| `ASYNC-DESIGN.md` | Async 支持目标设计：HostAwaitable / Resolver / `poll_run`（**待实施**） | 评估 / 改造 async 时 |
+| `REFACTOR-PLAN.md` | P0/P1 改造计划与实施顺序（**待执行**） | 安排修复工作 / 确认优先级时 |
 | `AOT-CRANELIFT-DRAFT.md` | Cranelift AOT 可行性分析（**草案，暂不开工**） | 评估 AOT 路线时 |
 | `TODO.md` | 当前状态与开放项 | 找下一步工作 / 确认哪些已裁决不做 |
 | `test-baseline.jsonl` | 逐 test ID 的基线快照（2026-12-15，309 条） | CI 基线比较 |
