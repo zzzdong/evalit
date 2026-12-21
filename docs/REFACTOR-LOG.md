@@ -72,3 +72,26 @@
   - 验证：`cargo test --test system error_boundary` 全绿。
   - 偏差：无；属于 P0-G 的先行修复，错误边界其余项（`Error` 的 `Display` /
     `std::error::Error`、`CompileError` 访问器、`Thrown(OwnedValue)`）仍待办。
+
+- P0-E（部分）：内建方法 / `pcall` 回调脚本的重入深度上限，避免 Rust 栈溢出 abort。
+  - 复现：`fn rec(n) { ... [n].map(|x| rec(x - 1)) ... } return rec(1500);` 在 2MB
+    线程（tokio 工作线程默认栈）上直接 `fatal runtime error: stack overflow`。
+  - 根因：`run_instruction` 的巨型 match 在 debug 构建下栈帧约 50KB（asm 实测
+    49,952 字节）；内建方法经 `call_value -> invoke_script_sync ->
+    run_sync_until_depth -> run_instruction` 重入时，每层都压着这个大栈帧，
+    2MB 只能撑 ~35 层。
+  - 新增 `VM::exec_instruction` 分派：`CallMethod` / `CallNative` 直接进入独立的
+    `exec_call_method` / `exec_call_native`（`run_instruction` 的对应 arm 也改为
+    调用它们），重入链上不再经过大栈帧；debug 下每层降到约 10KB。
+  - `VM::call_value` 拆为包装层 + `call_value_inner`，用 `native_call_depth`
+    计数并在所有返回路径递减；超过 `MAX_NATIVE_CALL_DEPTH = 128` 返回
+    `RuntimeError::StackOverflow`。
+  - 新增 `callback_recursion_is_bounded_on_a_two_megabyte_stack`：2MB 线程上
+    1500 层回调递归返回 `StackOverflow`，50 层正常返回；另用探针确认
+    map/filter/reduce/for_each/find/find_index/every/some/pcall 在 2MB 上均安全
+    （depth 128 最小约需 1.4MB）。
+  - 验证：`cargo test --all-targets --no-fail-fast` 全绿；`cargo test --test system
+    stack_usage` 全绿。
+  - 偏差：`run_instruction` 自身仍是约 50KB 的 debug 栈帧（非重入路径）；
+    彻底消除 Rust 递归属于 P1-E 的统一帧改造。回调递归超过 128 层会报
+    `StackOverflow`，而纯字节码递归仍由数据栈上限约束。

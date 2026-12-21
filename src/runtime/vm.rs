@@ -38,6 +38,12 @@ use task::{TaskId, TaskSlot, TaskTable};
 
 pub const STACK_MAX: usize = 0x0FFF;
 const GUARD_CHECK_INTERVAL: u64 = 1024;
+/// 同步回调（内建方法 / `pcall` 通过 `call_value` 重入脚本）的最大嵌套层数。
+///
+/// 每一层重入都会在 Rust 栈上递归一次 `call_value -> invoke_script_sync ->
+/// run_sync_until_depth`；没有上限时脚本可以用 `[n].map(|x| rec(x - 1))` 在
+/// 2MB 的 tokio 工作线程上把 Rust 栈打爆（abort，而非可捕获错误）。
+const MAX_NATIVE_CALL_DEPTH: usize = 128;
 
 fn guard_env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
@@ -89,6 +95,8 @@ pub struct VM {
     scheduler_initialized: bool,
     /// 切换上下文时复用的占位执行栈，避免每次切换都重新分配 100KB 栈。
     spare_state: Option<State>,
+    /// 当前 `call_value` 的 Rust 递归深度。
+    native_call_depth: usize,
     guard_steps: u64,
     next_guard_check: u64,
 }
@@ -120,6 +128,7 @@ impl VM {
             main_completed: false,
             scheduler_initialized: false,
             spare_state: None,
+            native_call_depth: 0,
             guard_steps: 0,
             next_guard_check: GUARD_CHECK_INTERVAL,
         }
@@ -185,6 +194,16 @@ impl VM {
     /// 执行期间的临时值都压在数据栈上，能被 GC 精确追踪。
     /// 同步调用无法挂起未就绪的 promise：遇到 pending `await` 会返回错误。
     pub fn call_value(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        if self.native_call_depth >= MAX_NATIVE_CALL_DEPTH {
+            return Err(RuntimeError::StackOverflow);
+        }
+        self.native_call_depth += 1;
+        let result = self.call_value_inner(callable, args);
+        self.native_call_depth -= 1;
+        result
+    }
+
+    fn call_value_inner(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
         let gc = match callable {
             Value::Object(gc) => gc,
             other => {
@@ -332,7 +351,7 @@ impl VM {
                     self.set_value(inst.operands[0], value)?;
                     self.state.jump_offset(1);
                 }
-                _ => self.run_instruction(&inst)?,
+                _ => self.exec_instruction(&inst)?,
             }
         }
     }
@@ -522,7 +541,7 @@ impl VM {
                         }
                     }
                 }
-                _ => self.run_instruction(&inst)?,
+                _ => self.exec_instruction(&inst)?,
             }
         }
     }
@@ -828,6 +847,29 @@ impl VM {
     fn memory_pressure(&self) -> bool {
         self.memory_limit_bytes
             .map_or(false, |lim| self.heap.bytes_allocated() > lim)
+    }
+
+    /// 单条指令分派。
+    ///
+    /// 把会**回调脚本**的两类调用指令（`CallMethod`/`CallNative`）在进入
+    /// `run_instruction` 之前分流到独立的小函数：`run_instruction` 的 match
+    /// 很大，debug 构建下栈帧约 50KB；若内建方法回调脚本时它仍在栈上，
+    /// 每层 `map`/`pcall` 重入都会占用约 50KB Rust 栈，2MB 线程只能撑几十层。
+    /// 分流后重入链上不再有大栈帧，`MAX_NATIVE_CALL_DEPTH` 才有实用空间。
+    fn exec_instruction(&mut self, inst: &Bytecode) -> Result<(), RuntimeError> {
+        match inst.opcode {
+            Opcode::CallMethod => {
+                self.exec_call_method(&inst.operands)?;
+                self.state.jump_offset(1);
+                Ok(())
+            }
+            Opcode::CallNative => {
+                self.exec_call_native(&inst.operands)?;
+                self.state.jump_offset(1);
+                Ok(())
+            }
+            _ => self.run_instruction(inst),
+        }
     }
 
     fn run_instruction(&mut self, inst: &Bytecode) -> Result<(), RuntimeError> {
@@ -1377,65 +1419,10 @@ impl VM {
             }
 
             // Object Method Call
-            Opcode::CallMethod => {
-                let object = self.get_value(operands[0])?;
-                // 方法键：非负是内建方法 id（零名字分派），负数是宿主方法
-                // （编码的是常量池下标的补码）。
-                let method_key = operands[1].as_immd();
-                let arg_count = operands[2].as_immd() as usize;
-                // load args from stack
-                let mut args = Vec::with_capacity(arg_count);
-                for i in 0..arg_count {
-                    let arg = self.state.call_arg(i, arg_count)?;
-                    args.push(arg);
-                }
-
-                let ret = if method_key >= 0 {
-                    let index = method_key as usize;
-                    if index >= builtin::BUILTIN_METHODS.len() {
-                        return Err(RuntimeError::internal(format!(
-                            "invalid builtin method id {method_key}"
-                        )));
-                    }
-                    let spec = builtin::BUILTIN_METHODS[index].spec;
-                    // NativeSpec 零名字分派：直接取静态入口。
-                    let program = self.program.clone();
-                    (spec.call)(self, object, &args, &program)?
-                } else {
-                    // 宿主方法：按名字在**接收者**的方法表里找。
-                    let const_index = (-(method_key + 1)) as usize;
-                    let name = self.load_string(Operand::new_immd(const_index as isize))?;
-                    self.call_host_method(object, &name, &args)?
-                };
-                self.state.set_register(RETURN_REGISTER, ret)?;
-            }
+            Opcode::CallMethod => self.exec_call_method(operands)?,
 
             // Native method call
-            Opcode::CallNative => {
-                let func = self.get_value(operands[0])?;
-                let arg_count = operands[1].as_immd() as usize;
-                if let Value::Object(native_obj) = func {
-                    // load args from stack
-                    let mut args = Vec::with_capacity(arg_count);
-                    for i in 0..arg_count {
-                        let arg = self.state.call_arg(i, arg_count)?;
-                        args.push(arg);
-                    }
-                    let ret = {
-                        let obj = native_obj.borrow();
-                        if let Object::NativeFunction(nf) = &*obj {
-                            // NativeSpec 零名字分派：直接调用 spec.call
-                            let program = self.program.clone();
-                            nf.call(self, Value::Null, &args, &program)?
-                        } else {
-                            return Err(RuntimeError::invalid_operand(operands[0]));
-                        }
-                    };
-                    self.state.set_register(RETURN_REGISTER, ret)?;
-                } else {
-                    return Err(RuntimeError::invalid_operand(operands[0]));
-                }
-            }
+            Opcode::CallNative => self.exec_call_native(operands)?,
 
             opcode => {
                 return Err(RuntimeError::internal(format!(
@@ -1445,6 +1432,67 @@ impl VM {
         }
 
         self.state.jump_offset(1);
+        Ok(())
+    }
+
+    /// 执行 `CallMethod` 的调用动作（不推进 pc，由调用方推进）。
+    fn exec_call_method(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
+        let object = self.get_value(operands[0])?;
+        // 方法键：非负是内建方法 id（零名字分派），负数是宿主方法
+        // （编码的是常量池下标的补码）。
+        let method_key = operands[1].as_immd();
+        let arg_count = operands[2].as_immd() as usize;
+        // 从栈上取实参（按 rsp-1-i 逆序入栈，这里按顺序读回）。
+        let mut args = Vec::with_capacity(arg_count);
+        for i in 0..arg_count {
+            let arg = self.state.call_arg(i, arg_count)?;
+            args.push(arg);
+        }
+
+        let ret = if method_key >= 0 {
+            let index = method_key as usize;
+            if index >= builtin::BUILTIN_METHODS.len() {
+                return Err(RuntimeError::internal(format!(
+                    "invalid builtin method id {method_key}"
+                )));
+            }
+            let spec = builtin::BUILTIN_METHODS[index].spec;
+            // NativeSpec 零名字分派：直接取静态入口。
+            let program = self.program.clone();
+            (spec.call)(self, object, &args, &program)?
+        } else {
+            // 宿主方法：按名字在**接收者**的方法表里找。
+            let const_index = (-(method_key + 1)) as usize;
+            let name = self.load_string(Operand::new_immd(const_index as isize))?;
+            self.call_host_method(object, &name, &args)?
+        };
+        self.state.set_register(RETURN_REGISTER, ret)?;
+        Ok(())
+    }
+
+    /// 执行 `CallNative` 的调用动作（不推进 pc，由调用方推进）。
+    fn exec_call_native(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
+        let func = self.get_value(operands[0])?;
+        let arg_count = operands[1].as_immd() as usize;
+        let Value::Object(native_obj) = func else {
+            return Err(RuntimeError::invalid_operand(operands[0]));
+        };
+        let mut args = Vec::with_capacity(arg_count);
+        for i in 0..arg_count {
+            let arg = self.state.call_arg(i, arg_count)?;
+            args.push(arg);
+        }
+        let ret = {
+            let obj = native_obj.borrow();
+            if let Object::NativeFunction(nf) = &*obj {
+                // NativeSpec 零名字分派：直接调用 spec.call
+                let program = self.program.clone();
+                nf.call(self, Value::Null, &args, &program)?
+            } else {
+                return Err(RuntimeError::invalid_operand(operands[0]));
+            }
+        };
+        self.state.set_register(RETURN_REGISTER, ret)?;
         Ok(())
     }
 
