@@ -341,6 +341,17 @@ impl RegAlloc {
         })
     }
 
+    /// 把指定寄存器上绑定的变量写回其固定栈槽并解绑。
+    ///
+    /// codegen 在一条指令内消费完一个操作数后可主动释放其寄存器，避免
+    /// 实参/捕获/枚举字段等长操作数列表同时占用超过寄存器文件容量的槽位。
+    pub fn spill_register(&mut self, register: Register) -> Option<Action> {
+        let var = self.reg_set.holder(register)?;
+        let stack = self.stack_slot(var);
+        self.reg_set.release(var);
+        Some(Action::Spill { register, stack })
+    }
+
     /// 块出口：把当前绑定在寄存器中的变量全部写回各自的固定栈槽。
     /// 这同时保证终止符里的跳转实参读到的是最新值。
     pub fn spill_all_bound(&mut self) -> Vec<Action> {
@@ -360,13 +371,21 @@ impl RegAlloc {
 
     /// 分配寄存器，返回**按序**执行的动作：先 Spill 被驱逐者，再 Restore 目标。
     /// `locked` 是本条 IR 指令已经生成的操作数寄存器，驱逐时必须跳过。
-    pub fn alloc(&mut self, var: MirValueId, locked: &[Register]) -> (Register, Vec<Action>) {
+    pub fn alloc(
+        &mut self,
+        var: MirValueId,
+        locked: &[Register],
+    ) -> Result<(Register, Vec<Action>), String> {
         self.alloc_inner(var, locked, true)
     }
 
     /// 定义位置：值马上会被覆盖，只分配位置与必要的驱逐动作，不发 Restore。
     /// 调用返回值的目标必须走这里，否则 Restore 会抢先覆写 R0 里的返回值。
-    pub fn alloc_def(&mut self, var: MirValueId, locked: &[Register]) -> (Register, Vec<Action>) {
+    pub fn alloc_def(
+        &mut self,
+        var: MirValueId,
+        locked: &[Register],
+    ) -> Result<(Register, Vec<Action>), String> {
         self.alloc_inner(var, locked, false)
     }
 
@@ -375,9 +394,9 @@ impl RegAlloc {
         var: MirValueId,
         locked: &[Register],
         restore: bool,
-    ) -> (Register, Vec<Action>) {
+    ) -> Result<(Register, Vec<Action>), String> {
         if let Some(register) = self.reg_set.find(var) {
-            return (register, Vec::new());
+            return Ok((register, Vec::new()));
         }
 
         let stack = self.stack_slot(var);
@@ -414,8 +433,9 @@ impl RegAlloc {
                 Some(reg) => reg,
                 None => {
                     // 找不到空闲寄存器就驱逐一个非锁定、优先非固定的占用者。
-                    // 一条 IR 指令最多锁定 3 个操作数，16 个通用寄存器下
-                    // evictable 不会为空；这里仍给一个确定性兜底，绝不 panic。
+                    // 若所有寄存器都被当前指令锁定，说明 codegen 同时要求
+                    // 超过寄存器文件容量的操作数驻留；必须显式编译错误，
+                    // 绝不能返回被锁定的寄存器静默覆盖操作数。
                     match self.reg_set.evictable(locked) {
                         Some(victim) => {
                             if let Some(holder) = victim.variable {
@@ -428,7 +448,11 @@ impl RegAlloc {
                             }
                             victim.register
                         }
-                        None => self.reg_set.registers[0].register,
+                        None => {
+                            return Err(format!(
+                                "register exhaustion while allocating {var}: all registers are locked by one instruction"
+                            ));
+                        }
                     }
                 }
             },
@@ -440,7 +464,7 @@ impl RegAlloc {
             // 即将写入的返回值（多出的 Mov 由 golden 快照记录）。
             actions.push(Action::Restore { stack, register });
         }
-        (register, actions)
+        Ok((register, actions))
     }
 
     pub fn arrange(&mut self, function: &MirFunction, block_layout: &MirBlockLayout) {
@@ -646,11 +670,11 @@ mod tests {
         ra.liveness.set_register(v0, Register::R0);
         ra.liveness.set_register(v1, Register::R0);
 
-        let (reg0, first) = ra.alloc(v0, &[]);
+        let (reg0, first) = ra.alloc(v0, &[]).expect("alloc v0");
         assert_eq!(reg0, Register::R0);
         assert!(matches!(first[..], [Action::Restore { .. }]));
 
-        let (reg1, second) = ra.alloc(v1, &[]);
+        let (reg1, second) = ra.alloc(v1, &[]).expect("alloc v1");
         assert_eq!(reg1, Register::R0);
         assert_eq!(second.len(), 2);
         assert!(matches!(second[0], Action::Spill { .. }));
@@ -667,8 +691,8 @@ mod tests {
         ra.liveness.set_register(v0, Register::R0);
         ra.liveness.set_register(v1, Register::R0);
 
-        let (reg0, _) = ra.alloc(v0, &[]);
-        let (reg1, _) = ra.alloc(v1, &[reg0]);
+        let (reg0, _) = ra.alloc(v0, &[]).expect("alloc v0");
+        let (reg1, _) = ra.alloc(v1, &[reg0]).expect("alloc v1");
         assert_eq!(reg0, Register::R0);
         assert_ne!(reg1, reg0);
         assert_eq!(ra.reg_set.find(v0), Some(Register::R0));
@@ -681,7 +705,7 @@ mod tests {
         ra.stack_slot(v0);
         ra.liveness.set_register(v0, RETURN_REGISTER);
 
-        let (reg, _) = ra.alloc(v0, &[]);
+        let (reg, _) = ra.alloc(v0, &[]).expect("alloc v0");
         assert_eq!(reg, RETURN_REGISTER);
 
         match ra.spill_return_register() {
@@ -697,7 +721,7 @@ mod tests {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
         let v0 = MirValueId::new(0);
         ra.stack_slot(v0);
-        let (_, actions) = ra.alloc(v0, &[]);
+        let (_, actions) = ra.alloc(v0, &[]).expect("alloc v0");
         assert!(
             actions
                 .iter()
@@ -706,7 +730,7 @@ mod tests {
 
         let v1 = MirValueId::new(1);
         ra.stack_slot(v1);
-        let (_, actions) = ra.alloc_def(v1, &[]);
+        let (_, actions) = ra.alloc_def(v1, &[]).expect("alloc_def v1");
         assert!(
             !actions
                 .iter()
@@ -734,8 +758,8 @@ mod tests {
         ra.stack_slot(v1);
         ra.liveness.set_register(v0, RETURN_REGISTER);
         ra.liveness.set_register(v1, Register::R1);
-        ra.alloc(v0, &[]);
-        ra.alloc(v1, &[]);
+        ra.alloc(v0, &[]).expect("alloc v0");
+        ra.alloc(v1, &[]).expect("alloc v1");
 
         let in_use = ra.in_use_registers();
         assert!(!in_use.contains(&RETURN_REGISTER));

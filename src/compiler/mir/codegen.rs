@@ -147,7 +147,7 @@ impl MirCodegen {
     ) -> Result<Operand, String> {
         match operand {
             MirOperand::Value(v) => {
-                let (register, actions) = self.reg_alloc.alloc(*v, &self.locked);
+                let (register, actions) = self.reg_alloc.alloc(*v, &self.locked)?;
                 self.emit_actions(&actions);
                 self.locked.push(register);
                 Ok(Operand::new_register(register))
@@ -172,7 +172,7 @@ impl MirCodegen {
     /// 定义位置：与旧 `Codegen::gen_operand_def` 对齐。只有调用结果需要
     /// 避免 Restore 抢先覆写 R0；其他定义仍走 `gen_operand` 保持字节码一致。
     fn gen_operand_def(&mut self, value: MirValueId) -> Result<Operand, String> {
-        let (register, actions) = self.reg_alloc.alloc_def(value, &self.locked);
+        let (register, actions) = self.reg_alloc.alloc_def(value, &self.locked)?;
         self.emit_actions(&actions);
         self.locked.push(register);
         Ok(Operand::new_register(register))
@@ -203,6 +203,9 @@ impl MirCodegen {
                 arg_op,
             ));
             self.reg_alloc.invalidate(*param);
+            // 每条边实参写完目标槽后即完成本次使用，后续实参可以驱逐
+            // 其源寄存器，避免一条边上的大量 phi 实参耗尽寄存器。
+            self.locked.clear();
         }
         Ok(())
     }
@@ -334,11 +337,10 @@ impl MirCodegen {
                 func,
                 captures,
             } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 for capture in captures.iter().rev() {
-                    let value = self.gen_operand(capture, ctx)?;
-                    self.codes.push(Bytecode::single(Opcode::Push, value));
+                    self.push_value_operand(capture, ctx)?;
                 }
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeFuncObj,
                     dst_op,
@@ -500,11 +502,10 @@ impl MirCodegen {
                 ));
             }
             MirInstKind::MakeEnum { dst, tag, fields } => {
-                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 for field in fields.iter().rev() {
-                    let value = self.gen_operand(field, ctx)?;
-                    self.codes.push(Bytecode::single(Opcode::Push, value));
+                    self.push_value_operand(field, ctx)?;
                 }
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
                 let tag_op = self.gen_const_operand(*tag, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeEnum,
@@ -684,21 +685,45 @@ impl MirCodegen {
 
     // ---------- 调用序列（与旧 Codegen 保持相同 regalloc 契约） ----------
 
-    fn load_args(
+    /// 操作数已经被 Push/Mov 消费后，把其占用寄存器上的变量写回固定栈槽
+    /// 并释放绑定；后续操作数可以复用该寄存器。
+    fn release_operand_register(&mut self, operand: Operand) {
+        let Operand::Register(register) = operand else {
+            return;
+        };
+        if let Some(action) = self.reg_alloc.spill_register(register) {
+            self.emit_actions(&[action]);
+        }
+        self.locked.retain(|locked| *locked != register);
+    }
+
+    /// 逐个生成实参并立即 Push（按逆序，保证 arg0 位于栈顶）。
+    ///
+    /// 不能先把所有实参都生成到寄存器再统一 Push：参数列表较长时会让
+    /// 大量操作数同时占用寄存器。
+    fn push_args(
         &mut self,
         args: &[MirOperand],
         ctx: &MirCodegenCtx<'_>,
-    ) -> Result<Vec<Operand>, String> {
-        args.iter()
-            .rev()
-            .map(|arg| self.gen_operand(arg, ctx))
-            .collect()
+    ) -> Result<(), String> {
+        for arg in args.iter().rev() {
+            let op = self.gen_operand(arg, ctx)?;
+            self.codes.push(Bytecode::single(Opcode::Push, op));
+            self.release_operand_register(op);
+        }
+        Ok(())
     }
 
-    fn push_args(&mut self, ops: &[Operand]) {
-        for op in ops {
-            self.codes.push(Bytecode::single(Opcode::Push, *op));
-        }
+    /// 生成一个需要压栈的 MIR 值（闭包捕获、枚举字段等），随后释放寄存器。
+    fn push_value_operand(
+        &mut self,
+        operand: &MirOperand,
+        ctx: &MirCodegenCtx<'_>,
+    ) -> Result<(), String> {
+        let op = self.gen_operand(operand, ctx)?;
+        self.codes.push(Bytecode::single(Opcode::Push, op));
+        self.release_operand_register(op);
+        Ok(())
     }
 
     fn gen_call(
@@ -708,8 +733,6 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        let arg_ops = self.load_args(args, ctx)?;
-
         // 1. Backup used registers（不含 R0）。
         let in_use_registers = self.reg_alloc.in_use_registers();
         for reg in in_use_registers.iter().copied() {
@@ -717,7 +740,7 @@ impl MirCodegen {
         }
 
         // 2. Push arguments onto the stack。
-        self.push_args(&arg_ops);
+        self.push_args(args, ctx)?;
 
         self.spill_return_register();
 
@@ -757,15 +780,13 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        let callable_op = self.gen_operand(callable, ctx)?;
-        let arg_ops = self.load_args(args, ctx)?;
-
         let in_use_registers = self.reg_alloc.in_use_registers();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
 
-        self.push_args(&arg_ops);
+        self.push_args(args, ctx)?;
+        let callable_op = self.gen_operand(callable, ctx)?;
 
         self.spill_return_register();
 
@@ -799,10 +820,8 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
+        self.push_args(args, ctx)?;
         let callable_op = self.gen_operand(func, ctx)?;
-        let arg_ops = self.load_args(args, ctx)?;
-
-        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
@@ -836,10 +855,8 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
+        self.push_args(args, ctx)?;
         let callable_op = self.gen_operand(object, ctx)?;
-        let arg_ops = self.load_args(args, ctx)?;
-
-        self.push_args(&arg_ops);
 
         self.spill_return_register();
 
