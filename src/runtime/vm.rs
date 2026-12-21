@@ -156,6 +156,34 @@ fn account_value(
     }
 }
 
+/// 扁平函数表上限：编译产物函数 id 连续且远小于此；超过时退回 `BTreeMap`，
+/// 避免畸形 `Module` 用超大 FunctionId 逼出巨额分配。
+const MAX_FLAT_FUNCTIONS: usize = 1 << 16;
+
+/// 从 `Module.symtab` / `param_counts` 构建按 FunctionId 索引的扁平表。
+fn build_function_tables(program: &Module) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let max_id = program
+        .symtab
+        .keys()
+        .chain(program.param_counts.keys())
+        .map(FunctionId::as_usize)
+        .max()
+        .map(|id| id.saturating_add(1))
+        .unwrap_or(0);
+    if max_id == 0 || max_id > MAX_FLAT_FUNCTIONS {
+        return (Vec::new(), Vec::new());
+    }
+    let mut entries = vec![None; max_id];
+    for (id, entry) in &program.symtab {
+        entries[id.as_usize()] = Some(*entry);
+    }
+    let mut param_counts = vec![None; max_id];
+    for (id, count) in &program.param_counts {
+        param_counts[id.as_usize()] = Some(*count);
+    }
+    (entries, param_counts)
+}
+
 #[derive(Debug)]
 pub struct VM {
     state: State,
@@ -166,6 +194,11 @@ pub struct VM {
     /// 静态函数值缓存：同一 FunctionId 的无捕获函数值必须是同一对象，
     /// 以保证函数身份稳定（`f == f`）并避免每次取函数值都分配新对象。
     function_cache: BTreeMap<FunctionId, Gc<Object>>,
+    /// 按 `FunctionId` 直接索引的函数入口 pc / 参数个数，避免每次调用都查
+    /// `Module.symtab` / `param_counts` 的 `BTreeMap`。索引缺失时回退到原表
+    /// （手写/稀疏 `Module` 或函数数超过扁平表上限）。
+    function_entries: Vec<Option<usize>>,
+    function_param_counts: Vec<Option<usize>>,
     /// 根栈：内建方法回调等同步重入期间用 `VM::root` 钉住的对象。
     roots: RootStack,
     /// 内建回调（pcall / 数组高阶方法）的显式续体栈；最内层在末尾。
@@ -201,6 +234,7 @@ impl VM {
     pub fn new(program: Arc<Module>, env: Environment) -> Self {
         let mut heap = Heap::new();
         let global_obj = heap.alloc(Object::Ordinary(super::object::OrdinaryObject::new()));
+        let (function_entries, function_param_counts) = build_function_tables(&program);
         Self {
             state: State::new(),
             program,
@@ -208,6 +242,8 @@ impl VM {
             heap,
             global_object: global_obj,
             function_cache: BTreeMap::new(),
+            function_entries,
+            function_param_counts,
             roots: root::new_root_stack(),
             continuations: Vec::new(),
             step_limit: None,
@@ -1227,6 +1263,24 @@ impl VM {
         }
     }
 
+    /// 查函数入口 pc：优先扁平表，缺失时回退 `Module.symtab`。
+    #[inline]
+    fn function_entry(&self, func_id: FunctionId) -> Option<usize> {
+        if let Some(slot) = self.function_entries.get(func_id.as_usize()) {
+            return *slot;
+        }
+        self.program.symtab.get(&func_id).copied()
+    }
+
+    /// 查函数声明参数个数：优先扁平表，缺失时回退 `Module.param_counts`。
+    #[inline]
+    fn function_param_count(&self, func_id: FunctionId) -> Option<usize> {
+        if let Some(slot) = self.function_param_counts.get(func_id.as_usize()) {
+            return *slot;
+        }
+        self.program.param_counts.get(&func_id).copied()
+    }
+
     fn run_instruction(&mut self, inst: &Bytecode) -> Result<(), RuntimeError> {
         let Bytecode { opcode, operands } = inst;
 
@@ -1234,9 +1288,9 @@ impl VM {
             // Control Flow Instructions
             Opcode::Call => {
                 let func = operands[0].as_immd();
-                match self.program.symtab.get(&FunctionId::new(func as u32)) {
+                match self.function_entry(FunctionId::new(func as u32)) {
                     Some(location) => {
-                        self.state.open_frame(*location)?;
+                        self.state.open_frame(location)?;
                         return Ok(());
                     }
                     None => {
@@ -1257,14 +1311,14 @@ impl VM {
                 match operands[0] {
                     Operand::Symbol(sym) => {
                         let func_id = FunctionId::new(sym);
-                        if let Some(expected) = self.program.param_counts.get(&func_id)
-                            && *expected != argc
+                        if let Some(expected) = self.function_param_count(func_id)
+                            && expected != argc
                         {
-                            return Err(RuntimeError::invalid_argument_count(*expected, argc));
+                            return Err(RuntimeError::invalid_argument_count(expected, argc));
                         }
-                        match self.program.symtab.get(&func_id) {
+                        match self.function_entry(func_id) {
                             Some(location) => {
-                                self.state.open_frame(*location)?;
+                                self.state.open_frame(location)?;
                                 return Ok(());
                             }
                             None => {
@@ -1307,9 +1361,9 @@ impl VM {
                                     argc,
                                 ));
                             }
-                            match self.program.symtab.get(&func_id) {
+                            match self.function_entry(func_id) {
                                 Some(location) => {
-                                    self.state.open_frame_with_closure(*location, Some(obj))?;
+                                    self.state.open_frame_with_closure(location, Some(obj))?;
                                     return Ok(());
                                 }
                                 None => {
@@ -1962,7 +2016,7 @@ impl VM {
                         args.len(),
                     ));
                 }
-                let Some(entry) = self.program.symtab.get(&func_id).copied() else {
+                let Some(entry) = self.function_entry(func_id) else {
                     return Err(RuntimeError::SymbolNotFound {
                         name: format!("{func_id:?}"),
                     });
