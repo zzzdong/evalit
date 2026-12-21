@@ -404,3 +404,69 @@
   - **基准**：`benches/vm_benchmark.rs` 重写为 5 个 criterion group：`compile`（只编译 arith / control_flow_and_function）、`startup`（预编译后 `VM::new`+run）、`steady`（预编译复用 Module：loop_arithmetic / function_calls / array_index / map_callback）、`gc`（allocate_default_threshold / allocate_low_threshold 8KB / allocate_then_explicit_collect 并断言 `gc_collect` 生效）、`host`（native_function_call / host_object_method_call）；`cargo bench --bench vm_benchmark -- --test` 验证 12 个基准全部编译并通过精确断言。
   - **dead code / 文档**：clippy `--all-targets -D warnings` 清零；`AGENTS.md` 同步 P1-E/P1-G/MSRV/CI/测试组件/基准；`docs/TESTING.md` 补齐 feature/system/correctness 新模块表与「扩展验证（可选）」章节（Miri/ASan/cargo-fuzz 命令、advisory 说明）；`docs/ASYNC-DESIGN.md` 更新 P1-E 状态与调用边界；`docs/GC-DESIGN.md` 增加续体 roots 节；`docs/TODO.md` 更新里程碑与后续方向；README 增加「开发与验证」节并去重 doc-numbers 块；`docs/test-baseline.jsonl` 与 README 通过率按最终全量重生成。
   - 偏差：MSRV 1.88 而非计划 1.85（let-chains）；Miri/ASan 为 CI advisory 且未本地执行（环境无工具链）；cargo-fuzz 目标未本地运行（无 cargo-fuzz/nightly fuzz 环境），以确定性 fuzz-lite 作为门槛；benchmark 不再保留旧的 flat 命名（改成分组命名）。
+
+- 运行性能优化（P0/P1 + 32 寄存器/寄存器传参 ABI + 放弃 AOT）：2026-12-21。
+  - **实测（WSL2 i7-7700，`taskset -c 2`，3 次交替 × 5 轮中位数；pre=`7612da4`，final=本条目提交前）**：
+    `arith_loop` 65.7→33.4ms（1.97×）、`function_calls` 43.4→21.8ms（1.99×）、`fib_recursive`
+    85.9→49.3ms（1.74×）、`array_index` 31.7→17.1ms（1.85×）、`callbacks_map_reduce`
+    6.08→3.75ms（1.62×）、`gc_alloc_arrays` 22.8→12.8ms（1.79×）、`deep_recursion`
+    387→237µs（1.63×）、`string_key_map` 8.49→5.79ms（1.47×）、`string_concat` 2.34→1.56ms
+    （1.50×）。对 PUC Lua 5.5.1 的 `run` 差距由 26–40× 收窄到：arith 21.1×、function 20.6×、
+    fib 15.3×、array 21.2×、callbacks 14.4×、gc 4.35×、string map 5.02×、concat 2.24×、
+    deep 16.6×；`compile` 仍 29–75×（0.21–0.68ms，绝对值 <1ms）；单请求 `startup` 275µs vs
+    32.3µs（8.5×）。
+  - **P0（`ab3efd4`）**：MIR 定义位置统一 `alloc_def`（不先 Restore 旧值）；`emit_mov` 跳过
+    `dst == src` 自拷贝（调用结果/Return 常见 `mov r0,r0`）。验证器 `Len` 原先漏记写操作数、
+    靠多余的 Restore 掩盖，P0 暴露后补进 `write_operands`（含 `Len` 的 feature 测试回归）。
+    单轮循环 `arith` 字节码 23→16 条；P0 实测约 13–28%。
+  - **P1 护栏（`e407df3`）**：`poll_run_value` 把 `guard_steps/next_guard_check` 放局部变量，
+    只在检查点、`CallNative`/`CallMethod`/`CallEx` 前后（可能重入宿主）与所有返回路径同步；
+    `tick_guard` 拆 `#[inline]` 快路径 + `#[cold]` 慢路径。回调 `Ret` 恢复续体不再同步
+    （进入回调帧的必是脚本函数，原生回调在 `open_cont_callback` 同步完成）。单独去
+    `tick_guard` 的实验中 arith/function/fib/array 约 9–13%；局部计数实测 5–15%。
+  - **P1 调用点（`c01a2c8` / `976e0a4`）**：调用点备份只保留**调用后仍活跃**的寄存器，
+    仅作为实参/捕获使用后即死的值不再 Push 落槽；随后统一为「调用前把活跃绑定落回固定栈槽并
+    清空 `reg_set`」；函数入口/参数改由 VM 构造的扁平平铺表按 `FunctionId` 索引（>64K 函数回退
+    `BTreeMap`），`open_cont_callback` 同样走扁平表。调用点/回调实测约 6–22%。
+  - **P1 常量与宿主调用（`7704dde` / `9cc0783`）**：`bytecode::Constant::String` 改为
+    `Arc<str>`（`load_const`/属性名/方法名只克隆句柄）；`load_string` 直接返回常量 Arc；
+    宿主/内建调用实参用 `CallArgs` 栈上 4 槽缓冲，≤4 个实参不再分配 `Vec`。字符串负载
+    `string_key_map`/`string_concat` 约 11–13%；host criterion 明显下降。
+  - **P1 MIR 复制传播（`f5e0869`）**：新增 `pass/copy_prop.rs`，传播纯 `Move { dst, src }`
+    （`dst` 非函数/块参数），收集全部原始映射后再链式解析（块文本顺序可能晚于后继块，边收集
+    边解析会产生悬空值），改写指令/终结符使用点并删 Move；实测 arith/function/array/callbacks
+    再快 7–16%。过程中暴露并修复 `regalloc` **块参数 live-out bug**：`compute_liveness_sets`
+    曾把本块 `block.params` 从 `live_out` 移除，导致块参数不被视为在块内活跃、其栈槽与块内
+    临时值复用冲突（`repeat/continue`、`match` 实参丢值）；正确做法是只从 `live_in` 的 `cur`
+    移除，块参数仍可流向 successor。另修复 copy_prop 跨块解析顺序（`struct`/match 测试的
+    `use of undefined/undominated value`）。
+  - **P0/P1 之外验证但未采纳**：为常见 Mov/整数算术/比较/`BrIf` 加直读寄存器快路径仅 3–5%
+    （额外顶层分派抵消，非首要瓶颈）；单独把 `tick_guard` 拆 inline/cold 收益在噪声内；仅把
+    `arith` 循环去护栏的收益主要来自去掉每指令自增/比较，故采用局部计数而非删检查。
+  - **寄存器文件 + 寄存器传参（`9e0caf5`）**：`Register::general()` 扩到 32（R0..R31），
+    `allocatable()` = R0 + R9..R31（24 个），R1..R8 固定为实参寄存器不参与分配；R0 兼作
+    `CallEx`/`CallNative`/`CallMethod` 的 callable/receiver 与返回值；>8 实参逆序 Push 溢出，
+    `LoadArg`（codegen `Mov dst,R1+i` 或 `[rbp-1-(i-8)]`）与 `State::call_arg` 读取；四类调用
+    序列改为「装参 → 装 callable 到 R0 → 活跃绑定落槽清空 → Call* → 仅溢出实参 SubC → 结果」，
+    删除 Push/Pop 备份与全部实参 SubC；`CallEx`/`CallNative` 操作数改为 `[argc]`，
+    `CallMethod` 改为 `[method_key, argc]`；验证器按 `param_counts` 在函数入口预置 R1..R8，
+    并按 argc 检查调用实参寄存器；宿主 `call_value`/回调帧按同一 ABI 装载实参。
+    32 寄存器单独实验约 0–8%，与寄存器传参合计相对 P1d 约 5–12%。
+    新增 `tests/regression/abi.rs` 4 条溢出实参回归（直接/CallEx、pcall、宿主 native、
+    `Session::call_function`）。
+  - **放弃 AOT**：按用户 2026-12-21 裁决「项目只作为可嵌入脚本引擎，不考虑 AOT」，删除
+    `src/compiler/mir/aot.rs` 与 `docs/AOT-CRANELIFT-DRAFT.md`，清除源码/AGENTS/README/TODO/
+    REFACTOR-PLAN 中 AOT 预留说明；reg+stack 保留理由改为解释执行性能而非 AOT。
+  - **验证**：`cargo test --all-targets --no-fail-fast`（lib 168 / correctness 38 / feature 151 /
+    performance 24+2 ignored / regression 34 / smoke 13 / system 125 = 553 passed）；
+    `cargo test --no-default-features`、`cargo test --doc`、debug+release `gc_roots`、
+    `stack_usage`、`performance -- --ignored`、`cargo fmt --check`、`cargo clippy --all-targets
+    -- -D warnings` 全部通过；`artifact.jsonl` 写入 `docs/test-baseline.jsonl`（553 条，无回退），
+    README 通过率 100.00%。相比旧基线有意删除 8 个测试（AOT 占位 4 个、16 寄存器/栈传参旧测试
+    与旧备份测试等），新增/替换 14 个测试（copy_prop 5 个、regalloc 绑定落槽/保留 R0 2 个、
+    寄存器/溢出实参传参 ABI 4 个、旧测试改名/替换等），基线已重建。
+  - **偏差/后续**：WSL 测量噪声较大，以上比率用交替进程取中位数；`compile`/`startup` 未专门
+    优化（仍 29–75× / 8.5×，绝对值 <1ms / 0.28ms）；Lua 为 PUC 5.5.1 解释器，未对标 LuaJIT；
+    `array_index`/`gc_alloc_arrays` 基准仍含 `push` 方法调用，后续可将内建方法降为 MIR/字节码
+    指令；表 `BTreeMap`→哈希、`Value` 紧凑表示、数值 range 循环特化、跨块寄存器驻留是下一步
+    大项；Miri/ASan 仍仅 CI advisory、未本地执行。

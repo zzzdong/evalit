@@ -20,6 +20,7 @@
 | P0-D/E/G 部分修复 | 2026-12-21 | 编译/运行 panic 加固、编译输入上限、`Script` 错误透传、`CompileError` 访问器、回调重入深度上限 |
 | P0 + P1 收尾（P1-A~G） | 2026-12-21 | GC 精确活跃槽 + 观测/阈值、源码位置与调用栈、`Session`、寄存器调用约定修复、复合赋值/切片/类型检查一致性、`pcall`/数组回调改为 VM 帧+续体 |
 | P1-H 工程收尾 | 2026-12-21 | MSRV 1.88 + CI `msrv`/`nightly-advisory`（Miri/ASan）、cargo-fuzz 目标、确定性 fuzz-lite、基准拆 `compile/startup/steady/gc/host`、文档与基线刷新 |
+| 运行性能优化（P0/P1 + 寄存器 ABI） | 2026-12-21 | 定义操作数 `alloc_def` + 自拷贝 Mov 消除 + verifier `Len` 修复；主循环护栏局部计数；调用点 live-after 备份/死实参不再落槽；`Arc<str>` 常量共享；MIR 复制传播 + 块参数 live-out 活跃区间修复；宿主调用小实参缓冲；寄存器文件扩到 32 个并改用 R1..R8 寄存器传参（>8 溢出栈）+ callable R0；移除 AOT/Cranelift 占位（项目定位嵌入式脚本引擎） |
 
 ## 开放项
 
@@ -29,12 +30,14 @@
       `docs/REFACTOR-LOG.md`，async 现行契约见 `docs/ASYNC-DESIGN.md`。
 - [ ] 后续可选方向（未开工，需用户裁决）：可 poll 的 host→script 异步调用（`Session` 目前
       `call_function` 同步）、回调内真正可挂起（内建回调目前同步完成，pending await 报
-      `CannotSuspend`）、`try/catch/finally`、AOT/Cranelift。
+      `CannotSuspend`）、`try/catch/finally`；性能方面可继续做数值 `for` range 特化、
+      内建方法（如 `push`）MIR 指令选择、表结构/GC 优化（见 `docs/REFACTOR-LOG.md` 性能条目）。
 
-### 暂不开工（用户已裁决）
+### 已裁决不做 / 暂不开工
 
-- **AOT / Cranelift**：只保留 `src/compiler/mir/aot.rs` 的能力校验与占位接口，
-  分析见 `docs/AOT-CRANELIFT-DRAFT.md`。不要把 MIR 降到字节码 regalloc 约定。
+- **AOT / Cranelift**：用户明确放弃（2026-12-21）：项目只作为可嵌入的脚本引擎，不保留
+  `src/compiler/mir/aot.rs`、Cranelift 占位或为 AOT 预留的抽象；`docs/AOT-CRANELIFT-DRAFT.md`
+  已删除，历史讨论只留在归档文档里。
 - **异常语义**：`try/catch/finally/throw` 仍是保留字，没有语法 / AST / lowering / VM 实现。
   调研结论（Exception Region 静态区域表）已存档，等待用户改口。
 - **`?` 表达式**：语法可解析，但语义层 `ErrKind::Unsupported` 明确拒绝；lowering / MIR /
@@ -56,8 +59,9 @@
 - [x] 单测 / 集成测护栏改为显式 `Limits` / `with_*` 配置（`VM::new` 不再读取
       `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
       `tests/system/gc_roots.rs`。
-- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-21 P1-H 收尾生成（全部通过，条数以文件为准）；
-      比较器把「基线通过但当前被删除」的测试视为回退。
+- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-21 运行性能优化 + 寄存器 ABI 收尾生成（553 条全部通过，
+      README 通过率 100.00%）；比较器把「基线通过但当前被删除」的测试视为回退（本次有意删除
+      AOT 占位测试与旧 16 寄存器/栈传参测试，基线已同步重建）。
 - [x] MSRV 固定 1.88（`Cargo.toml` `rust-version` + CI `msrv` 作业）；Miri/ASan 以 CI advisory
       作业 + `docs/TESTING.md` 命令说明；fuzz 目标在 `fuzz/`，确定性 fuzz-lite 回归在
       `tests/correctness/robustness.rs`。

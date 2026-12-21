@@ -245,5 +245,5 @@ fn fib(n) {
   GC 契约见 [docs/GC-DESIGN.md](docs/GC-DESIGN.md)。
 
 <!-- doc-numbers -->
-**100.00%**（passed / 执行 547；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
+**100.00%**（passed / 执行 553；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
 <!-- /doc-numbers -->
