@@ -19,42 +19,73 @@ use crate::{
 
 /// 注册全部默认全局函数。
 pub fn install_builtins(env: &mut Environment) {
-    env.define_builtin_function("type", &SPEC_TYPE);
-    env.define_builtin_function("tostring", &SPEC_TOSTRING);
-    env.define_builtin_function("tonumber", &SPEC_TONUMBER);
-    env.define_builtin_function("len", &SPEC_LEN);
-    env.define_builtin_function("assert", &SPEC_ASSERT);
-    env.define_builtin_function("error", &SPEC_ERROR);
-    env.define_builtin_function("pcall", &SPEC_PCALL);
-    env.define_builtin_function("pairs", &SPEC_PAIRS);
-    env.define_builtin_function("print", &SPEC_PRINT);
-    env.define_builtin_function("println", &SPEC_PRINTLN);
-    env.define_builtin_function("format", &SPEC_FORMAT);
-    env.define_builtin_function("max", &SPEC_MAX);
-    env.define_builtin_function("min", &SPEC_MIN);
-    env.define_builtin_function("abs", &SPEC_ABS);
-    env.define_builtin_function("clamp", &SPEC_CLAMP);
-    env.define_builtin_function("floor", &SPEC_FLOOR);
-    env.define_builtin_function("ceil", &SPEC_CEIL);
-    env.define_builtin_function("round", &SPEC_ROUND);
-    env.define_builtin_function("sqrt", &SPEC_SQRT);
-    env.define_builtin_function("type_of", &SPEC_TYPE_OF);
-    env.define_builtin_function("is_null", &SPEC_IS_NULL);
-    env.define_builtin_function("is_bool", &SPEC_IS_BOOL);
-    env.define_builtin_function("is_int", &SPEC_IS_INT);
-    env.define_builtin_function("is_float", &SPEC_IS_FLOAT);
-    env.define_builtin_function("is_string", &SPEC_IS_STRING);
-    env.define_builtin_function("is_object", &SPEC_IS_OBJECT);
-    env.define_builtin_function("is_function", &SPEC_IS_FUNCTION);
-    env.define_builtin_function("to_int", &SPEC_TO_INT);
-    env.define_builtin_function("to_float", &SPEC_TO_FLOAT);
-    env.define_builtin_function("to_bool", &SPEC_TO_BOOL);
-    env.define_builtin_function("to_string", &SPEC_TO_STRING);
-    env.define_builtin_function("repr", &SPEC_REPR);
-    env.define_builtin_function("panic", &SPEC_PANIC);
-    env.define_builtin_function("json_parse", &SPEC_JSON_PARSE);
-    env.define_builtin_function("json_stringify", &SPEC_JSON_STRINGIFY);
+    for (name, spec) in BUILTIN_FUNCTIONS {
+        env.define_builtin_function(*name, spec);
+    }
 }
+
+/// 按白名单注册全局函数；未知名字返回 `SymbolNotFound`。
+///
+/// 供 [`Environment::with_builtins`] 使用：宿主可以只授予脚本需要的能力
+/// （例如禁用 `print` / `println` / `panic`）。
+pub(crate) fn install_builtins_subset(
+    env: &mut Environment,
+    wanted: &std::collections::BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    for name in wanted {
+        if !BUILTIN_FUNCTIONS.iter().any(|(builtin, _)| builtin == name) {
+            return Err(RuntimeError::symbol_not_found(format!(
+                "unknown builtin function `{name}`"
+            )));
+        }
+    }
+    for (name, spec) in BUILTIN_FUNCTIONS {
+        if wanted.contains(*name) {
+            env.define_builtin_function(*name, spec);
+        }
+    }
+    Ok(())
+}
+
+/// 默认全局函数表（名字 → 静态 spec）；`Environment::with_builtins` 的白名单
+/// 也以此为准。
+pub(crate) const BUILTIN_FUNCTIONS: &[(&str, &NativeSpec)] = &[
+    ("type", &SPEC_TYPE),
+    ("tostring", &SPEC_TOSTRING),
+    ("tonumber", &SPEC_TONUMBER),
+    ("len", &SPEC_LEN),
+    ("assert", &SPEC_ASSERT),
+    ("error", &SPEC_ERROR),
+    ("pcall", &SPEC_PCALL),
+    ("pairs", &SPEC_PAIRS),
+    ("print", &SPEC_PRINT),
+    ("println", &SPEC_PRINTLN),
+    ("format", &SPEC_FORMAT),
+    ("max", &SPEC_MAX),
+    ("min", &SPEC_MIN),
+    ("abs", &SPEC_ABS),
+    ("clamp", &SPEC_CLAMP),
+    ("floor", &SPEC_FLOOR),
+    ("ceil", &SPEC_CEIL),
+    ("round", &SPEC_ROUND),
+    ("sqrt", &SPEC_SQRT),
+    ("type_of", &SPEC_TYPE_OF),
+    ("is_null", &SPEC_IS_NULL),
+    ("is_bool", &SPEC_IS_BOOL),
+    ("is_int", &SPEC_IS_INT),
+    ("is_float", &SPEC_IS_FLOAT),
+    ("is_string", &SPEC_IS_STRING),
+    ("is_object", &SPEC_IS_OBJECT),
+    ("is_function", &SPEC_IS_FUNCTION),
+    ("to_int", &SPEC_TO_INT),
+    ("to_float", &SPEC_TO_FLOAT),
+    ("to_bool", &SPEC_TO_BOOL),
+    ("to_string", &SPEC_TO_STRING),
+    ("repr", &SPEC_REPR),
+    ("panic", &SPEC_PANIC),
+    ("json_parse", &SPEC_JSON_PARSE),
+    ("json_stringify", &SPEC_JSON_STRINGIFY),
+];
 
 static SPEC_TYPE: NativeSpec = NativeSpec::function("type", call_type as NativeCall, 1);
 static SPEC_TOSTRING: NativeSpec = NativeSpec::function("tostring", call_tostring as NativeCall, 1);

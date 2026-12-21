@@ -6,7 +6,7 @@
 //! - 移除 `Object` trait 与 `Any` downcast
 //! - 为后续 `NativeSpec` 零名字分派预留结构
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, mem, sync::Arc};
 
 use crate::{
     RuntimeError, Value,
@@ -177,6 +177,19 @@ impl Default for OrdinaryObject {
     }
 }
 
+impl OrdinaryObject {
+    /// 自身 + 属性表容量 + 键/内联字符串字节（子 Gc 对象单独计费）。
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>()
+            + self.properties.len() * (mem::size_of::<(String, Value)>() + 32)
+            + self
+                .properties
+                .iter()
+                .map(|(key, value)| key.len() + inline_value_bytes(value))
+                .sum::<usize>()
+    }
+}
+
 impl Trace for OrdinaryObject {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         for value in self.properties.values() {
@@ -294,6 +307,14 @@ impl Default for ArrayObject {
     }
 }
 
+impl ArrayObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>()
+            + self.elements.capacity() * mem::size_of::<Value>()
+            + values_inline_bytes(&self.elements)
+    }
+}
+
 impl Trace for ArrayObject {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         for value in &self.elements {
@@ -322,6 +343,14 @@ impl FunctionObject {
 
     pub fn with_closure(id: FunctionId, closure: Vec<Value>) -> Self {
         Self { id, closure }
+    }
+}
+
+impl FunctionObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>()
+            + self.closure.capacity() * mem::size_of::<Value>()
+            + values_inline_bytes(&self.closure)
     }
 }
 
@@ -356,6 +385,14 @@ impl TupleObject {
     /// 元素切片（跨边界快照用）。
     pub fn elements(&self) -> &[Value] {
         &self.elements
+    }
+}
+
+impl TupleObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>()
+            + self.elements.capacity() * mem::size_of::<Value>()
+            + values_inline_bytes(&self.elements)
     }
 }
 
@@ -429,6 +466,18 @@ impl Default for MapObject {
     }
 }
 
+impl MapObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>()
+            + self.entries.len() * (mem::size_of::<(String, Value)>() + 32)
+            + self
+                .entries
+                .iter()
+                .map(|(key, value)| key.len() + inline_value_bytes(value))
+                .sum::<usize>()
+    }
+}
+
 impl Trace for MapObject {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         for value in self.entries.values() {
@@ -479,6 +528,12 @@ impl StringObject {
     }
 }
 
+impl StringObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        mem::size_of::<Self>() + self.value.len()
+    }
+}
+
 impl Trace for StringObject {
     fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {}
 }
@@ -491,10 +546,17 @@ pub struct Enumerator {
     state: EnumeratorState,
 }
 
-/// 迭代器状态：有限快照（值需要 GC root）或无限整数 range（不持有 Gc）。
+/// 迭代器状态：有限快照（值需要 GC root）、惰性整数 range（不持有 Gc）或
+/// 无上界 range。
 #[derive(Debug)]
 enum EnumeratorState {
     Snapshot { values: Vec<Value>, index: usize },
+    Range {
+        next: i64,
+        end: i64,
+        inclusive: bool,
+        finished: bool,
+    },
     RangeFrom { next: i64 },
 }
 
@@ -503,6 +565,18 @@ impl Enumerator {
     pub fn from_values(values: Vec<Value>) -> Self {
         Self {
             state: EnumeratorState::Snapshot { values, index: 0 },
+        }
+    }
+
+    /// 惰性整数 range：只保存游标与上界，不预先分配/收集整数序列。
+    pub fn range(begin: i64, end: i64, inclusive: bool) -> Self {
+        Self {
+            state: EnumeratorState::Range {
+                next: begin,
+                end,
+                inclusive,
+                finished: false,
+            },
         }
     }
 
@@ -522,6 +596,36 @@ impl Enumerator {
                 }
                 value
             }
+            EnumeratorState::Range {
+                next,
+                end,
+                inclusive,
+                finished,
+            } => {
+                if *finished {
+                    return None;
+                }
+                let current = *next;
+                if *inclusive {
+                    if current > *end {
+                        *finished = true;
+                        return None;
+                    }
+                    if current == *end {
+                        *finished = true;
+                    } else {
+                        *next = current.saturating_add(1);
+                    }
+                    Some(Value::Int(current))
+                } else {
+                    if current >= *end {
+                        *finished = true;
+                        return None;
+                    }
+                    *next = current.saturating_add(1);
+                    Some(Value::Int(current))
+                }
+            }
             EnumeratorState::RangeFrom { next } => {
                 let current = *next;
                 *next = next.saturating_add(1);
@@ -537,6 +641,10 @@ impl fmt::Debug for Enumerator {
             EnumeratorState::Snapshot { values, index } => f
                 .debug_struct("Enumerator")
                 .field("remaining", &values.len().saturating_sub(*index))
+                .finish(),
+            EnumeratorState::Range { next, end, .. } => f
+                .debug_struct("Enumerator")
+                .field("range", &(*next, *end))
                 .finish(),
             EnumeratorState::RangeFrom { next } => f
                 .debug_struct("Enumerator")
@@ -556,6 +664,31 @@ impl Trace for Enumerator {
             }
         }
     }
+}
+
+impl Enumerator {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        let base = mem::size_of::<Self>();
+        match &self.state {
+            EnumeratorState::Snapshot { values, .. } => {
+                base + values.capacity() * mem::size_of::<Value>() + values_inline_bytes(values)
+            }
+            EnumeratorState::Range { .. } | EnumeratorState::RangeFrom { .. } => base,
+        }
+    }
+}
+
+/// `Value` 在对象 payload 里直接持有的堆外字节（当前只计字符串；子 Gc 对象
+/// 由遍历单独计费，不能在这里重复计入）。
+fn inline_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        _ => 0,
+    }
+}
+
+fn values_inline_bytes(values: &[Value]) -> usize {
+    values.iter().map(inline_value_bytes).sum()
 }
 
 // 为 Object 枚举实现方法（直接在枚举上实现）
@@ -579,6 +712,31 @@ impl Object {
             Object::Float(_) => "float",
             Object::String(_) => "string",
             Object::Enumerator(_) => "enumerator",
+        }
+    }
+
+    /// 该对象自身占用的近似字节数：对象头 + 容器容量 + 键/内联字符串。
+    ///
+    /// 不含子 `Gc` 对象（由 [`VM`] 的内存计费遍历统一按 `Slot` + 对象分别计入），
+    /// 也不含宿主对象私有数据（宿主侧内存由宿主管理）。
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Object::Ordinary(obj) => obj.payload_bytes(),
+            Object::Array(obj) => obj.payload_bytes(),
+            Object::Function(obj) => obj.payload_bytes(),
+            Object::NativeFunction(obj) => obj.payload_bytes(),
+            Object::Host(obj) => obj.payload_bytes(),
+            Object::Range(obj) => obj.payload_bytes(),
+            Object::Struct(obj) => obj.payload_bytes(),
+            Object::Enum(obj) => obj.payload_bytes(),
+            Object::Table(obj) => obj.payload_bytes(),
+            Object::Tuple(obj) => obj.payload_bytes(),
+            Object::Map(obj) => obj.payload_bytes(),
+            Object::Boolean(_) => mem::size_of::<BooleanObject>(),
+            Object::Integer(_) => mem::size_of::<IntegerObject>(),
+            Object::Float(_) => mem::size_of::<FloatObject>(),
+            Object::String(obj) => obj.payload_bytes(),
+            Object::Enumerator(obj) => obj.payload_bytes(),
         }
     }
 
@@ -768,12 +926,8 @@ impl Object {
                 s.as_str().chars().map(Value::Char).collect(),
             )),
             Object::Range(r) => match r {
-                Range::Normal { begin, end } => Ok(Enumerator::from_values(
-                    (*begin..*end).map(Value::Int).collect(),
-                )),
-                Range::Inclusive { begin, end } => Ok(Enumerator::from_values(
-                    (*begin..=*end).map(Value::Int).collect(),
-                )),
+                Range::Normal { begin, end } => Ok(Enumerator::range(*begin, *end, false)),
+                Range::Inclusive { begin, end } => Ok(Enumerator::range(*begin, *end, true)),
                 Range::From { begin } => Ok(Enumerator::range_from(*begin)),
                 _ => Err(RuntimeError::invalid_operation(
                     OperateKind::MakeIterator,

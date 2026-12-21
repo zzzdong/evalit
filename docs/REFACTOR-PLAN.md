@@ -1,6 +1,6 @@
 # evalit P0/P1 改造计划
 
-> 状态：**执行中**。P0-A/B（值所有权 + async 重构）已完成，P0-D/E/G 部分完成；Wave 3（P0-C/F）、P0-H 与 P1 待办。逐项记录见 `docs/REFACTOR-LOG.md`。
+> 状态：**执行中**。P0-A/B/C/F 已完成，P0-D/E/G 大部分完成；P0-H 与 P1 待办。逐项记录见 `docs/REFACTOR-LOG.md`。
 >
 > 关联：`AGENTS.md`（架构事实）、`docs/ASYNC-DESIGN.md`（async 目标设计）、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/TODO.md`。
 

@@ -27,6 +27,7 @@ mod gc_roots;
 mod host_interop;
 mod owned_value;
 mod pipeline;
+mod sandbox;
 mod serde_interop;
 mod stack_usage;
 mod stdlib;

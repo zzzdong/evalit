@@ -176,6 +176,15 @@ impl Gc<Object> {
         let borrowed: std::cell::RefMut<'_, Box<Object>> = self.slot().cell.borrow_mut();
         std::cell::RefMut::map(borrowed, |boxed| boxed.as_mut())
     }
+
+    /// 仅在对象仍存活时借用；用于内存计费等只读遍历（不 panic）。
+    pub(crate) fn try_borrow_live(&self) -> Option<std::cell::Ref<'_, Object>> {
+        let slot = self.try_slot()?;
+        if !slot.is_live() {
+            return None;
+        }
+        Some(std::cell::Ref::map(slot.cell.borrow(), |boxed| boxed.as_ref()))
+    }
 }
 
 /// Slot 状态机。
@@ -193,6 +202,9 @@ struct Slot {
     generation: Cell<u16>,
     cell: RefCell<Box<Object>>,
 }
+
+/// 每个存活对象占用一个 `Slot`；内存计费把它计入对象自身成本。
+pub(crate) const SLOT_BYTES: usize = std::mem::size_of::<Slot>();
 
 impl Slot {
     /// 用指定 generation 初始化槽位。generation 必须由分配方从旧槽位递增得到，
@@ -259,6 +271,9 @@ pub struct Heap {
     worklist: Vec<Gc<Object>>,
     bytes_allocated: usize,
     next_gc_threshold: usize,
+    /// GC 触发阈值的下限。默认 1MB；设置内存护栏时会调低，让垃圾对象
+    /// 在触及上限前就被回收，避免「反复分配垃圾」绕过 live-bytes 检查。
+    min_collect_threshold: usize,
 }
 
 impl Default for Heap {
@@ -284,6 +299,7 @@ impl Heap {
             worklist: Vec::new(),
             bytes_allocated: 0,
             next_gc_threshold: 1024 * 1024, // 1MB 初始阈值
+            min_collect_threshold: 1024 * 1024,
         };
         heap.chunks.push(Chunk::new());
         heap
@@ -363,8 +379,16 @@ impl Heap {
         }
 
         self.bytes_allocated = live_bytes;
-        // 动态调整下次触发阈值：2x 存活字节，最小 1MB
-        self.next_gc_threshold = (live_bytes * 2).max(1024 * 1024);
+        // 动态调整下次触发阈值：2x 存活字节，最小 min_collect_threshold（默认 1MB）
+        self.next_gc_threshold = (live_bytes * 2).max(self.min_collect_threshold);
+    }
+
+    /// 调整 GC 触发阈值下限（内存护栏用）；不会把阈值调到低于 `bytes`。
+    pub fn set_min_collect_threshold(&mut self, bytes: usize) {
+        self.min_collect_threshold = bytes.max(4096);
+        if self.next_gc_threshold < self.min_collect_threshold {
+            self.next_gc_threshold = self.min_collect_threshold;
+        }
     }
 }
 

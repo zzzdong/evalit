@@ -14,6 +14,10 @@ pub enum Range {
 }
 
 impl Range {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
     pub fn new(begin: Value, end: Value) -> Result<Self, RuntimeError> {
         let begin = begin
             .as_int()

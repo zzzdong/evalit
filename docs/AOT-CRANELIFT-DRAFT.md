@@ -190,7 +190,7 @@ script_main(ctx):
 缺点：
 
 - 生成代码需要管理 slot 读写；
-- root 生命周期分析必须严格，漏 root 会在 `EVALIT_GC_STRESS` 下暴露；
+- root 生命周期分析必须严格，漏 root 会在 `VM::with_gc_stress(true)` 下暴露；
 - 需要处理 `Arc<str>` 引用计数或改为 GC 管理字符串。
 
 ### 方案 B：保守扫描原生栈（不推荐）

@@ -1,7 +1,6 @@
 //! P0-C：GC root 完整性回归。
 //!
-//! 这些用例用 `VM::with_gc_stress(true)`（等价 `EVALIT_GC_STRESS=1`，每条指令
-//! 边界都尝试 GC）把「快照值只被 Rust 局部 Vec 持有、没有登记为 GC root」的
+//! 这些用例用 `VM::with_gc_stress(true)`（每条指令边界都尝试 GC）把「快照值只被 Rust 局部 Vec 持有、没有登记为 GC root」的
 //! 缺陷稳定暴露出来：回调清空接收者后，下一次 GC 会回收快照里的对象，后续
 //! 迭代读取悬垂 `Gc`。
 //!

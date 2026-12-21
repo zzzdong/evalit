@@ -159,7 +159,11 @@ fn script_blocking_entry_point_preserves_runtime_error_variants() {
     let script = Script::compile("loop { }", Environment::new()).expect("compiles");
     let err = script.with_step_limit(100).run_blocking().unwrap_err();
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::RangeError(ref msg)) if msg.contains("step limit")),
+        matches!(
+            err,
+            Error::Runtime(RuntimeError::LimitExceeded { resource: "step", ref message })
+                if message.contains("step limit")
+        ),
         "unexpected error: {err:?}"
     );
 }

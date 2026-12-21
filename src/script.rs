@@ -75,7 +75,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::compiler::Compiler;
-use crate::runtime::{Environment, VM};
+use crate::runtime::{Environment, Limits, VM};
 use crate::{Error, OwnedValue};
 
 /// 一个已编译的脚本。
@@ -86,9 +86,7 @@ use crate::{Error, OwnedValue};
 pub struct Script {
     module: Arc<crate::bytecode::Module>,
     env: Environment,
-    step_limit: Option<u64>,
-    timeout: Option<Duration>,
-    memory_limit: Option<usize>,
+    limits: Limits,
 }
 
 impl Script {
@@ -104,9 +102,7 @@ impl Script {
         Ok(Script {
             module: module.clone(),
             env,
-            step_limit: None,
-            timeout: None,
-            memory_limit: None,
+            limits: Limits::default(),
         })
     }
 
@@ -119,27 +115,37 @@ impl Script {
         Script {
             module,
             env,
-            step_limit: None,
-            timeout: None,
-            memory_limit: None,
+            limits: Limits::default(),
         }
     }
 
     /// 限制执行步数（防止死循环）。
     pub fn with_step_limit(mut self, limit: u64) -> Self {
-        self.step_limit = Some(limit);
+        self.limits.step_limit = Some(limit);
         self
     }
 
     /// 限制执行墙钟时间。
     pub fn with_timeout(mut self, duration: Duration) -> Self {
-        self.timeout = Some(duration);
+        self.limits.timeout = Some(duration);
         self
     }
 
-    /// 限制堆分配字节数。
+    /// 限制可达对象内存占用（字节）。
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
-        self.memory_limit = Some(bytes);
+        self.limits.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    /// 每条指令边界都尝试 GC（调试 / 回归用）。
+    pub fn with_gc_stress(mut self, enabled: bool) -> Self {
+        self.limits.gc_stress = enabled;
+        self
+    }
+
+    /// 一次性应用显式 [`Limits`] 配置。
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -150,17 +156,7 @@ impl Script {
 
     /// 构造带护栏的 VM。
     fn build_vm(&self) -> VM {
-        let mut vm = VM::new(self.module.clone(), self.env.clone());
-        if let Some(limit) = self.step_limit {
-            vm = vm.with_step_limit(limit);
-        }
-        if let Some(timeout) = self.timeout {
-            vm = vm.with_timeout(timeout);
-        }
-        if let Some(bytes) = self.memory_limit {
-            vm = vm.with_memory_limit(bytes);
-        }
-        vm
+        VM::new(self.module.clone(), self.env.clone()).with_limits(self.limits)
     }
 
     /// **同步**执行，阻塞当前线程。

@@ -24,6 +24,20 @@ impl StructObject {
         }
     }
 
+    pub(crate) fn payload_bytes(&self) -> usize {
+        let inline = |value: &Value| match value {
+            Value::String(text) => text.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>()
+            + self.fields.len() * (std::mem::size_of::<(String, Value)>() + 32)
+            + self
+                .fields
+                .iter()
+                .map(|(key, value)| key.len() + inline(value))
+                .sum::<usize>()
+    }
+
     pub fn type_name(&self) -> &str {
         &self.type_name
     }

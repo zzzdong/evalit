@@ -331,7 +331,7 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 11. host 手动 poll `Session`；
 12. 无 `spawn`、无 Promise 构造与组合器的编译/运行测试；
 13. native 回调路径的 await 限制显式测试；
-14. `EVALIT_GC_STRESS=1` 下 host awaitable 结果物化与容器 GC 压测。
+14. `VM::with_gc_stress(true)` 下 host awaitable 结果物化与容器 GC 压测（`tests/system/gc_roots.rs`）。
 
 ## 12. 与既有 P0/P1 计划的融合
 

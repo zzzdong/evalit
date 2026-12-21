@@ -23,8 +23,9 @@ pub use owned::OwnedValue;
 #[cfg(feature = "serde")]
 pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
 pub use value::Value;
-pub use vm::VM;
+pub use vm::Limits;
 pub use vm::PollBudget;
+pub use vm::VM;
 pub use vm::gc;
 pub use vm::native::NativeFunctionObject;
 
@@ -54,6 +55,14 @@ pub enum RuntimeError {
     },
     Overflow,
     RangeError(String),
+    /// 执行预算耗尽：`resource` 为 `"step"` / `"timeout"` / `"memory"`。
+    ///
+    /// 与脚本自身的 `RangeError` 分离，宿主可以区分「脚本逻辑错误」与
+    /// 「沙箱护栏触发」，并在错误文本里拿到具体预算信息。
+    LimitExceeded {
+        resource: &'static str,
+        message: String,
+    },
     MatchError(String),
     IndexOutOfBounds {
         index: i64,
@@ -152,6 +161,13 @@ impl RuntimeError {
         }
     }
 
+    pub fn limit_exceeded(resource: &'static str, message: impl Into<String>) -> Self {
+        RuntimeError::LimitExceeded {
+            resource,
+            message: message.into(),
+        }
+    }
+
     pub fn invalid_operand(operand: Operand) -> Self {
         RuntimeError::InvalidOperand { operand }
     }
@@ -225,6 +241,9 @@ impl std::fmt::Display for RuntimeError {
             }
             RuntimeError::Overflow => write!(f, "Overflow"),
             RuntimeError::RangeError(message) => write!(f, "Range error: {message}"),
+            RuntimeError::LimitExceeded { resource, message } => {
+                write!(f, "Resource limit exceeded ({resource}): {message}")
+            }
             RuntimeError::MatchError(message) => write!(f, "Match error: {message}"),
             RuntimeError::Internal { message } => write!(f, "Internal error: {message}"),
             RuntimeError::InvalidOperand { operand } => {

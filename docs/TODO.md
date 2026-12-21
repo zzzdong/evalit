@@ -49,8 +49,9 @@
 
 - [ ] `BudgetAllocator` 全局分配器：当前 `heap.bytes_allocated()` 已覆盖脚本侧 GC 对象，
       宿主侧 Rust 分配是编译期常量；真正需要完整全局分配器时（如 test262 runner）再做。
-- [ ] 单测 / 集成测默认开启护栏：当前通过 `EVALIT_STEP_LIMIT` / `EVALIT_TIMEOUT_MS` /
-      `EVALIT_MEMORY_MB` 显式开启（CI 已设置）。
+- [x] 单测 / 集成测护栏改为显式 `Limits` / `with_*` 配置（`VM::new` 不再读取
+      `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
+      `tests/system/gc_roots.rs`。
 - [ ] 刷新 `docs/test-baseline.jsonl`：当前快照为 2026-12-15 的 309 条，用例已扩充到 448 条；
       比较器忽略新增用例，因此不构成 CI 回退，但基线数字应与 README 通过率同步。
 

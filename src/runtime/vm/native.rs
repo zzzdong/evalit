@@ -112,6 +112,10 @@ pub enum NativeFunctionObject {
 }
 
 impl NativeFunctionObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
     /// 构造一个持有静态 spec 的内建原生函数。
     pub const fn builtin(spec: &'static NativeSpec) -> Self {
         NativeFunctionObject::Builtin(spec)

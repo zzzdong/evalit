@@ -87,6 +87,36 @@ impl Environment {
         env
     }
 
+    /// 不安装任何默认全局函数（能力最小化环境）。
+    ///
+    /// 宿主可再用 `define_function` / `with_function` / `define_builtin_function`
+    /// 显式授予能力；`print` / `pcall` 等默认全部不可见。
+    pub fn empty() -> Self {
+        Environment {
+            symbols: BTreeMap::new(),
+            native_functions: BTreeMap::new(),
+        }
+    }
+
+    /// 只安装白名单里的默认全局函数。
+    ///
+    /// 白名单名字必须存在于默认内建函数表，否则返回 `RuntimeError::SymbolNotFound`。
+    /// 例如 `Environment::with_builtins(["len", "assert", "error"])?` 会禁用
+    /// `print` / `println` / `panic` / `pcall` 等能力。
+    pub fn with_builtins<I, S>(names: I) -> Result<Self, RuntimeError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut env = Self::empty();
+        let wanted: BTreeSet<String> = names
+            .into_iter()
+            .map(|name| name.as_ref().to_string())
+            .collect();
+        crate::runtime::vm::stdlib::install_builtins_subset(&mut env, &wanted)?;
+        Ok(env)
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.symbols.keys()
     }

@@ -31,14 +31,15 @@
 | `cargo bench --bench vm_benchmark` | criterion 基准（`harness = false`，criterion 0.8）。 |
 | `cargo run --example verify -- <脚本> [--dump]` | 字节码验证 CLI：编译并静态验证，失败时退出码非零。 |
 
-护栏与调试环境变量（CI 已设置前三项：step 2000000 / timeout 60000ms / memory 256MB）：
+护栏通过显式 [`Limits`] 配置（`VM::with_limits` / `Script::with_limits` 或
+`with_step_limit` / `with_timeout` / `with_memory_limit` / `with_gc_stress`）；`VM::new`
+不读取任何 `EVALIT_*` 环境变量。资源耗尽返回 `RuntimeError::LimitExceeded { resource, message }`
+（`resource` 为 `"step"` / `"timeout"` / `"memory"`）。
 
-| 变量 | 作用 |
+| 变量 / 命令 | 作用 |
 |---|---|
-| `EVALIT_STEP_LIMIT=10000 cargo test` | 单测步数上限。 |
-| `EVALIT_TIMEOUT_MS=5000 cargo test` | 单测墙钟上限。 |
-| `EVALIT_MEMORY_MB=128 cargo test` | 单测增量内存上限。 |
-| `EVALIT_GC_STRESS=1 cargo test` | 每次分配触发 GC，炸 rooting bug。 |
+| `VM::with_gc_stress(true)` / `Limits::with_gc_stress(true)` | 每条指令边界触发 GC，炸 rooting bug；确定性回归在 `tests/system/gc_roots.rs`。 |
+| `EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden` | 重新生成字节码 golden 快照。 |
 | `EVALIT_ARTIFACT=1 ./tools/run-tests.sh` | 跑全部组件并生成 `artifact.jsonl`。 |
 | `python3 tools/compare_artifacts.py docs/test-baseline.jsonl artifact.jsonl` | 逐 test ID 基线比较。 |
 | `./tools/gen_doc_numbers.sh` | 从 artifact 更新 README 通过率。 |
@@ -57,6 +58,9 @@
 `Into<OwnedValue>` 的宿主数据，每个 VM 物化独立一份）、`define_function`/`with_function`
 注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，
 `define_async_host` 注册异步宿主函数（HostAwaitable + Resolver），`remove_owned()` 取回注入的 owned 值。
+`Environment::new()` 安装全部默认全局函数；`Environment::empty()` 不安装任何内建函数，
+`Environment::with_builtins([...])` 只安装白名单里的内建函数（未知名字返回 `SymbolNotFound`），
+用于禁用 `print` / `pcall` / `panic` 等未授予能力。
 `Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回 `Option<OwnedValue>`。
 
 README 的主示例已更新为 `Script::compile` + `run_blocking`，并导入 `Environment`；
@@ -143,7 +147,10 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 `Mov result, R0`。
 
 `VM::run` 循环开头包含 **GC 安全点** 与 **三档护栏** 检查（step/timeout/memory，间隔
-`GUARD_CHECK_INTERVAL=1024`）。`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
+`GUARD_CHECK_INTERVAL=1024`）。主循环与 `run_sync_until_depth`（`pcall` / native 回调重入）
+共享同一份全局 `guard_steps` 与检查阈值，重入不能重置步数/超时预算；内存护栏统计从 VM 根
+可达对象的真实字节（`Slot` + `Object::payload_bytes()`：容器容量、键、字符串、`Enumerator`
+快照、闭包捕获等），而不是只数对象个数。`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
 
 **GC 契约（必须遵守，详见 `docs/GC-DESIGN.md`）**：
 - `Gc` 无 `Drop`、无引用计数，释放完全由 `Heap::collect` 控制
@@ -153,6 +160,10 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 - `Trace` 精确根协议：`VMRoots` 枚举 `data_stack[0..rsp]` / `registers` / 全局对象 /
   函数缓存 / env 物化值 / `Root` 守卫；VM 只有单一 `State`，没有任务表或挂起帧
   （`HostAwaitable` 不是 GC 对象，不参与 Trace）
+- 迭代器快照（`for x in arr { arr.clear(); ... }`）由 `Enumerator` 自身 Trace；数组高阶
+  回调把快照元素与回调对象钉成 `Root` 直到方法返回（`root_callback_operands`）
+- `HostObject` 的字段 getter/setter 与方法实参/返回值都是 `OwnedValue`，宿主数据里不出现
+  属于 VM 的 `Gc`；VM 在 `PropGet` / `PropSet` / 宿主方法边界做快照与物化
 
 ### 零名字分派与验证器
 

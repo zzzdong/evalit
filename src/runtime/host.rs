@@ -101,6 +101,11 @@ impl std::fmt::Debug for HostObject {
 }
 
 impl HostObject {
+    /// 对象头成本；宿主私有数据在堆外，由宿主自行管理，不计入 VM 堆预算。
+    pub(crate) fn payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
     /// 新建一个宿主对象。
     pub fn new<T: Send + 'static>(type_name: &'static str, data: T) -> Self {
         HostObject {

@@ -19,6 +19,17 @@ impl EnumObject {
         Self { tag, fields }
     }
 
+    pub(crate) fn payload_bytes(&self) -> usize {
+        let inline = |value: &Value| match value {
+            Value::String(text) => text.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>()
+            + self.tag.len()
+            + self.fields.capacity() * std::mem::size_of::<Value>()
+            + self.fields.iter().map(inline).sum::<usize>()
+    }
+
     pub fn tag(&self) -> &str {
         &self.tag
     }

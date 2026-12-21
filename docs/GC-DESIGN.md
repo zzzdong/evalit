@@ -253,12 +253,14 @@ impl VM {
 
 ## 8. 调试与压测
 
-| 环境变量 | 作用 |
-|----------|------|
-| `EVALIT_GC_STRESS=1` | 每次分配/安全点触发 `collect()`，炸 rooting bug |
+| 开关 | 作用 |
+|------|------|
+| `VM::with_gc_stress(true)` / `Limits::with_gc_stress(true)` | 每条指令边界触发 `collect()`，炸 rooting bug；确定性回归在 `tests/system/gc_roots.rs` |
 | `RUST_BACKTRACE=1` | `slot` debug_assert 失败时给完整栈 |
 
-运行期内存用量由 `heap.bytes_allocated()` 暴露给 `EVALIT_MEMORY_MB` 护栏；
+护栏不再读取环境变量：`VM::with_memory_limit` / `Limits::with_memory_limit` 统计从 VM 根
+可达对象的真实字节（`Slot` + `Object::payload_bytes()` + 根/对象内字符串 + `Enumerator`
+快照），并调低 GC 触发阈值让垃圾先回收；`heap.bytes_allocated()` 只用于 GC 阈值判断。
 没有独立的 GC 统计日志开关。
 
 ---
@@ -271,7 +273,7 @@ impl VM {
 | INV-2 | `generation` 高位编码 | ✅ 64 位平台 | 32 位平台退化为仅 `state` 保护 |
 | INV-3 | `Trace` 不可失败，`EnvCell` 借用失败静默跳过 | ⚠️ 已知风险 | 后续改 `Result`、或引入 `Root` 显式入根 |
 | INV-4 | `alloc` 内不触发 GC | ✅ 只在指令边界 | `VM::run` 循环开头安全点 |
-| INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 + 测试 | 宿主异步函数捕获的 `Value` 用 `vm.root()` 钉住；返回值在 VM 析构前完成 `FromValue` 转换；**不要**把堆对象跨 `Interpreter::eval` 边界返回后再解引用 |
+| INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 + 测试 | 宿主异步函数只接收 owned 参数；安全入口在 VM 析构前物化成 `OwnedValue`；`HostObject` 回调只交换 owned 数据；**不要**把堆对象跨 `Interpreter::eval` 边界返回后再解引用 |
 
 ---
 
@@ -284,7 +286,7 @@ impl VM {
 - [x] 所有分配点改为 `vm.heap.alloc(...)` 或 `vm.new_xxx()`
 - [x] `VM::run` 循环开头加入 `gc_safepoint()`
 - [x] 单测：`Gc` copy/drop/生成器/弱引用/循环引用/槽位复用 generation
-- [x] 压测：`EVALIT_GC_STRESS=1 cargo test` 全绿
+- [x] 压测：`VM::with_gc_stress(true)` 的 `tests/system/gc_roots.rs` 全绿
 - [x] 文档同步：`AGENTS.md` 运行时章节反映 GC 架构
 
 ---

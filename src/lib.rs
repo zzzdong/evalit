@@ -77,7 +77,7 @@ pub use script::Script;
 
 pub use runtime::{
     Environment, HostAwaitable, HostContext, NativeFunctionObject, Null, Object, OwnedValue,
-    PollBudget, Resolver, RuntimeError, VM, Value,
+    Limits, PollBudget, Resolver, RuntimeError, VM, Value,
 };
 pub use runtime::{FromValue, HostObject, ToValue};
 #[cfg(feature = "serde")]

@@ -120,6 +120,24 @@ pub struct TableObject {
 }
 
 impl TableObject {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        let inline = |value: &Value| match value {
+            Value::String(text) => text.len(),
+            _ => 0,
+        };
+        let key_bytes = |key: &TableKey| match key {
+            TableKey::String(text) => text.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>()
+            + self.entries.len() * (std::mem::size_of::<(TableKey, Value)>() + 32)
+            + self
+                .entries
+                .iter()
+                .map(|(key, value)| key_bytes(key) + inline(value))
+                .sum::<usize>()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

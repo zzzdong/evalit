@@ -8,11 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # CI 默认开启三档护栏，确保无限循环 / OOM / 超时在改动后立即暴露。
-  # 预算值足够覆盖正常测试，遇到极端用例再调大。
-  EVALIT_STEP_LIMIT: "2000000"
-  EVALIT_TIMEOUT_MS: "60000"
-  EVALIT_MEMORY_MB: "256"
+  # 护栏由测试里的显式 `Limits` / `with_*` 配置；VM 不再读取环境变量。
   # 让 cargo test 输出逐用例结果，便于 tools/run-tests.sh 解析。
   # （cargo 默认就是这个格式，这里显式声明避免未来版本变更）
 

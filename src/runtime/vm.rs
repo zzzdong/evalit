@@ -15,7 +15,7 @@ pub mod root;
 pub mod stdlib;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
     task::{Context, Poll},
@@ -43,17 +43,6 @@ const DEFAULT_POLL_BUDGET: usize = 256;
 /// 2MB 的 tokio 工作线程上把 Rust 栈打爆（abort，而非可捕获错误）。
 const MAX_NATIVE_CALL_DEPTH: usize = 128;
 
-fn guard_env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok()?.trim().parse().ok()
-}
-
-fn guard_env_enabled(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(value) => !matches!(value.trim(), "" | "0" | "false" | "False" | "FALSE"),
-        Err(_) => false,
-    }
-}
-
 /// 一次 `poll_run` 最多执行的指令数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollBudget {
@@ -78,6 +67,66 @@ impl Default for PollBudget {
     }
 }
 
+/// 显式执行预算：VM 不再隐式读取 `EVALIT_*` 环境变量，护栏必须由调用方
+/// 通过 `VM::with_limits` / `Script::with_limits` 或各 `with_*` 构建器配置。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    /// 最大执行步数（粗粒度检查：每 `GUARD_CHECK_INTERVAL` 步检查一次）。
+    pub step_limit: Option<u64>,
+    /// 墙钟超时（从应用 Limits 的时刻起算）。
+    pub timeout: Option<std::time::Duration>,
+    /// 可达对象的近似内存上限（字节）。
+    pub memory_limit_bytes: Option<usize>,
+    /// 每条指令边界都尝试 GC（debug / 回归用）。
+    pub gc_stress: bool,
+}
+
+impl Limits {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_step_limit(mut self, limit: u64) -> Self {
+        self.step_limit = Some(limit);
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_gc_stress(mut self, enabled: bool) -> Self {
+        self.gc_stress = enabled;
+        self
+    }
+}
+
+/// 把单个根 `Value` 计入内存预算：字符串直接计字节，`Gc` 对象入队等待遍历。
+fn account_value(
+    value: &Value,
+    bytes: &mut usize,
+    worklist: &mut Vec<Gc<Object>>,
+    visited: &mut BTreeSet<Gc<Object>>,
+) {
+    match value {
+        Value::String(text) => {
+            *bytes += text.len() + std::mem::size_of::<Value>();
+        }
+        Value::Object(gc) => {
+            if visited.insert(*gc) {
+                worklist.push(*gc);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Debug)]
 pub struct VM {
     state: State,
@@ -93,7 +142,7 @@ pub struct VM {
     step_limit: Option<u64>,
     deadline: Option<Instant>,
     memory_limit_bytes: Option<usize>,
-    /// `EVALIT_GC_STRESS=1` 时在每条指令边界都尝试 GC。
+    /// 为 true 时在每条指令边界都尝试 GC（调试 / 回归用）。
     gc_stress: bool,
     /// 当前 `call_value` 的 Rust 递归深度。
     native_call_depth: usize,
@@ -117,12 +166,10 @@ impl VM {
             global_object: global_obj,
             function_cache: BTreeMap::new(),
             roots: root::new_root_stack(),
-            step_limit: guard_env_usize("EVALIT_STEP_LIMIT").map(|v| v as u64),
-            deadline: guard_env_usize("EVALIT_TIMEOUT_MS")
-                .map(|ms| Instant::now() + std::time::Duration::from_millis(ms as u64)),
-            memory_limit_bytes: guard_env_usize("EVALIT_MEMORY_MB")
-                .map(|mb| mb.saturating_mul(1024 * 1024)),
-            gc_stress: guard_env_enabled("EVALIT_GC_STRESS"),
+            step_limit: None,
+            deadline: None,
+            memory_limit_bytes: None,
+            gc_stress: false,
             native_call_depth: 0,
             prepared: false,
             completed: false,
@@ -144,15 +191,33 @@ impl VM {
     }
 
     /// 设置内存限制（字节）。
+    ///
+    /// 同时调低 GC 触发阈值：垃圾对象会在触及上限前先被回收，内存检查统计的是
+    /// 从 VM 根可达对象的真实字节（对象头 + 容器容量 + 字符串 + 迭代器快照等）。
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit_bytes = Some(bytes);
+        self.heap.set_min_collect_threshold(bytes);
         self
     }
 
-    /// 显式开启 / 关闭 GC stress（每次分配边界都尝试回收），供测试 deterministically
-    /// 暴露 rooting 缺陷；等价于环境变量 `EVALIT_GC_STRESS=1`。
+    /// 显式开启 / 关闭 GC stress（每条指令边界都尝试回收），供测试确定性地
+    /// 暴露 rooting 缺陷。
     pub fn with_gc_stress(mut self, enabled: bool) -> Self {
         self.gc_stress = enabled;
+        self
+    }
+
+    /// 一次性应用显式 [`Limits`] 配置。
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.step_limit = limits.step_limit;
+        if let Some(timeout) = limits.timeout {
+            self.deadline = Some(Instant::now() + timeout);
+        }
+        if let Some(bytes) = limits.memory_limit_bytes {
+            self.memory_limit_bytes = Some(bytes);
+            self.heap.set_min_collect_threshold(bytes);
+        }
+        self.gc_stress = limits.gc_stress;
         self
     }
 
@@ -252,25 +317,9 @@ impl VM {
                 self.gc_collect();
             }
 
-            self.guard_steps += 1;
-            if self.guard_steps >= self.next_guard_check {
-                self.next_guard_check = self.guard_steps + GUARD_CHECK_INTERVAL;
-                if self.step_limit.map_or(false, |lim| self.guard_steps > lim) {
-                    self.completed = true;
-                    return Poll::Ready(Err(RuntimeError::RangeError(
-                        "step limit exceeded".into(),
-                    )));
-                }
-                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
-                    self.completed = true;
-                    return Poll::Ready(Err(RuntimeError::RangeError("timeout".into())));
-                }
-                if self.memory_pressure() {
-                    self.completed = true;
-                    return Poll::Ready(Err(RuntimeError::RangeError(
-                        "memory limit exceeded".into(),
-                    )));
-                }
+            if let Err(err) = self.tick_guard() {
+                self.completed = true;
+                return Poll::Ready(Err(err));
             }
 
             let Some(inst) = self.program.instructions.get(self.state.pc).cloned() else {
@@ -457,26 +506,13 @@ impl VM {
 
     /// 同步执行到帧深度回到 `base_depth`（供 `call_value` / `pcall` 使用）。
     fn run_sync_until_depth(&mut self, base_depth: usize) -> Result<Value, RuntimeError> {
-        let mut steps = 0u64;
-        let mut next_guard_check = GUARD_CHECK_INTERVAL;
-
         loop {
             if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect();
             }
-            steps += 1;
-            if steps >= next_guard_check {
-                next_guard_check = steps + GUARD_CHECK_INTERVAL;
-                if self.step_limit.map_or(false, |lim| steps > lim) {
-                    return Err(RuntimeError::RangeError("step limit exceeded".into()));
-                }
-                if self.deadline.map_or(false, |dl| Instant::now() >= dl) {
-                    return Err(RuntimeError::RangeError("timeout".into()));
-                }
-                if self.memory_pressure() {
-                    return Err(RuntimeError::RangeError("memory limit exceeded".into()));
-                }
-            }
+            // 与主循环共享同一份 guard_steps / 阈值：pcall / 回调重入里的指令
+            // 同样计入全局步数、超时与内存预算，不能靠重入绕过护栏。
+            self.tick_guard()?;
 
             let inst = self
                 .program
@@ -683,9 +719,116 @@ impl VM {
         heap.collect(&mut roots_guard);
     }
 
-    fn memory_pressure(&self) -> bool {
-        self.memory_limit_bytes
-            .map_or(false, |lim| self.heap.bytes_allocated() > lim)
+    /// 推进全局步数计数，并在检查间隔上执行三档护栏。
+    ///
+    /// 主循环与 `run_sync_until_depth`（`pcall` / native 回调重入）共用它，因此
+    /// 重入路径不会重置步数或超时预算。
+    fn tick_guard(&mut self) -> Result<(), RuntimeError> {
+        self.guard_steps += 1;
+        if self.guard_steps < self.next_guard_check {
+            return Ok(());
+        }
+        self.next_guard_check = self.guard_steps.saturating_add(GUARD_CHECK_INTERVAL);
+        if let Some(limit) = self.step_limit {
+            if self.guard_steps > limit {
+                return Err(RuntimeError::limit_exceeded(
+                    "step",
+                    format!(
+                        "step limit {limit} exceeded ({} steps executed)",
+                        self.guard_steps
+                    ),
+                ));
+            }
+        }
+        if let Some(deadline) = self.deadline {
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::limit_exceeded(
+                    "timeout",
+                    "execution time limit exceeded",
+                ));
+            }
+        }
+        if let Some(limit) = self.memory_limit_bytes {
+            let used = self.heap_live_bytes();
+            if used > limit {
+                return Err(RuntimeError::limit_exceeded(
+                    "memory",
+                    format!("memory limit {limit} bytes exceeded (live {used} bytes)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 统计从 VM 根可达对象的近似内存占用（字节）。
+    ///
+    /// 计入：每个可达 `Gc` 对象的 `Slot` 成本 + 对象 payload（容器容量、键、
+    /// 字符串、`Enumerator` 快照等）；根/对象内直接持有的字符串字节；以及
+    /// `FunctionObject` 闭包捕获、全局对象、函数缓存、环境物化值和 `Root` 守卫。
+    /// 不可达垃圾对象不计入（内存护栏会调低 GC 阈值先回收它们）；宿主对象私有
+    /// 数据在堆外，由宿主管理。
+    fn heap_live_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        let mut worklist: Vec<Gc<Object>> = Vec::new();
+        let mut visited: BTreeSet<Gc<Object>> = BTreeSet::new();
+
+        let end = self.state.rsp.min(STACK_MAX);
+        for value in &self.state.data_stack[..end] {
+            account_value(value, &mut bytes, &mut worklist, &mut visited);
+        }
+        for value in &self.state.registers {
+            account_value(value, &mut bytes, &mut worklist, &mut visited);
+        }
+        for frame in &self.state.frames {
+            if let Some(gc) = frame.closure {
+                if visited.insert(gc) {
+                    worklist.push(gc);
+                }
+            }
+        }
+        account_value(
+            &Value::Object(self.global_object),
+            &mut bytes,
+            &mut worklist,
+            &mut visited,
+        );
+        for gc in self.function_cache.values() {
+            if visited.insert(*gc) {
+                worklist.push(*gc);
+            }
+        }
+        for var in self.env.values() {
+            if let EnvVariable::Value(value) = var {
+                account_value(value, &mut bytes, &mut worklist, &mut visited);
+            }
+        }
+        {
+            let guard = self
+                .roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for gc in guard.iter() {
+                if visited.insert(*gc) {
+                    worklist.push(*gc);
+                }
+            }
+        }
+
+        while let Some(gc) = worklist.pop() {
+            let Some(object) = gc.try_borrow_live() else {
+                continue;
+            };
+            bytes += gc::SLOT_BYTES + object.payload_bytes();
+            let mut children: Vec<Gc<Object>> = Vec::new();
+            object.trace(&mut children);
+            drop(object);
+            for child in children {
+                if visited.insert(child) {
+                    worklist.push(child);
+                }
+            }
+        }
+        bytes
     }
 
     /// 单条指令分派。

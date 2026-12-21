@@ -240,3 +240,38 @@
     `data` 仍是任意 `dyn Any + Send` 宿主数据，`with_data` 可读写宿主自有数据，但安全 API
     已不再向宿主回调传递 `Value`/`Gc`。`Value::Object(Object::Host)` 的
     `property_get/set` 不再支持脱离 VM 的调用（仅 VM 指令路径可用）。
+
+- P0-F：资源沙箱与能力边界（真实内存计费、全局护栏、惰性 range、显式 `Limits`、内建白名单）。
+  - **结构化限流错误**：新增 `RuntimeError::LimitExceeded { resource: &'static str, message }`
+    （`"step"` / `"timeout"` / `"memory"`）与 `RuntimeError::limit_exceeded` 构造器；step / timeout /
+    memory 护栏不再混用 `RangeError`。`tests/performance/guardrails.rs`、`tests/system/error_boundary.rs`
+    改为匹配 `LimitExceeded` 并断言 `resource`。
+  - **显式 `Limits` 配置**：新增 `Limits { step_limit, timeout, memory_limit_bytes, gc_stress }`
+    （`VM::with_limits` / `Script::with_limits` / `Limits::with_*`）；`VM::new` 不再隐式读取
+    `EVALIT_STEP_LIMIT` / `EVALIT_TIMEOUT_MS` / `EVALIT_MEMORY_MB` / `EVALIT_GC_STRESS`；
+    `Script` 内部改持 `Limits` 并提供 `with_limits` / `with_gc_stress`。移除 CI 的四个护栏 env。
+  - **真实内存计费**：`Object::payload_bytes()` 覆盖对象头 + 容器容量（Array/Tuple/Function
+    closure/Enumerator 快照）+ 键/属性表开销 + 内联字符串；`Heap` 暴露 `SLOT_BYTES` 与只读
+    `Gc::try_borrow_live`；`VM::heap_live_bytes` 从 VM 根（栈/寄存器/帧闭包/全局对象/函数缓存/
+    env 物化值/Root 守卫）做 visited 遍历，计 `Slot` + payload + 根/对象内字符串，不再只数
+    `size_of::<Object>()`。`VM::with_memory_limit` 同时调低 GC 阈值（`Heap::set_min_collect_threshold`），
+    垃圾对象先回收再检查可达字节；宿主对象私有数据仍由宿主管理。
+  - **step 全局化**：主循环与 `run_sync_until_depth`（`pcall`/native 回调重入）共用
+    `tick_guard()` 与同一份 `guard_steps`/`next_guard_check`，重入不能重置步数/超时预算；
+    `pcall` 循环回归验证累计超限会触发 `LimitExceeded("step")`。
+  - **惰性 Range**：`EnumeratorState` 增加 `Range { next, end, inclusive, finished }` 游标，
+    `for i in 0..N` 不再在 `MakeIter` 预收集 `Vec<Value>`；`0..` 仍为 `RangeFrom`。1MB 内存上限下
+    `for i in 0..100000` 成功，旧快照方案会占 ~2.4MB 触发限流。
+  - **能力白名单**：`Environment::empty()` 不安装任何默认全局函数；`Environment::with_builtins([...])`
+    只安装白名单内建函数，未知名字返回 `SymbolNotFound`；`stdlib` 改为 `BUILTIN_FUNCTIONS` 静态表 +
+    `install_builtins_subset`。`tests/system/sandbox.rs` 验证禁用 `print`/`pcall`/`panic` 等、
+    空环境仍可注入宿主值与函数。
+  - 测试：`guardrails.rs` 新增字符串增长内存、数组容量增长内存、惰性 range、moderate 脚本不误伤、
+    pcall 不绕过 step、`Limits` + `Script::with_limits`/`VM::with_limits` 等 6 条；`sandbox.rs` 5 条。
+  - 验证：`cargo test --all-targets --no-fail-fast`（lib 162 / smoke 32 / feature 147 / performance 24+2
+    ignored / correctness 32 / regression 24+13 / system 103）、`cargo test --no-default-features`、
+    `cargo test --doc` 全绿。
+  - 偏差：`awaitable` 状态与已 resolve 的 owned 结果仍由 host 负责内存生命周期（只有物化进 VM 的
+    结果才计入堆预算），与 ASYNC-DESIGN 的 host 调度模型一致；内存计费是**近似值**（BTreeMap 节点
+    按固定开销估算、分配器块大小未计入），对 64KB 级沙箱预算足够保守；`Chunk` 固定槽数组不计入
+    （否则 64KB 上限在空 VM 就失败），只按存活对象的 `Slot` 计费。
