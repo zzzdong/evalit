@@ -1354,7 +1354,7 @@ fn call_to_string_method(
                 other => Ok(Value::String(Arc::from(format!("{other}")))),
             }
         }
-        Value::Promise(id) => Ok(Value::String(Arc::from(id.to_string()))),
+        Value::HostAwaitable(_) => Ok(Value::String(Arc::from("<awaitable>"))),
     }
 }
 
@@ -1388,7 +1388,7 @@ fn call_join(
                             Value::Float(f) => f.to_string(),
                             Value::Char(c) => c.to_string(),
                             Value::Object(_) => format!("{v}"),
-                            Value::Promise(id) => format!("<{id}>"),
+                            Value::HostAwaitable(_) => "<awaitable>".to_string(),
                         }
                     }).collect();
                     Ok(Value::String(Arc::from(parts.join(sep.as_str()))))

@@ -159,3 +159,51 @@
     调用方必须保持 VM 存活）；P0-B 会把 `VM::run_blocking` / `poll_run` 定为 owned 入口。
     `HostObject` 字段/方法签名仍是 `Value`（P0-C 处理）；`to_value`/`from_value`/
     `value_to_json` 仍是 VM 绑定的低层接口，宿主优先用 owned 路径。
+
+- P0-B：async 目标架构落地（HostAwaitable + Resolver + 单状态 `poll_run`），P0-A/B 里程碑完成。
+  - 删除 `Value::Promise(TaskId)`、`runtime/vm/task.rs`（`TaskTable`/`TaskSlot`/`ScriptTask`）、
+    `TaskId` 导出、`spawn` 全局函数、`VM::spawn_task`/`tasks`/`spawn_script_call`、内部任务
+    调度器（`ready_tasks`/`current_task`/时间片/公平队列/死锁检测/`suspended_main`/`spare_state`）
+    与相关 GC 根。
+  - 新增 `src/runtime/awaitable.rs`：
+    - `HostAwaitable`（`Arc<Mutex<AwaitableState>>`：Pending / Resolved / Failed / Cancelled /
+      Consumed）与 `Resolver`（非 `Clone`，`resolve`/`reject`/`cancel` 消费自身；未解析 drop
+      等价取消并唤醒等待者）；状态与 waker 同锁转换、wake 在锁外；`HostAwaitable` 不持有 VM
+      指针，VM 销毁后 Resolver 仍可安全写终态。
+    - `HostContext`（`create_awaitable` / `resolved`）与 `AsyncHostFunction`/`AsyncHostCallable`、
+      `HostArg`（owned 实参：标量 / `String` / `Option` / `Vec` / map / `OwnedValue`，不接收
+      裸 `Value`）、`IntoAwaitableResult`。
+    - `Environment::define_async_host` / `with_async_host` 取代 `define_async_function`；
+      `NativeFunctionObject::AsyncHost` 改持 `Arc<dyn AsyncHostFunction>`，调用时在 VM 线程
+      执行 host 闭包并返回 `Value::HostAwaitable`。
+  - `Value::HostAwaitable`：`type_of` 为 `awaitable`，`Display` 为 `<awaitable>`，`==` 按
+    Arc 指针；JSON / serde / TableKey / `OwnedValue` 快照均明确拒绝；`await` 严格只接受
+    host awaitable（普通值不再直通）。
+  - VM 单状态机：`VM` 只保留一个 `State`；`poll_run(cx, PollBudget)` 有指令预算（默认
+    256 步），预算耗尽 `wake_by_ref` 后 `Pending`，await pending awaitable 时登记 waker 后
+    `Pending`，完成后返回 `Ready(Ok(Option<OwnedValue>))`，再次 poll 报错。`run_async` /
+    `run_async_value` 是其薄 Future 包装；`run_blocking` 同步循环（pending awaitable →
+    `CannotSuspend`）；`run` 保留为低层裸 `Value` 同步入口。`poll_run_value` 同时承载
+    Halt/Ret/Await 与护栏/GC 安全点。
+  - 新增结构化错误：`RuntimeError::InvalidAwaitable { got }`、`AwaitableConsumed`、
+    `AwaitableCancelled`、`CannotSuspend { message }`；host `reject` 原样携带 owned
+    `RuntimeError`。
+  - native 回调（`pcall` / 数组高阶方法）的同步重入：await 已就绪 awaitable 正常物化；
+    await pending awaitable 返回 `CannotSuspend`（消息指明 native callback）。
+  - 测试与调用方迁移：`tests/feature/async_support.rs` 重写为 19 条 Resolver 契约测试
+    （resolve-before-await、跨线程 resolve、reject、drop 取消、one-shot、容器内存活、
+    同步入口/回调限制、预算 self-wake、timeout、无 spawn、opaque、arity、VM drop 后
+    resolve）；删除 `embedded.rs` 的 3 条脚本 `spawn` 测试；`gateway_flow` / `examples/gateway`
+    改用 `define_async_host` + `tokio::spawn` + `Resolver`；`examples/scripting` 比较 owned 值。
+  - 文档同步：`AGENTS.md` 异步/GC/运行时章节、`docs/ASYNC-DESIGN.md` 状态与第 9 节、
+    `docs/GC-DESIGN.md` 的 VMRoots/Value 定义、README、`docs/TODO.md`、`docs/README.md`、
+    `docs/REFACTOR-PLAN.md` 状态。
+  - 验证：`cargo test --all-targets --no-fail-fast` 全绿（lib 162 / smoke 32 / feature 144 /
+    correctness 18 / regression 24+13 / system 89）；`cargo test --no-default-features` 全绿；
+    `cargo test --doc` 全绿；`EVALIT_GC_STRESS=1` 下 feature / system gateway_flow / async
+    用例全绿。
+  - 偏差：`HostContext` 目前只暴露 `create_awaitable` / `resolved`，未开放裸 `&mut VM`
+    （避免 host 把 `Value`/`Gc` 捕获进 future；P1-D 需要 VM 能力时再提供安全封装）；
+    `HostArg` 目前覆盖常用 owned 类型，自定义类型需实现 `HostArg`；`VM::run` 与
+    `VM::call_value` 仍是返回裸 `Value` 的低层接口；`pcall`/数组回调的 Rust 递归与 step
+    计数局部化留待 P1-E/P0-F；`HostObject` 仍使用 `Value` 签名（P0-C）。

@@ -111,10 +111,10 @@ impl Heap {
 impl VM {
     fn gc_safepoint(&mut self) {
         if self.gc_stress || self.heap.should_collect() {
-            // 用 VMRoots 分离借用：state/global/env/tasks/roots 作为根集合，
+            // 用 VMRoots 分离借用：state/global/function_cache/env/roots 作为根集合，
             // heap 单独借用，避免 self 同时可变借用的冲突。
-            let VM { state, heap, global_object, env, tasks, roots, suspended_main, .. } = self;
-            let mut roots_guard = VMRoots { state, global_object, env, tasks, roots, suspended_main };
+            let VM { state, heap, global_object, function_cache, env, roots, .. } = self;
+            let mut roots_guard = VMRoots { state, global_object, function_cache, env, roots };
             heap.collect(&mut roots_guard);
         }
     }
@@ -175,14 +175,15 @@ pub trait Trace {
 }
 
 // 实际实现是 VMRoots（而非 VM 本身）：用分离借用把根集合传给 heap.collect，
-// 包含 state / global_object / env / tasks / roots（Root 守卫）/ suspended_main（await 挂起帧）。
+// 包含 state / global_object / function_cache / env（物化后的 Value）/ roots（Root 守卫）。
+// VM 只有单一 State，没有任务表或挂起帧；HostAwaitable 不是 GC 对象，不参与 Trace。
 impl Trace for VMRoots<'_> {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         self.state.trace_into(worklist);          // 数据栈 + 寄存器
-        self.tasks.trace_suspended_states(worklist);
         self.global_object.trace(worklist);
-        for var in self.env.symbols.values() { /* 环境变量里的对象 */ }
-        // ... 其他根集合
+        for gc in self.function_cache.values() { gc.trace(worklist); }
+        for var in self.env.symbols.values() { /* 物化后的环境变量对象 */ }
+        // ... Root 守卫
     }
 }
 
@@ -209,7 +210,7 @@ impl Trace for Gc<Object> {
 
 ```rust
 // src/runtime/value.rs
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -218,7 +219,7 @@ pub enum Value {
     Char(char),
     String(Arc<str>),             // Arc 而非 Rc：VM 必须 Send
     Object(Gc<Object>),           // 唯一堆引用
-    Promise(crate::runtime::vm::task::TaskId), // 非 GC 对象，任务表由 VM 独占
+    HostAwaitable(HostAwaitable), // 非 GC 对象：Arc<Mutex<状态机>>，不参与 Trace
 }
 ```
 
@@ -279,7 +280,7 @@ impl VM {
 - [x] `Slot` / `SlotState` / `Gc<T>` / `Heap` 实现完整
 - [x] `Value::Object(Gc<Object>)` 替换 `ValueRef`
 - [x] `Object` 具体枚举，移除 `dyn Object` trait
-- [x] `Trace` 覆盖所有强引用（`VMRoots`：栈 / 寄存器 / 全局 / env / tasks / Root 守卫）
+- [x] `Trace` 覆盖所有强引用（`VMRoots`：栈 / 寄存器 / 全局 / 函数缓存 / env 物化值 / Root 守卫）
 - [x] 所有分配点改为 `vm.heap.alloc(...)` 或 `vm.new_xxx()`
 - [x] `VM::run` 循环开头加入 `gc_safepoint()`
 - [x] 单测：`Gc` copy/drop/生成器/弱引用/循环引用/槽位复用 generation

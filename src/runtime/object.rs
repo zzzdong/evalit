@@ -24,7 +24,7 @@ mod tableobject;
 mod tuple;
 
 pub use enumobject::EnumObject;
-pub use function::{AsyncCallable, AsyncFunction, Callable, Function};
+pub use function::{Callable, Function};
 pub use null::Null;
 pub use range::Range;
 pub use structobject::StructObject;

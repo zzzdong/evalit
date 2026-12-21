@@ -331,7 +331,7 @@ impl Value {
             Value::Float(f) => Ok(OwnedValue::Float(*f)),
             Value::Char(c) => Ok(OwnedValue::Char(*c)),
             Value::String(s) => Ok(OwnedValue::String(Arc::clone(s))),
-            Value::Promise(_) => Err(untransferable("promise")),
+            Value::HostAwaitable(_) => Err(untransferable("awaitable")),
             Value::Object(gc) => {
                 if !path.insert(*gc) {
                     return Err(RuntimeError::invalid_operation(

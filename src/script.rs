@@ -172,25 +172,17 @@ impl Script {
         // 运行时错误不借用脚本源码，因此可以给一个 'static 的生命周期；
         // 必须原样保留错误变体，宿主才能按 `RuntimeError` 分支处理。
         // 返回值在 VM 销毁前快照成 owned 数据，宿主拿不到悬垂的 `Gc`。
-        let value = vm.run().map_err(Error::from)?;
-        match value {
-            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
-            None => Ok(None),
-        }
+        vm.run_blocking().map_err(Error::from)
     }
 
     /// **异步**执行。
     ///
-    /// 脚本 `await` 未就绪的 promise 时，本 future 会挂起并把控制权
+    /// 脚本 `await` 未完成的 host awaitable 时，本 future 会挂起并把控制权
     /// 交还调度器。返回的 future 是 `Send` + `'static` 的，可以直接
     /// 交给 `tokio::spawn`。
     pub async fn run(self) -> Result<Option<OwnedValue>, Error<'static>> {
         let mut vm = self.build_vm();
-        let value = vm.run_async().await.map_err(Error::from)?;
-        match value {
-            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
-            None => Ok(None),
-        }
+        vm.run_async().await.map_err(Error::from)
     }
 
     /// 同步执行并把结果转换成目标类型。
@@ -215,7 +207,7 @@ impl Script {
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
         let value = vm
-            .run_async()
+            .run_async_value()
             .await
             .map_err(Error::from)?;
         value
@@ -246,7 +238,7 @@ impl Script {
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
         let value = vm
-            .run_async()
+            .run_async_value()
             .await
             .map_err(Error::from)?;
         value

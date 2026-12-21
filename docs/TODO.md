@@ -16,13 +16,16 @@
 | 单一 MIR 主线（rev2） | 2026-12-21 | 删除 HIR/SSA 旧 IR 与桥接，`MirBuilder` 直构 MIR，Cranelift 只留接口占位 |
 | 标准库扩充 | 2026-12-21 | 数值/字符串/数组/映射方法、全局函数、`json_parse` / `json_stringify` |
 | 工程配置 | 2026-12-21 | `serde` 默认开启、`Cargo.lock` 纳入版本控制、`criterion 0.8` |
+| P0-A/B 值所有权 + async 重构 | 2026-12-21 | `OwnedValue` host 边界、`Thrown(OwnedValue)`、HostAwaitable + Resolver、单状态 `poll_run`、删除 Promise/TaskTable/`spawn` |
+| P0-D/E/G 部分修复 | 2026-12-21 | 编译/运行 panic 加固、编译输入上限、`Script` 错误透传、`CompileError` 访问器、回调重入深度上限 |
 
 ## 开放项
 
 ### 当前主线
 
-- [ ] 按 `docs/REFACTOR-PLAN.md` 执行 P0/P1 改造；async 目标设计见 `docs/ASYNC-DESIGN.md`
-      （目标为无脚本 Promise/`spawn`、host Resolver 调度、单状态 VM + `poll_run`）。
+- [ ] 按 `docs/REFACTOR-PLAN.md` 继续执行剩余 P0/P1：Wave 3（P0-C GC root、P0-F 资源沙箱）、
+      P0-H 回归/CI gate，以及 P1-A~P1-H。P0-A/B 已完成（见 `docs/REFACTOR-LOG.md`），
+      async 现行契约见 `docs/ASYNC-DESIGN.md`。
 
 ### 暂不开工（用户已裁决）
 

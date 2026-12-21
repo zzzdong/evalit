@@ -197,10 +197,14 @@ async fn run_script(payload: EvalRequest) -> Result<serde_json::Value, String> {
         }),
     );
 
-    // 宿主异步函数：脚本 `await` 它时，引擎会挂起并把控制权交还调度器。
-    env.define_async_function("sleep_ms", |_vm: &mut evalit::VM, ms: i64| async move {
-        tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
-        Ok(Value::from("slept"))
+    // 宿主异步函数：host 自己调度真实工作，完成后通过 Resolver 唤醒 VM。
+    env.define_async_host("sleep_ms", |cx: &mut evalit::HostContext, ms: i64| {
+        let (awaitable, resolver) = cx.create_awaitable();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms.max(0) as u64)).await;
+            resolver.resolve("slept");
+        });
+        Ok(awaitable)
     });
 
     let script = Script::compile(&payload.script, env).map_err(|e| format!("{e:?}"))?;

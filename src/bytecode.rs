@@ -240,7 +240,7 @@ pub enum Opcode {
     LoadCapture,
     /// load_current_closure dst
     LoadCurrentClosure,
-    /// await dst, promise
+    /// await dst, awaitable
     Await,
 }
 

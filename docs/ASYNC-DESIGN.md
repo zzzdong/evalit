@@ -1,6 +1,6 @@
 # evalit Async 支持系统设计
 
-> 状态：**目标设计（待实施）**。当前仓库仍保留旧的 VM 内置 `TaskTable`、`Value::Promise` 和脚本 `spawn` 实现；本文描述的是实施后的目标契约，实施完成前不要把它当成当前行为。
+> 状态：**已实施（P0-B，2026-12-21）**。旧的 VM 内置 `TaskTable`、`Value::Promise`、脚本 `spawn` 与内部调度器已删除；本文描述的是当前实现遵循的契约。P1-E（统一调用帧，彻底移除 native 回调的 Rust 递归）与 P1-D（Session/HostContext 完整宿主驱动适配）仍待办，见第 9 节。
 >
 > 关联文档：`AGENTS.md`、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/REFACTOR-PLAN.md`。
 
@@ -270,13 +270,17 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 
 ## 9. 调用边界与重入
 
-当前实现中，`pcall`、数组 `map/filter/reduce` 和 `VM::call_value` 通过 Rust 递归的 `run_sync_until_depth` 进入脚本执行。这条路径不能与 `poll_run` 的单状态机 async 正确组合：
+**P0-B 后的当前实现**：主脚本走单状态机 `poll_run`；`pcall`、数组 `map/filter/reduce` 和
+`VM::call_value` 仍通过 Rust 递归的 `run_sync_until_depth` 进入脚本执行（有
+`MAX_NATIVE_CALL_DEPTH = 128` 上限，见 P0-E）。这条路径不能与 `poll_run` 的单状态机 async
+完全统一：
 
-- 无法在回调中挂起 await；
-- 会绕过脚本帧上限和 step 计数；
-- 形成第二个执行模型。
+- 回调里 await **已就绪** awaitable 可以同步完成（物化结果并继续）；
+- 回调里 await **未完成** awaitable 返回 `CannotSuspend`（消息指明 native callback），
+  不会假装可以挂起；
+- 调用 `call_value` / 回调仍会重置局部 step 计数（P0-F 处理全局化）。
 
-目标架构：
+目标架构（P1-E）：
 
 1. `Session::call` / host→script 调用也通过 VM 帧栈和同一状态机驱动，返回可 poll 的调用结果；同步调用用 `run_blocking` 语义。
 2. 所有脚本函数调用最终都在 VM 的帧栈上；`await` 只挂起 VM 状态，不依赖 Rust 调用栈。

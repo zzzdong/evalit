@@ -1,7 +1,7 @@
 //! 嵌入式引擎能力：Lua 风格 table、全局内建、protected call、repeat/until、length 运算。
 use evalit::{Environment, Interpreter};
 
-use crate::support::{expect_compile_error, expect_runtime_error, init_logger};
+use crate::support::{expect_compile_error, init_logger};
 
 fn eval(script: &str) -> evalit::OwnedValue {
     Interpreter::eval(script, Environment::new())
@@ -80,82 +80,6 @@ fn pairs_global_and_multi_binding_for_loop() {
     return order == "abc" && total == 6 && arr_total == 360;
     "#;
     assert_eq!(eval(script), true);
-}
-
-#[test]
-fn spawn_runs_script_tasks_and_await_joins() {
-    init_logger();
-    let script = r#"
-    fn worker(tag, n, log) {
-        let i = 0;
-        while i < n {
-            log.push(tag);
-            i += 1;
-        }
-        return n * 10;
-    }
-    let log = [];
-    let a = spawn(worker, "a", 3, log);
-    let b = spawn(worker, "b", 5, log);
-    let ra = a.await;
-    let rb = b.await;
-    let a_count = 0;
-    let b_count = 0;
-    for entry in log {
-        if entry == "a" { a_count += 1; }
-        if entry == "b" { b_count += 1; }
-    }
-    return ra + rb == 80 && a_count == 3 && b_count == 5;
-    "#;
-    assert_eq!(eval(script), true);
-}
-
-#[tokio::test]
-async fn spawned_tasks_interleave_while_awaiting_host_futures() {
-    use std::time::Duration;
-
-    init_logger();
-    let mut env = Environment::new();
-    env.define_async_function(
-        "sleep_then",
-        |_vm: &mut evalit::VM, args: &[evalit::Value]| {
-            let ms = args[0].as_int().unwrap_or(0).max(0) as u64;
-            let tag = args[1]
-                .as_string()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            async move {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                Ok(evalit::Value::from(tag))
-            }
-        },
-    );
-
-    let script = r#"
-    fn worker(tag, ms, log) {
-        let value = sleep_then(ms, tag).await;
-        log.push(value);
-        return value;
-    }
-    let log = [];
-    let slow = spawn(worker, "slow", 30, log);
-    let fast = spawn(worker, "fast", 1, log);
-    let a = slow.await;
-    let b = fast.await;
-    return a == "slow" && b == "fast"
-        && log.len() == 2 && log[0] == "fast" && log[1] == "slow";
-    "#;
-    let value = Interpreter::eval_async(script, env)
-        .await
-        .expect("script should evaluate");
-    assert_eq!(value, Some(evalit::OwnedValue::Bool(true)));
-}
-
-#[test]
-fn await_spawned_task_propagates_task_error() {
-    init_logger();
-    let err = expect_runtime_error(r#"let t = spawn(|| { error("task boom"); }); return t.await;"#);
-    assert!(format!("{err:?}").contains("task boom"), "{err:?}");
 }
 
 #[test]

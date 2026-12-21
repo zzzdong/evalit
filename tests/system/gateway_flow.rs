@@ -1,4 +1,4 @@
-use evalit::{Environment, HostObject, Script, Value};
+use evalit::{Environment, HostContext, HostObject, Script, Value};
 
 /// 复现网关处理器的完整流程（tokio 工作线程上）。
 ///
@@ -24,9 +24,13 @@ async fn gateway_handler_flow() {
         }),
     );
 
-    env.define_async_function("sleep_ms", |_vm: &mut evalit::VM, ms: i64| async move {
-        tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
-        Ok(Value::from("slept"))
+    env.define_async_host("sleep_ms", |cx: &mut HostContext, ms: i64| {
+        let (awaitable, resolver) = cx.create_awaitable();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms.max(0) as u64)).await;
+            resolver.resolve("slept");
+        });
+        Ok(awaitable)
     });
 
     let script = Script::compile("return user.name;", env).expect("compile");

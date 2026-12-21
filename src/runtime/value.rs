@@ -14,6 +14,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use super::awaitable::HostAwaitable;
 use super::gc::Gc;
 use super::object::{Object, StringObject};
 use crate::RuntimeError;
@@ -28,11 +29,11 @@ pub enum Value {
     Char(char),
     String(Arc<str>),
     Object(Gc<Object>),
-    /// Promise 句柄：指向 `VM` 任务表里的一个任务。
+    /// host 提供的 opaque 异步值（不是语言层 Promise，不参与 GC）。
     ///
-    /// 它只是一个整数句柄，**不是** GC 对象——挂起的 future 由任务表
-    /// （`vm::task::TaskTable`）独占，见该模块的说明。
-    Promise(crate::runtime::vm::task::TaskId),
+    /// 脚本只能持有、传递并 `await` 它；真实异步工作与调度由 host 负责，
+    /// 结果通过 [`HostAwaitable`] 的 `Resolver` 交回 VM。
+    HostAwaitable(HostAwaitable),
 }
 
 impl Value {
@@ -143,7 +144,7 @@ impl Value {
             Value::Char(_) => "char",
             Value::String(_) => "string",
             Value::Object(_) => "object",
-            Value::Promise(_) => "promise",
+            Value::HostAwaitable(_) => "awaitable",
         }
     }
 
@@ -157,8 +158,7 @@ impl Value {
             Value::Char(c) => *c != '\0',
             Value::String(s) => !s.is_empty(),
             Value::Object(_) => true,
-            // promise 本身是个句柄，永远为真（就像 JS 里对象永远为真）。
-            Value::Promise(_) => true,
+            Value::HostAwaitable(_) => true,
         }
     }
 }
@@ -173,7 +173,7 @@ impl fmt::Display for Value {
             Value::Char(c) => write!(f, "{c}"),
             Value::String(s) => write!(f, "\"{s}\""),
             Value::Object(obj) => write!(f, "{obj}"),
-            Value::Promise(id) => write!(f, "<{id}>"),
+            Value::HostAwaitable(awaitable) => write!(f, "{awaitable}"),
         }
     }
 }
@@ -236,6 +236,7 @@ impl PartialEq for Value {
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Object(a), Value::Object(b)) => crate::runtime::gc::Gc::ptr_eq(a, b),
+            (Value::HostAwaitable(a), Value::HostAwaitable(b)) => a.ptr_eq(b),
             _ => false,
         }
     }

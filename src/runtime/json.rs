@@ -62,7 +62,7 @@ pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, Run
 /// 脚本值 → `serde_json::Value`。
 ///
 /// 与 `serde_bridge` 的 `Serialize` 实现保持同样的对象白名单：数组、map、
-/// table、普通对象、struct、字符串包装；函数 / promise 等无法映射到 JSON。
+/// table、普通对象、struct、字符串包装；函数 / awaitable 等无法映射到 JSON。
 pub(crate) fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
     to_json_inner(value, &mut BTreeSet::new(), 0)
 }
@@ -86,9 +86,9 @@ fn to_json_inner(
             .unwrap_or(serde_json::Value::Null)),
         Value::Char(c) => Ok(serde_json::Value::String(c.to_string())),
         Value::String(s) => Ok(serde_json::Value::String(s.as_ref().to_string())),
-        Value::Promise(id) => Err(RuntimeError::internal(format!(
-            "a promise ({id}) cannot be serialized to JSON"
-        ))),
+        Value::HostAwaitable(_) => Err(RuntimeError::internal(
+            "an awaitable cannot be serialized to JSON",
+        )),
         Value::Object(gc) => {
             if !visited.insert(*gc) {
                 return Err(RuntimeError::invalid_operation(

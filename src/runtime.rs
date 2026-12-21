@@ -1,5 +1,6 @@
 use std::any::type_name_of_val;
 
+mod awaitable;
 mod convert;
 mod environment;
 mod host;
@@ -13,15 +14,17 @@ pub mod vm;
 
 use crate::bytecode::{Operand, OperateKind, Register};
 
+pub use awaitable::{AsyncHostCallable, AsyncHostFunction, HostAwaitable, HostContext, Resolver};
 pub use convert::{FromValue, ToValue};
 pub use environment::{EnvVariable, Environment};
 pub use host::HostObject;
-pub use object::{AsyncCallable, AsyncFunction, Callable, Enumerator, Null, Object, Range};
+pub use object::{Callable, Enumerator, Null, Object, Range};
 pub use owned::OwnedValue;
 #[cfg(feature = "serde")]
 pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
 pub use value::Value;
 pub use vm::VM;
+pub use vm::PollBudget;
 pub use vm::gc;
 pub use vm::native::NativeFunctionObject;
 
@@ -81,6 +84,18 @@ pub enum RuntimeError {
         object: String,
         property: String,
     },
+    /// `await` 的操作数不是 host awaitable。
+    InvalidAwaitable {
+        got: String,
+    },
+    /// awaitable 已被 `await` 消费（one-shot，只能成功 await 一次）。
+    AwaitableConsumed,
+    /// awaitable 被 `Resolver::cancel` / `Resolver` drop 取消。
+    AwaitableCancelled,
+    /// 在不能挂起的上下文（同步入口 / native 回调）里等待未完成的 awaitable。
+    CannotSuspend {
+        message: String,
+    },
     /// 脚本主动抛出的错误值（`error(value)` / `assert(false, msg)`）。
     ///
     /// 用 [`OwnedValue`] 而非 `Value`：`RuntimeError` 可以安全地跨出 VM 边界
@@ -89,13 +104,6 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
-    pub(crate) fn thrown_value(&self) -> Option<&OwnedValue> {
-        match self {
-            RuntimeError::Thrown(value) => Some(value),
-            _ => None,
-        }
-    }
-
     pub fn invalid_operation(kind: OperateKind, message: impl Into<String>) -> Self {
         RuntimeError::InvalidOperation {
             kind,
@@ -234,6 +242,12 @@ impl std::fmt::Display for RuntimeError {
             RuntimeError::MissingPropertySetter { object, property } => {
                 write!(f, "Missing property setter: {property} for {object}")
             }
+            RuntimeError::InvalidAwaitable { got } => {
+                write!(f, "Invalid awaitable: cannot await a value of type `{got}`")
+            }
+            RuntimeError::AwaitableConsumed => write!(f, "Awaitable has already been consumed"),
+            RuntimeError::AwaitableCancelled => write!(f, "Awaitable was cancelled"),
+            RuntimeError::CannotSuspend { message } => write!(f, "Cannot suspend: {message}"),
             RuntimeError::Thrown(value) => write!(f, "Thrown: {value}"),
         }
     }

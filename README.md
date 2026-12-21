@@ -61,7 +61,9 @@ assert_eq!(user.name, "Bob");
 - `json_to_value` / `value_to_json`：仅用于确实是 JSON 边界的场景（见 `examples/gateway.rs`）。
 
 需要异步执行时用 `Script::run()`（返回的 future 是 `Send`），CPU 密集脚本用
-`Script::run_blocking()` 配合 `tokio::task::spawn_blocking`。
+`Script::run_blocking()` 配合 `tokio::task::spawn_blocking`。宿主异步函数通过
+`Environment::define_async_host` 注册：host 自己调度真实工作，完成后用 `Resolver` 唤醒脚本
+（`HostContext::create_awaitable()`）；引擎没有脚本 `spawn` / Promise / 任务表。
 
 # JSON 标准库
 
@@ -74,7 +76,7 @@ return json_stringify(data); // "{\"name\":\"Ada\",\"tags\":[1,2]}"
 ```
 
 JSON 对象解析为脚本对象（字段用点号访问），数组解析为脚本数组；
-函数、promise 等值无法序列化为 JSON，会返回运行时错误。
+函数、awaitable 等值无法序列化为 JSON，会返回运行时错误。
 
 # syntax
 

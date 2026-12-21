@@ -48,9 +48,9 @@ impl TableKey {
                 kind,
                 "null cannot be used as a table key",
             )),
-            Value::Promise(_) => Err(RuntimeError::invalid_operation(
+            Value::HostAwaitable(_) => Err(RuntimeError::invalid_operation(
                 kind,
-                "promise cannot be used as a table key",
+                "awaitable cannot be used as a table key",
             )),
         }
     }

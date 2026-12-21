@@ -20,8 +20,9 @@ use crate::{
     bytecode::Module,
     runtime::{
         VM, Value,
+        awaitable::{AsyncHostFunction, HostContext},
         gc::{Gc, Trace},
-        object::{AsyncFunction, Function, Object},
+        object::{Function, Object},
     },
 };
 
@@ -102,11 +103,11 @@ pub enum NativeFunctionObject {
     },
     /// 宿主注册的**异步**函数。
     ///
-    /// 调用它会启动一个 future 并立刻返回 promise 句柄；脚本 `await` 该句柄时
-    /// 引擎挂起，等 future 就绪再继续。
+    /// 调用它在 VM 线程上执行 host 闭包，返回一个 opaque `HostAwaitable`；
+    /// 真实异步工作与调度由 host 自己负责，完成后通过 `Resolver` 唤醒 VM。
     AsyncHost {
         name: String,
-        callable: Arc<dyn AsyncFunction>,
+        callable: Arc<dyn AsyncHostFunction>,
     },
 }
 
@@ -125,7 +126,7 @@ impl NativeFunctionObject {
     }
 
     /// 构造一个宿主注册的异步原生函数。
-    pub fn async_host(name: impl Into<String>, callable: Arc<dyn AsyncFunction>) -> Self {
+    pub fn async_host(name: impl Into<String>, callable: Arc<dyn AsyncHostFunction>) -> Self {
         NativeFunctionObject::AsyncHost {
             name: name.into(),
             callable,
@@ -155,9 +156,10 @@ impl NativeFunctionObject {
                 .call(args)
                 .map(|value| value.unwrap_or(Value::Null)),
             NativeFunctionObject::AsyncHost { callable, .. } => {
-                // 启动 future 并登记到任务表；脚本拿到的是 promise 句柄。
-                let future = callable.start(vm, args)?;
-                Ok(vm.spawn_task(future))
+                // host 闭包在 VM 线程上同步执行：创建 awaitable 并自行调度真实工作。
+                let mut cx = HostContext::new(vm);
+                let awaitable = callable.call(&mut cx, args)?;
+                Ok(Value::HostAwaitable(awaitable))
             }
         }
     }

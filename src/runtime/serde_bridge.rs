@@ -668,9 +668,9 @@ impl<'de, 'v> Deserializer<'de> for ValueDeserializer<'v> {
             Value::Float(v) => visitor.visit_f64(*v),
             Value::Char(v) => visitor.visit_char(*v),
             Value::String(v) => visitor.visit_str(v.as_ref()),
-            Value::Promise(id) => Err(RuntimeError::internal(format!(
-                "a promise ({id}) cannot be deserialized"
-            ))),
+            Value::HostAwaitable(_) => Err(RuntimeError::internal(
+                "an awaitable cannot be deserialized",
+            )),
             Value::Object(gc) => {
                 let obj = gc.borrow();
                 match &*obj {
@@ -1045,9 +1045,9 @@ impl Serialize for Value {
             Value::Float(f) => serializer.serialize_f64(*f),
             Value::Char(c) => serializer.serialize_char(*c),
             Value::String(s) => serializer.serialize_str(s.as_ref()),
-            Value::Promise(id) => Err(ser::Error::custom(format!(
-                "a promise ({id}) cannot be serialized"
-            ))),
+            Value::HostAwaitable(_) => {
+                Err(ser::Error::custom("an awaitable cannot be serialized"))
+            }
             Value::Object(gc) => {
                 let _guard = enter(*gc).map_err(ser::Error::custom)?;
                 let obj = gc.borrow();

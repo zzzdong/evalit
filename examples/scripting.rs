@@ -15,5 +15,5 @@ async fn main() {
     let result = vm.run_async().await.unwrap().unwrap();
 
     println!("Result: {:?}", result);
-    assert_eq!(result, evalit::Value::from(84i64));
+    assert_eq!(result, 84i64);
 }

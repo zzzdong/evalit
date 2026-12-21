@@ -56,7 +56,7 @@
 或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`（接受
 `Into<OwnedValue>` 的宿主数据，每个 VM 物化独立一份）、`define_function`/`with_function`
 注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，
-`define_async_function` 注册异步宿主函数，`remove_owned()` 取回注入的 owned 值。
+`define_async_host` 注册异步宿主函数（HostAwaitable + Resolver），`remove_owned()` 取回注入的 owned 值。
 `Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回 `Option<OwnedValue>`。
 
 README 的主示例已更新为 `Script::compile` + `run_blocking`，并导入 `Environment`；
@@ -130,7 +130,7 @@ regalloc/bytecode 约定。
 ### 运行时：单栈 + 显式帧
 
 `src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: Box<[Value]>`（值、实参、局部槽、
-寄存器备份都在其中，`Value` 为 `Copy` 枚举；**放堆上**，否则 VM 移动一次要在栈上拷 ~100KB）
+寄存器备份都在其中；`Value` 是 `Clone` 枚举（不是 `Copy`），数据栈**放堆上**，否则 VM 移动一次要在栈上拷 ~100KB）
 + `registers: [Value; 16]` + `frames: Vec<Frame>` + `rsp/rbp/pc`。独立的 `ctrl_stack` 与
 `PushC/PopC/MovC` 指令已删除，控制信息收进 `Frame { return_pc, base }`。
 
@@ -151,7 +151,8 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 - 分配显式接收 `&mut Heap`（`vm.heap.alloc()` 或 `vm.new_xxx()`）
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
 - `Trace` 精确根协议：`VMRoots` 枚举 `data_stack[0..rsp]` / `registers` / 全局对象 /
-  env / tasks / `Root` 守卫 / 挂起帧
+  函数缓存 / env 物化值 / `Root` 守卫；VM 只有单一 `State`，没有任务表或挂起帧
+  （`HostAwaitable` 不是 GC 对象，不参与 Trace）
 
 ### 零名字分派与验证器
 
@@ -172,33 +173,44 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 `examples/verify.rs`。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、边实参缺失时明确报错。
 **改动 codegen / SSA 时要保证验证器不报新的错**。
 
-### 异步模型（无 feature 分叉）
+### 异步模型（HostAwaitable + Resolver，无 feature 分叉）
 
-**没有 `async` cargo feature**：过去它会让 `VM::run` 在两种配置下签名不同（一边 `fn`、
-一边 `async fn`），是使用者踩的坑。现在两个入口**始终都在**：
+**没有 `async` cargo feature**，也没有语言层 Promise、脚本 `spawn`、`TaskTable` 或内部任务调度器；
+一个 VM 同一时刻只有一个活动 `State`（需要并行脚本时由 host 创建多个 VM/Session）。
 
-- `VM::run(&mut self)` —— **同步**执行；脚本 `await` 未就绪的 promise 会直接报错。
-- `VM::run_async(&mut self)` —— **异步**执行；`await` 未就绪的 promise 时**挂起**，把控制权
-  交还调度器（tokio 等）。返回的 future 是 `Send` + `'static` 的。
-
-两者共用核心循环 `run_core`（`async fn`）；同步入口用一次性 waker 驱动它一次，返回
-`Pending` 说明脚本在等未就绪的 promise。
-
-**promise 的表示是 `Value::Promise(TaskId)`**，任务表（`runtime::vm::task`）由 VM **独占、
-不参与 GC**：`Pin<Box<dyn Future>>` 是自引用结构，放进 GC 堆的 `RefCell` 里既无法安全轮询
-（借用冲突），也会被槽位复用破坏 pin 稳定性。已完成任务里存放的 `Value` 由根集合追踪。
-
-**宿主异步函数**用 `Environment::define_async_function` 注册：调用它会启动 future 并立刻
-返回 promise 句柄。future 若捕获了 `Value`，必须用 `VM::root(&value)` 钉住——脚本在
-`await` 之前还会继续执行，GC 也照常运行。
-
-**栈占用是硬约束**：tokio 工作线程默认只有 2MB 栈。`State.data_stack` 必须是
-`Box<[Value]>`（堆上），**不能**内联回 `State`——否则每移动一次 VM 都要在栈上拷 ~100KB，
-网关示例会直接栈溢出。`tests/system/stack_usage.rs` 把 128KB 预算钉死，CI 里也跑。
-
-**`VM` 必须保持 `Send`**（`Gc<T>` 实现 `Send` 但**不**实现 `Sync`——`RefCell` 无线程同步；
-字符串用 `Arc<str>` 而非 `Rc<str>`，迭代器必须 `+ Send`）。网关场景要求脚本 future 能交给
-`tokio::spawn`。
+- **脚本 `await` 只接受 host 提供的 opaque `HostAwaitable`**（`Value::HostAwaitable`，内部是
+  `Arc<Mutex<..>>` 状态机；不是 GC 对象、不参与 Trace）。`await` 普通值 / 已消费 awaitable /
+  被取消 awaitable 分别返回 `InvalidAwaitable` / `AwaitableConsumed` / `AwaitableCancelled`。
+- **host 异步函数**用 `Environment::define_async_host` / `with_async_host` 注册：闭包在 VM
+  线程上收到 `&mut HostContext` 与 owned 实参（`HostArg`：标量 / `String` / `Vec` / map /
+  `OwnedValue`；不接收裸 `Value`，避免把 `Gc` 带进 host future）。闭包通过
+  `HostContext::create_awaitable()` 拿到 `(HostAwaitable, Resolver)`，把 awaitable 返回给脚本，
+  把 `Resolver` 带到自己的 executor / 线程；完成后 `resolve(OwnedValue)` /
+  `reject(RuntimeError)` / `cancel()`，未解析即 drop 等价于取消（会唤醒等待者）。
+  `Resolver` 非 `Clone`（one-shot）；状态与 waker 在同一把锁下检查 / 登记 / 转换，wake 在锁外。
+  `HostAwaitable` 不持有 VM 指针，VM 销毁后 Resolver 仍可安全写终态；host future 只处理 owned
+  数据，**不再需要 `vm.root`**。
+- **执行入口**：
+  - `VM::poll_run(&mut self, cx, PollBudget)` —— 宿主调度入口；每次最多执行 `budget.steps`
+    条脚本指令，预算耗尽 `cx.waker().wake_by_ref()` 后返回 `Pending`；等待未完成 awaitable 时
+    登记 `cx.waker()` 并返回 `Pending`（不 self-wake）；完成后返回 `Ready(Ok(Option<OwnedValue>))`，
+    之后再次 poll 报错。
+  - `VM::run_async()` / `Script::run()` / `Interpreter::eval_async` —— `poll_run` 的 `Future`
+    包装，返回 `Option<OwnedValue>`。
+  - `VM::run_blocking()` / `Script::run_blocking()` —— 同步循环，不 poll host future；遇到
+    pending awaitable 返回 `CannotSuspend` 错误（已 resolve 的 awaitable 正常物化）。
+  - `VM::run()` / `VM::call_value()` —— 低层同步接口，返回裸 `Value`（调用方必须保持 VM 存活）。
+- **native 回调**（`pcall`、数组 `map/filter/find/for_each/reduce` 等经 `call_value` 重入）仍走
+  Rust 递归；回调里 await 已就绪 awaitable 可以完成，await pending awaitable 返回
+  `CannotSuspend`（消息指明 native callback），不能在递归栈里挂起。彻底去掉 Rust 递归属于 P1-E。
+- **错误**：`InvalidAwaitable { got }`、`AwaitableConsumed`、`AwaitableCancelled`、
+  `CannotSuspend { message }`；host `reject` 原样携带 owned `RuntimeError`（不含 `Gc`）。
+- **栈占用是硬约束**：tokio 工作线程默认 2MB 栈。`State.data_stack` 必须是 `Box<[Value]>`（堆上），
+  **不能**内联回 `State`——否则移动一次 VM 就要在栈上拷 ~100KB。`tests/system/stack_usage.rs`
+  把 128KB 预算钉死；native 回调递归另有 `MAX_NATIVE_CALL_DEPTH = 128` 上限。
+- **`VM` 必须保持 `Send`**（`Gc<T>` 实现 `Send` 但**不**实现 `Sync`；字符串用 `Arc<str>`；
+  迭代器必须 `+ Send`；`HostAwaitable`/`Resolver` 是 `Arc<Mutex<..>>`，`Resolver` 可跨线程移动）。
+  网关场景要求脚本 future 能交给 `tokio::spawn`。
 
 ### Rust 集成与标准库
 
@@ -219,8 +231,8 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 - 方法名在**编译期**校验：环境登记了宿主提供的方法名；运行期按**接收者**的方法表分派。
   字节码里方法键非负是内建方法 id（零名字分派），负数是宿主方法。
 - 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM 构造时才诞生：
-  需要堆分配的值必须**延迟物化**（`Environment::insert_host` / `insert_host_object` →
-  `VM::materialize_deferred`）。
+  owned 数据与延迟值（`insert_host` / `insert_host_object` / `insert_serde`）都在 VM 首次
+  执行前由 `VM::ensure_prepared` 物化。
 - **跨 VM 边界的返回值**：`Value` / `Gc` 只在 VM 内部有效。安全入口
   （`Interpreter::eval`、`Script::run_blocking`/`run`）在 VM 销毁前把结果快照成
   `OwnedValue`（深拷贝、无 `Gc`）；需要 Rust 类型时用 `run_blocking_as::<T>` /

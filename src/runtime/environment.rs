@@ -261,40 +261,49 @@ impl Environment {
         );
     }
 
-    /// 注册一个**异步**宿主函数。
+    /// 注册一个**异步**宿主函数（host 调度 + Resolver 模式）。
     ///
-    /// 调用它会启动一个 future 并立刻返回 promise 句柄；脚本 `await` 这个句柄时
-    /// 引擎会挂起，等 future 就绪再继续执行。
+    /// 调用它会在 VM 线程上执行闭包，闭包通过 [`crate::HostContext::create_awaitable`]
+    /// 创建 `(HostAwaitable, Resolver)`：把 awaitable 返回给脚本，把 `Resolver`
+    /// 交给自己的 executor / 线程 / 任务；完成后 `resolve` / `reject` / `cancel`，
+    /// 或在未解析时 drop（等价于取消）。引擎不拥有 future、不做调度。
+    ///
+    /// 闭包形如 `|cx: &mut HostContext, arg0: T0, ...| -> Result<HostAwaitable, RuntimeError>`
+    /// （也允许直接返回 `HostAwaitable`）；实参类型实现 `HostArg`，只接收 owned
+    /// 数据（标量 / `String` / `Vec` / map / `OwnedValue` 等），不会把 `Gc` 带进
+    /// host future。
     ///
     /// ```ignore
-    /// env.with_async_function("http_get", |vm: &mut VM, url: String| async move {
-    ///     let body = fetch(&url).await?;
-    ///     Ok(Value::from(body))
+    /// env.define_async_host("sleep_ms", |cx: &mut HostContext, ms: i64| {
+    ///     let (awaitable, resolver) = cx.create_awaitable();
+    ///     tokio::spawn(async move {
+    ///         tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    ///         resolver.resolve("slept");
+    ///     });
+    ///     Ok(awaitable)
     /// });
     /// ```
-    ///
-    /// future 会被挂进 VM 的任务表，因此必须 `'static`、不能借用 VM；若它捕获了
-    /// `Value`，要用 `vm.root(&value)` 钉住（见 `runtime::vm::root`）。
-    pub fn define_async_function<Args: 'static>(
+    pub fn define_async_host<Args: 'static>(
         &mut self,
         name: impl ToString,
-        callable: impl super::AsyncCallable<Args> + Send + Sync + 'static,
+        callable: impl super::AsyncHostCallable<Args> + Send + Sync + 'static,
     ) {
         let name_str = name.to_string();
-        let boxed: Arc<dyn super::AsyncFunction> = Arc::new(callable.into_async_function());
+        let boxed: Arc<dyn super::AsyncHostFunction> =
+            Arc::new(callable.into_async_host_function());
         self.symbols.insert(
             name_str.clone(),
             EnvVariable::Function(NativeFunctionObject::async_host(&name_str, boxed)),
         );
     }
 
-    /// [`Environment::define_async_function`] 的链式版本。
-    pub fn with_async_function<Args: 'static>(
+    /// [`Environment::define_async_host`] 的链式版本。
+    pub fn with_async_host<Args: 'static>(
         mut self,
         name: impl ToString,
-        callable: impl super::AsyncCallable<Args> + Send + Sync + 'static,
+        callable: impl super::AsyncHostCallable<Args> + Send + Sync + 'static,
     ) -> Self {
-        self.define_async_function(name, callable);
+        self.define_async_host(name, callable);
         self
     }
 

@@ -27,7 +27,6 @@ pub fn install_builtins(env: &mut Environment) {
     env.define_builtin_function("error", &SPEC_ERROR);
     env.define_builtin_function("pcall", &SPEC_PCALL);
     env.define_builtin_function("pairs", &SPEC_PAIRS);
-    env.define_builtin_function("spawn", &SPEC_SPAWN);
     env.define_builtin_function("print", &SPEC_PRINT);
     env.define_builtin_function("println", &SPEC_PRINTLN);
     env.define_builtin_function("format", &SPEC_FORMAT);
@@ -65,7 +64,6 @@ static SPEC_ASSERT: NativeSpec = NativeSpec::function("assert", call_assert as N
 static SPEC_ERROR: NativeSpec = NativeSpec::function("error", call_error as NativeCall, 0);
 static SPEC_PCALL: NativeSpec = NativeSpec::function("pcall", call_pcall as NativeCall, 0);
 static SPEC_PAIRS: NativeSpec = NativeSpec::function("pairs", call_pairs as NativeCall, 1);
-static SPEC_SPAWN: NativeSpec = NativeSpec::function("spawn", call_spawn as NativeCall, 0);
 static SPEC_PRINT: NativeSpec = NativeSpec::function("print", call_print as NativeCall, 0);
 static SPEC_PRINTLN: NativeSpec = NativeSpec::function("println", call_println as NativeCall, 0);
 static SPEC_FORMAT: NativeSpec = NativeSpec::function("format", call_format as NativeCall, 1);
@@ -127,7 +125,7 @@ fn call_tostring(
         Value::Bool(b) => Arc::from(b.to_string()),
         Value::Int(i) => Arc::from(i.to_string()),
         Value::Float(f) => Arc::from(f.to_string()),
-        Value::Promise(id) => Arc::from(id.to_string()),
+        Value::HostAwaitable(_) => Arc::from("<awaitable>"),
         Value::Object(gc) => {
             let obj = gc.borrow();
             match &*obj {
@@ -243,18 +241,6 @@ fn call_pcall(
     Ok(vm.new_array(result))
 }
 
-fn call_spawn(
-    vm: &mut VM,
-    _receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let Some(callable) = args.first().cloned() else {
-        return Err(RuntimeError::invalid_argument_count(1, 0));
-    };
-    vm.spawn_script_call(callable, &args[1..])
-}
-
 fn call_pairs(
     vm: &mut VM,
     _receiver: Value,
@@ -313,7 +299,7 @@ fn write_value_text(value: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Object(gc) => format!("{}", gc.borrow()),
-        Value::Promise(id) => format!("<{id}>"),
+        Value::HostAwaitable(_) => "<awaitable>".to_string(),
     }
 }
 
@@ -705,7 +691,7 @@ fn call_to_string(
                 other => Ok(Value::String(Arc::from(format!("{other}")))),
             }
         }
-        Value::Promise(id) => Ok(Value::String(Arc::from(id.to_string()))),
+        Value::HostAwaitable(_) => Ok(Value::String(Arc::from("<awaitable>"))),
     }
 }
 
@@ -793,7 +779,7 @@ pub fn value_type_name(value: &Value) -> &'static str {
         Value::Float(_) => "float",
         Value::Char(_) => "char",
         Value::String(_) => "string",
-        Value::Promise(_) => "promise",
+        Value::HostAwaitable(_) => "awaitable",
         Value::Object(gc) => match &*gc.borrow() {
             Object::Array(_) => "array",
             Object::Map(_) => "map",
