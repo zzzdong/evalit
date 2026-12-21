@@ -25,7 +25,9 @@
   分析见 `docs/AOT-CRANELIFT-DRAFT.md`。不要把 MIR 降到字节码 regalloc 约定。
 - **异常语义**：`try/catch/finally/throw` 仍是保留字，没有语法 / AST / lowering / VM 实现。
   调研结论（Exception Region 静态区域表）已存档，等待用户改口。
-- **`?` 表达式 / enum 声明**：语义层 `ErrKind::Unsupported` 明确拒绝，避免落到 `unimplemented!`。
+- **`?` 表达式**：语法可解析，但语义层 `ErrKind::Unsupported` 明确拒绝；lowering / MIR /
+  字节码 / VM 均未实现，避免落到 `unimplemented!`。enum 声明已实现，见 `AGENTS.md` 与
+  `tests/feature/match_and_enums.rs`。
 
 ### 按需语义模块（Phase 4 遗留）
 

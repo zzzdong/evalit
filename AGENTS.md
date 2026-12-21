@@ -230,8 +230,11 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 ### 错误边界与未实现特性
 
 `Error` 只有 `Compile(CompileError)` 与 `Runtime(RuntimeError)` 两层；编译期错误由 `ErrorKind`
-分类，语义层 `ErrKind::Unsupported` 明确拒绝 `?` 表达式和 enum 声明（避免落到
-`unimplemented!`），VM 未支持 opcode 返回 `RuntimeError::internal`。`try/catch/finally/throw`
+分类，语义层 `ErrKind::Unsupported` 明确拒绝 `?` 表达式（语法可解析，但 lowering / MIR /
+字节码 / VM 均未实现，避免落到 `unimplemented!`），VM 未支持 opcode 返回
+`RuntimeError::internal`。enum 声明已实现：单元 / 元组 / 具名字段变体、`match` 穷尽性、
+`MakeEnum` / `TypeTag` / `EnumField` opcode 与 `EnumObject`，测试见
+`tests/feature/match_and_enums.rs`。`try/catch/finally/throw`
 在 grammar 里只是保留字，**没有语法、AST、lowering 或 VM 实现**。异常处理方案调研结论
 （推荐 Exception Region 静态区域表、不搬 biujs 的 `seh_stack`）已存档，用户明确「暂时不开工」；
 AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注释里的 `eh_regions`
