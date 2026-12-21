@@ -292,3 +292,19 @@ impl VM {
 ---
 
 *基于 biujs `docs/GC-DESIGN.md` (c470886) 精简，evalit 语境下简化了 ephemeron/弱引用/分代等高级特性，后续按需扩展。*
+
+## P1-F 更新：活跃槽根扫描与可观测性
+
+- **活跃槽扫描**：`Frame` 记录函数入口 `AddC` 分配的 `stack_size`（主程序由 `State.main_stack_size`
+  记录）；`Module.live_slots[pc]` 给出该 pc 处活跃的局部槽（来自 `slot_ranges`，包含 def 点与
+  边复制约束；块出口 spill 的 pc 映射到终结符索引，避免分支前的 GC 安全点漏掉已写入槽位的
+  边值/块参数）。GC 扫描每个帧局部窗口内的活跃槽，并全量扫描窗口之外的实参、寄存器备份、
+  临时 push、host 同步调用保存的寄存器等；`registers`、帧闭包、全局对象、函数缓存、env
+  物化值与根守卫照常追踪。顶层 `Ret`/`Halt` 完成后清空 `registers`/`rsp`/`frames`，使返回值
+  与旧局部不再作为根。
+- **可观测 API**：`VM::gc_collect()`、`VM::gc_stats() -> GcStats`（`live_objects` / `live_bytes` /
+  `slot_bytes` / `next_collect_threshold` / `min_collect_threshold` / `collections` / `allocations` /
+  `roots`）；阈值通过 `VM::with_gc_threshold` / `Limits::with_gc_threshold` /
+  `Script::with_gc_threshold` 配置；`VM::root_named` / `VM::root_names` / `Root::name` 支持命名根守卫。
+- 测试：`tests/system/gc_observability.rs`（统计/显式回收、阈值触发、死亡槽不保活、命名根、
+  跨线程 drop 根）；既有 `gc_roots`、`guardrails`、`stack_usage` 继续全绿。

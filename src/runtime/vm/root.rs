@@ -24,8 +24,15 @@ use crate::runtime::Object;
 use crate::runtime::Value;
 use crate::runtime::gc::Gc;
 
+/// 根栈中的一项：被钉住的对象与可选的可读名字（用于诊断/观测）。
+#[derive(Debug, Clone)]
+pub struct RootEntry {
+    pub gc: Gc<Object>,
+    pub name: Option<String>,
+}
+
 /// VM 的根栈：GC 期间要保活的对象。
-pub type RootStack = Arc<Mutex<Vec<Gc<Object>>>>;
+pub type RootStack = Arc<Mutex<Vec<RootEntry>>>;
 
 /// 新建一个根栈。
 pub fn new_root_stack() -> RootStack {
@@ -37,24 +44,46 @@ pub fn new_root_stack() -> RootStack {
 pub struct Root {
     gc: Gc<Object>,
     stack: RootStack,
+    name: Option<String>,
 }
 
 impl Root {
     /// 把一个值钉成根。非对象值（数字、字符串等）不需要根，返回 `None`。
     pub fn new(value: &Value, stack: RootStack) -> Option<Self> {
+        Self::new_inner(value, stack, None)
+    }
+
+    /// 带名字的根守卫（诊断/GC 观测用，例如 `"host-future-arg"`）。
+    pub fn named(value: &Value, stack: RootStack, name: impl Into<String>) -> Option<Self> {
+        Self::new_inner(value, stack, Some(name.into()))
+    }
+
+    fn new_inner(value: &Value, stack: RootStack, name: Option<String>) -> Option<Self> {
         let Value::Object(gc) = value else {
             return None;
         };
         {
             let mut guard = lock(&stack);
-            guard.push(*gc);
+            guard.push(RootEntry {
+                gc: *gc,
+                name: name.clone(),
+            });
         }
-        Some(Root { gc: *gc, stack })
+        Some(Root {
+            gc: *gc,
+            stack,
+            name,
+        })
     }
 
     /// 被钉住的值。
     pub fn value(&self) -> Value {
         Value::Object(self.gc)
+    }
+
+    /// 根守卫的名字（未命名时为 `None`）。
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 }
 
@@ -62,7 +91,10 @@ impl Drop for Root {
     fn drop(&mut self) {
         let mut guard = lock(&self.stack);
         // 按值移除：守卫可能不按后进先出的顺序 drop（例如被 future 捕获）。
-        if let Some(pos) = guard.iter().position(|gc| Gc::ptr_eq(gc, &self.gc)) {
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| Gc::ptr_eq(&entry.gc, &self.gc))
+        {
             guard.remove(pos);
         }
     }
@@ -70,7 +102,7 @@ impl Drop for Root {
 
 /// 锁住根栈。锁中毒时取回内部值（毒化意味着某次 panic 穿过了一次 GC，
 /// 根集合仍然是可用的数据，取回比直接 panic 更安全）。
-fn lock(stack: &RootStack) -> std::sync::MutexGuard<'_, Vec<Gc<Object>>> {
+fn lock(stack: &RootStack) -> std::sync::MutexGuard<'_, Vec<RootEntry>> {
     stack
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

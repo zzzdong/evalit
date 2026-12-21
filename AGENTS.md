@@ -85,7 +85,7 @@ Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 S
 `aot.rs`（Cranelift 预留接口与能力校验）。
 
 `Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab`
-记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
+记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数、`live_slots` 记录 pc→活跃局部槽（GC 扫描用）（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
 这个「先主后函数」布局是 `compile_inner` 与 `Module::Display` 共同约定的，也是字节码 golden
 快照的比对基础：`tests/regression/bytecode_golden.rs` 只 dump constants / symtab /
 instructions，调试文本不进快照。
@@ -173,7 +173,17 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   函数缓存 / env 物化值 / `Root` 守卫；VM 只有单一 `State`，没有任务表或挂起帧
   （`HostAwaitable` 不是 GC 对象，不参与 Trace）
 - 迭代器快照（`for x in arr { arr.clear(); ... }`）由 `Enumerator` 自身 Trace；数组高阶
-  回调把快照元素与回调对象钉成 `Root` 直到方法返回（`root_callback_operands`）
+  回调把快照元素与回调对象钉成命名 `Root`（`callback-predicate` / `callback-element`）直到方法返回
+- 根扫描精确到**活跃槽**：每个 `Frame` 记录入口 `AddC rsp += n` 的 `stack_size`（主程序用
+  `State.main_stack_size`），`Module.live_slots[pc]`（来自 `slot_ranges`：活跃区间 + def 点 +
+  边复制约束，且块出口 spill 的 pc 也映射到终结符索引）标出该帧 pc 处需要保活的局部槽；GC
+  只扫描各帧局部窗口内的活跃槽 + 窗口之外的实参/寄存器备份/临时 push 区域 + `registers` +
+  帧闭包 + 全局/函数缓存/env/根守卫。顶层 `Ret`/`Halt` 完成后清空 `registers`/`rsp`/`frames`，
+  避免返回值/旧局部继续当根。死亡局部槽不再长期保活大对象（`tests/system/gc_observability.rs`）
+- **可观测与配置**：`VM::gc_collect()` 显式回收、`VM::gc_stats() -> GcStats`（live_objects /
+  live_bytes / slot_bytes / 阈值 / collections / allocations / roots）、`VM::with_gc_threshold` /
+  `Limits::with_gc_threshold` / `Script::with_gc_threshold` 配置触发阈值；根守卫可命名
+  （`VM::root_named` / `Root::name` / `VM::root_names`）
 - `HostObject` 的字段 getter/setter 与方法实参/返回值都是 `OwnedValue`，宿主数据里不出现
   属于 VM 的 `Gc`；VM 在 `PropGet` / `PropSet` / 宿主方法边界做快照与物化
 
@@ -331,7 +341,7 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 |---|---|---|---|
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在，秒级 |
 | 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 |
-| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `host_driven` / `sandbox` / `stack_usage` |
+| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `sandbox` / `stack_usage` |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier` |
 | 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |

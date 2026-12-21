@@ -143,6 +143,11 @@ impl Script {
     }
 
     /// 每条指令边界都尝试 GC（调试 / 回归用）。
+    pub fn with_gc_threshold(mut self, bytes: usize) -> Self {
+        self.limits.gc_threshold_bytes = Some(bytes);
+        self
+    }
+
     pub fn with_gc_stress(mut self, enabled: bool) -> Self {
         self.limits.gc_stress = enabled;
         self

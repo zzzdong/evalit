@@ -1470,11 +1470,11 @@ fn call_concat(
 /// “接收者还活着”来保活——`for x in a { a.clear(); }` 与高阶方法同理会 UAF。
 fn root_callback_operands(vm: &VM, predicate: &Value, elements: &[Value]) -> Vec<Root> {
     let mut roots = Vec::new();
-    if let Some(root) = vm.root(predicate) {
+    if let Some(root) = vm.root_named("callback-predicate", predicate) {
         roots.push(root);
     }
     for element in elements {
-        if let Some(root) = vm.root(element) {
+        if let Some(root) = vm.root_named("callback-element", element) {
             roots.push(root);
         }
     }

@@ -81,7 +81,7 @@ pub use script::Script;
 pub use session::Session;
 
 pub use runtime::{
-    Environment, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,
+    Environment, GcStats, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,
     OwnedValue, PollBudget, Resolver, RuntimeError, RuntimeFrame, RuntimeTrace, VM, Value,
 };
 pub use runtime::{FromValue, HostObject, ToValue};

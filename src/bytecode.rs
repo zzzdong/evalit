@@ -57,6 +57,8 @@ pub struct Module {
     pub line_starts: Vec<usize>,
     /// pc → 源码区间映射（按指令起点记录，查询时取 `<= pc` 的最近一条）。
     pub span_map: BTreeMap<usize, SourceSpan>,
+    /// pc → 该指令处活跃的局部栈槽；GC 按此扫描帧内局部槽，死亡槽位不再保活对象。
+    pub live_slots: BTreeMap<usize, Vec<usize>>,
 }
 
 impl Module {
@@ -85,6 +87,7 @@ impl Module {
             source: None,
             line_starts: Vec::new(),
             span_map: BTreeMap::new(),
+            live_slots: BTreeMap::new(),
         }
     }
 

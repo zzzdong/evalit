@@ -70,6 +70,27 @@ impl Default for PollBudget {
 
 /// 显式执行预算：VM 不再隐式读取 `EVALIT_*` 环境变量，护栏必须由调用方
 /// 通过 `VM::with_limits` / `Script::with_limits` 或各 `with_*` 构建器配置。
+/// 公开的 GC 观测快照（`VM::gc_stats`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcStats {
+    /// 当前存活对象数（堆槽位）。
+    pub live_objects: usize,
+    /// 从 VM 根可达对象的近似内存占用（字节，与内存护栏同一套计费）。
+    pub live_bytes: usize,
+    /// 存活对象槽位字节数（`live_objects * size_of::<Object>()`）。
+    pub slot_bytes: usize,
+    /// 下次触发 GC 的阈值。
+    pub next_collect_threshold: usize,
+    /// GC 阈值下限。
+    pub min_collect_threshold: usize,
+    /// 累计 GC 次数。
+    pub collections: u64,
+    /// 累计分配次数。
+    pub allocations: u64,
+    /// 当前根守卫数量（`VM::root` / `VM::root_named`）。
+    pub roots: usize,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
     /// 最大执行步数（粗粒度检查：每 `GUARD_CHECK_INTERVAL` 步检查一次）。
@@ -78,6 +99,8 @@ pub struct Limits {
     pub timeout: Option<std::time::Duration>,
     /// 可达对象的近似内存上限（字节）。
     pub memory_limit_bytes: Option<usize>,
+    /// GC 触发阈值（字节）；只影响回收时机，不限制活对象上限。
+    pub gc_threshold_bytes: Option<usize>,
     /// 每条指令边界都尝试 GC（debug / 回归用）。
     pub gc_stress: bool,
 }
@@ -99,6 +122,11 @@ impl Limits {
 
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_gc_threshold(mut self, bytes: usize) -> Self {
+        self.gc_threshold_bytes = Some(bytes);
         self
     }
 
@@ -214,6 +242,11 @@ impl VM {
 
     /// 显式开启 / 关闭 GC stress（每条指令边界都尝试回收），供测试确定性地
     /// 暴露 rooting 缺陷。
+    pub fn with_gc_threshold(mut self, bytes: usize) -> Self {
+        self.heap.set_gc_threshold(bytes);
+        self
+    }
+
     pub fn with_gc_stress(mut self, enabled: bool) -> Self {
         self.gc_stress = enabled;
         self
@@ -228,6 +261,9 @@ impl VM {
         if let Some(bytes) = limits.memory_limit_bytes {
             self.memory_limit_bytes = Some(bytes);
             self.heap.set_min_collect_threshold(bytes);
+        }
+        if let Some(bytes) = limits.gc_threshold_bytes {
+            self.heap.set_gc_threshold(bytes);
         }
         self.gc_stress = limits.gc_stress;
         self
@@ -333,7 +369,7 @@ impl VM {
             }
 
             if self.gc_stress || self.heap.should_collect() {
-                self.gc_collect();
+                self.gc_collect_inner();
             }
 
             if let Err(err) = self.tick_guard() {
@@ -353,6 +389,7 @@ impl VM {
             match opcode {
                 Opcode::Halt => {
                     self.completed = true;
+                    self.state.clear_after_completion();
                     return Poll::Ready(Ok(Some(Value::Null)));
                 }
                 Opcode::Ret => {
@@ -366,6 +403,7 @@ impl VM {
                     let closed = self.state.close_frame();
                     if !closed {
                         self.completed = true;
+                        self.state.clear_after_completion();
                         return Poll::Ready(Ok(Some(ret)));
                     }
                 }
@@ -576,7 +614,7 @@ impl VM {
     fn run_sync_until_depth(&mut self, base_depth: usize) -> Result<Value, RuntimeError> {
         loop {
             if self.gc_stress || self.heap.should_collect() {
-                self.gc_collect();
+                self.gc_collect_inner();
             }
             let inst_pc = self.state.pc;
             // 与主循环共享同一份 guard_steps / 阈值：pcall / 回调重入里的指令
@@ -706,6 +744,46 @@ impl VM {
         Root::new(value, Arc::clone(&self.roots))
     }
 
+    /// 带名字的根守卫（诊断/GC 观测；名字只用于展示，不参与 GC 逻辑）。
+    pub fn root_named(&self, name: impl Into<String>, value: &Value) -> Option<Root> {
+        Root::named(value, Arc::clone(&self.roots), name)
+    }
+
+    /// 当前根守卫的名字列表（未命名的为 `None`），用于诊断/测试。
+    pub fn root_names(&self) -> Vec<Option<String>> {
+        self.roots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// 显式执行一次完整 GC（标记-清除），并返回 GC 前/后可观测统计。
+    pub fn gc_collect(&mut self) {
+        self.gc_collect_inner();
+    }
+
+    /// 当前 GC 观测快照：堆对象数/阈值/累计次数/根守卫数，以及从 VM 根可达的
+    /// 近似 live bytes（与内存护栏使用同一套计费）。
+    pub fn gc_stats(&self) -> GcStats {
+        let heap = self.heap.stats();
+        GcStats {
+            live_objects: heap.live_objects,
+            live_bytes: self.heap_live_bytes(),
+            slot_bytes: heap.slot_bytes,
+            next_collect_threshold: heap.next_collect_threshold,
+            min_collect_threshold: heap.min_collect_threshold,
+            collections: heap.collections,
+            allocations: heap.allocations,
+            roots: self
+                .roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+        }
+    }
+
     /// 在堆上分配一个数组。
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
         let array = self
@@ -811,7 +889,7 @@ impl VM {
         owned.to_value(self)
     }
 
-    fn gc_collect(&mut self) {
+    fn gc_collect_inner(&mut self) {
         // VM 自身实现 Trace，作为根集合
         // 使用分离借用：heap 和其他字段分别借用
         let VM {
@@ -821,6 +899,7 @@ impl VM {
             function_cache,
             env,
             roots,
+            program,
             ..
         } = self;
         let mut roots_guard = VMRoots {
@@ -829,6 +908,7 @@ impl VM {
             function_cache,
             env,
             roots,
+            program,
         };
         heap.collect(&mut roots_guard);
     }
@@ -888,9 +968,13 @@ impl VM {
         let mut worklist: Vec<Gc<Object>> = Vec::new();
         let mut visited: BTreeSet<Gc<Object>> = BTreeSet::new();
 
-        let end = self.state.rsp.min(STACK_MAX);
-        for value in &self.state.data_stack[..end] {
-            account_value(value, &mut bytes, &mut worklist, &mut visited);
+        for index in live_stack_indices(&self.state, &self.program) {
+            account_value(
+                &self.state.data_stack[index],
+                &mut bytes,
+                &mut worklist,
+                &mut visited,
+            );
         }
         for value in &self.state.registers {
             account_value(value, &mut bytes, &mut worklist, &mut visited);
@@ -923,9 +1007,10 @@ impl VM {
                 .roots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for gc in guard.iter() {
-                if visited.insert(*gc) {
-                    worklist.push(*gc);
+            for entry in guard.iter() {
+                let gc = entry.gc;
+                if visited.insert(gc) {
+                    worklist.push(gc);
                 }
             }
         }
@@ -1121,7 +1206,14 @@ impl VM {
                     if next < 0 || next as usize > STACK_MAX {
                         return Err(RuntimeError::StackOverflow);
                     }
+                    let frame_size = next as usize - self.state.rsp();
                     *self.state.rsp_mut() = next as usize;
+                    // 函数入口 AddC 分配局部槽：记录帧窗口大小，GC 按活跃槽扫描。
+                    if let Some(frame) = self.state.frames.last_mut() {
+                        frame.stack_size = frame_size;
+                    } else {
+                        self.state.main_stack_size = frame_size;
+                    }
                 }
                 _ => {
                     return Err(RuntimeError::internal(format!(
@@ -1951,6 +2043,73 @@ impl VM {
     }
 }
 
+/// 计算当前状态下需要作为 GC 根扫描的数据栈下标。
+///
+/// 每个帧（含主程序）有局部窗口 `[base, base + stack_size)`：只扫描该帧当前/
+/// 挂起 pc 处活跃的槽位；窗口之外（调用实参、寄存器备份、临时 push、host 同步
+/// 调用保存的寄存器等）全部扫描。这样死亡局部槽不会长期保活大对象，同时
+/// 跨帧实参/备份/挂起值仍是精确根。
+fn live_stack_indices(state: &State, program: &Module) -> Vec<usize> {
+    let end = state.rsp.min(STACK_MAX);
+    if end == 0 {
+        return Vec::new();
+    }
+    let frames = &state.frames;
+    let main_pc = match frames.first() {
+        Some(first) => first.return_pc.saturating_sub(1),
+        None => state.pc,
+    };
+    let main_end = state.main_stack_size.min(end);
+
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    if main_end > 0 {
+        windows.push((0, main_end));
+        if let Some(slots) = program.live_slots.get(&main_pc) {
+            for &slot in slots {
+                if slot < main_end {
+                    active.insert(slot);
+                }
+            }
+        }
+    }
+    for (index, frame) in frames.iter().enumerate() {
+        let frame_pc = if index + 1 == frames.len() {
+            state.pc
+        } else {
+            frames[index + 1].return_pc.saturating_sub(1)
+        };
+        let start = frame.base.min(end);
+        let window_end = (frame.base + frame.stack_size).min(end);
+        if window_end <= start {
+            continue;
+        }
+        windows.push((start, window_end));
+        if let Some(slots) = program.live_slots.get(&frame_pc) {
+            for &slot in slots {
+                let idx = start + slot;
+                if idx < window_end {
+                    active.insert(idx);
+                }
+            }
+        }
+    }
+
+    let mut indices: Vec<usize> = active.into_iter().collect();
+    for idx in 0..end {
+        if windows
+            .iter()
+            .any(|&(start, end)| idx >= start && idx < end)
+        {
+            continue;
+        }
+        indices.push(idx);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
 /// VM 根集合，用于 GC 追踪。
 struct VMRoots<'a> {
     state: &'a mut State,
@@ -1958,11 +2117,12 @@ struct VMRoots<'a> {
     function_cache: &'a BTreeMap<FunctionId, Gc<Object>>,
     env: &'a Environment,
     roots: &'a RootStack,
+    program: &'a Module,
 }
 
 impl Trace for VMRoots<'_> {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
-        self.state.trace_into(worklist);
+        self.state.trace_into(self.program, worklist);
         // 全局对象
         self.global_object.trace(worklist);
         for gc in self.function_cache.values() {
@@ -1982,8 +2142,8 @@ impl Trace for VMRoots<'_> {
                 .roots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for gc in guard.iter() {
-                gc.trace(worklist);
+            for entry in guard.iter() {
+                entry.gc.trace(worklist);
             }
         }
     }
@@ -1998,6 +2158,8 @@ struct Frame {
     /// 当前帧绑定的闭包对象（普通函数调用为 None）。
     /// 捕获值由 FunctionObject::closure 持有并参与 GC trace。
     closure: Option<Gc<Object>>,
+    /// 帧入口 `AddC rsp += n` 分配的局部槽数量；GC 只扫描该窗口内的活跃槽。
+    stack_size: usize,
 }
 
 /// State
@@ -2014,6 +2176,8 @@ pub struct State {
     /// 16 个通用寄存器（R0..R15）；Rsp/Rbp 是栈寻址伪寄存器，不在寄存器文件里。
     pub registers: [Value; 16],
     frames: Vec<Frame>,
+    /// 主程序入口 `AddC rsp += n` 分配的局部槽数量（主程序没有 Frame）。
+    main_stack_size: usize,
     pub rsp: usize,
     pub rbp: usize,
     pub pc: usize,
@@ -2033,17 +2197,20 @@ impl State {
             data_stack: vec![Value::Null; STACK_MAX].into_boxed_slice(),
             registers: std::array::from_fn(|_| Value::Null),
             frames: Vec::new(),
+            main_stack_size: 0,
             rsp: 0,
             rbp: 0,
             pc: 0,
         }
     }
 
-    /// 把执行上下文中的 GC 根（数据栈/寄存器/闭包帧）加入 worklist。
-    pub(crate) fn trace_into(&self, worklist: &mut Vec<Gc<Object>>) {
-        let end = self.rsp.min(STACK_MAX);
-        for value in &self.data_stack[..end] {
-            if let Value::Object(gc) = value {
+    /// 把执行上下文中的 GC 根（活跃/临时数据栈槽、寄存器、闭包帧）加入 worklist。
+    ///
+    /// 帧内局部窗口只扫描该 pc 活跃的槽位（`Module::live_slots`），死槽位不再
+    /// 保活对象；局部窗口之外的实参、备份、临时 push 区域全量扫描。
+    pub(crate) fn trace_into(&self, program: &Module, worklist: &mut Vec<Gc<Object>>) {
+        for index in live_stack_indices(self, program) {
+            if let Value::Object(gc) = &self.data_stack[index] {
                 gc.trace(worklist);
             }
         }
@@ -2075,6 +2242,15 @@ impl State {
         &mut self.rsp
     }
 
+    /// 顶层脚本完成（Ret/Halt）后清理执行上下文：栈/寄存器里的旧值不再作为
+    /// GC 根长期保活对象（返回值已由调用方 clone 出去；后续 host 调用会重新保存/恢复）。
+    fn clear_after_completion(&mut self) {
+        self.registers = std::array::from_fn(|_| Value::Null);
+        self.frames.clear();
+        self.rsp = 0;
+        self.rbp = 0;
+    }
+
     /// 开帧：保存返回地址与帧基址，rbp 指向参数顶（= 当前 rsp）。
     /// 之后 callee 的 AddC 只推进 rsp，局部槽落在 `[rbp+slot]`。
     pub fn open_frame(&mut self, callee_pc: usize) -> Result<(), RuntimeError> {
@@ -2094,6 +2270,7 @@ impl State {
             return_pc: self.pc + 1,
             base: self.rsp,
             closure,
+            stack_size: 0,
         });
         self.rbp = self.rsp;
         self.jump(callee_pc);

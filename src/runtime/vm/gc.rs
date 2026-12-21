@@ -258,6 +258,25 @@ impl Chunk {
     }
 }
 
+/// 堆的原始统计（不含从 VM 根可达 payload 的近似计费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapStats {
+    /// 当前存活对象数（chunk 中 Live 槽位）。
+    pub live_objects: usize,
+    /// 已分配的槽位字节数（`live_objects * size_of::<Object>()`，GC 后更新）。
+    pub slot_bytes: usize,
+    /// 下次触发 GC 的阈值。
+    pub next_collect_threshold: usize,
+    /// 阈值下限。
+    pub min_collect_threshold: usize,
+    /// 累计 GC 次数。
+    pub collections: u64,
+    /// 累计分配次数。
+    pub allocations: u64,
+    /// 当前 chunk 数。
+    pub chunks: usize,
+}
+
 /// 堆：管理多个 Chunk，提供分配与标记清除。
 pub struct Heap {
     chunks: Vec<Chunk>,
@@ -267,6 +286,10 @@ pub struct Heap {
     /// GC 触发阈值的下限。默认 1MB；设置内存护栏时会调低，让垃圾对象
     /// 在触及上限前就被回收，避免「反复分配垃圾」绕过 live-bytes 检查。
     min_collect_threshold: usize,
+    /// 当前存活对象数（GC 后更新；分配后由 stats 重新统计 chunk）。
+    live_objects: usize,
+    collections: u64,
+    allocations: u64,
 }
 
 impl Default for Heap {
@@ -293,6 +316,9 @@ impl Heap {
             bytes_allocated: 0,
             next_gc_threshold: 1024 * 1024, // 1MB 初始阈值
             min_collect_threshold: 1024 * 1024,
+            live_objects: 0,
+            collections: 0,
+            allocations: 0,
         };
         heap.chunks.push(Chunk::new());
         heap
@@ -314,6 +340,8 @@ impl Heap {
             }
         };
         self.bytes_allocated += mem::size_of::<Object>();
+        self.live_objects += 1;
+        self.allocations += 1;
         Gc {
             ptr: Gc::<Object>::tag_pointer(ptr, generation),
             _marker: PhantomData,
@@ -372,6 +400,8 @@ impl Heap {
         }
 
         self.bytes_allocated = live_bytes;
+        self.live_objects = live_bytes / mem::size_of::<Object>();
+        self.collections += 1;
         // 动态调整下次触发阈值：2x 存活字节，最小 min_collect_threshold（默认 1MB）
         self.next_gc_threshold = (live_bytes * 2).max(self.min_collect_threshold);
     }
@@ -381,6 +411,32 @@ impl Heap {
         self.min_collect_threshold = bytes.max(4096);
         if self.next_gc_threshold < self.min_collect_threshold {
             self.next_gc_threshold = self.min_collect_threshold;
+        }
+    }
+
+    /// 显式配置 GC 触发阈值（`Limits::gc_threshold_bytes` / `VM::with_gc_threshold`）：
+    /// 同时设置下限并把下一次阈值立即调到该值（可低于默认的 1MB）。
+    pub fn set_gc_threshold(&mut self, bytes: usize) {
+        let threshold = bytes.max(4096);
+        self.min_collect_threshold = threshold;
+        self.next_gc_threshold = threshold;
+    }
+
+    /// 当前堆统计；存活对象数由 chunk 槽位实时统计，避免只依赖 GC 后的缓存。
+    pub fn stats(&self) -> HeapStats {
+        let live_objects = self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.slots.iter().filter(|slot| slot.is_live()).count())
+            .sum();
+        HeapStats {
+            live_objects,
+            slot_bytes: live_objects * mem::size_of::<Object>(),
+            next_collect_threshold: self.next_gc_threshold,
+            min_collect_threshold: self.min_collect_threshold,
+            collections: self.collections,
+            allocations: self.allocations,
+            chunks: self.chunks.len(),
         }
     }
 }

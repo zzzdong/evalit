@@ -599,6 +599,7 @@ mod tests {
             source: None,
             line_starts: Vec::new(),
             span_map: BTreeMap::new(),
+            live_slots: BTreeMap::new(),
         }
     }
 
@@ -619,6 +620,7 @@ mod tests {
             source: None,
             line_starts: Vec::new(),
             span_map: BTreeMap::new(),
+            live_slots: BTreeMap::new(),
         }
     }
 

@@ -23,11 +23,10 @@ pub use owned::OwnedValue;
 #[cfg(feature = "serde")]
 pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
 pub use value::Value;
-pub use vm::Limits;
-pub use vm::PollBudget;
 pub use vm::VM;
 pub use vm::gc;
 pub use vm::native::NativeFunctionObject;
+pub use vm::{GcStats, Limits, PollBudget};
 
 /// 运行时调用栈的一帧（最内层在前）。
 #[derive(Debug, Clone, PartialEq, Eq)]

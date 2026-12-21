@@ -428,6 +428,31 @@ impl RegAlloc {
         self.liveness.stack_size()
     }
 
+    /// 某个 MIR 索引处需要保活的局部栈槽（供 GC 按活跃槽扫描）。
+    ///
+    /// 使用 `slot_ranges`（活跃区间 + def 点 + 边复制约束）而不是寄存器着色的
+    /// `ranges`：终结符处目标块参数可能已被 `store_jump_args` 写入槽位（边约束
+    /// 已把该槽标为活跃），而 phi 参数本身要到目标块起点才进入 `ranges`；
+    /// 只按 `ranges` 扫描会在分支前的 GC 安全点漏掉这些边值。死 def 没有
+    /// `slot_ranges`，不会产生额外 GC 根。
+    pub fn live_stack_slots(&self, index: usize) -> Vec<usize> {
+        let mut slots: Vec<usize> = self
+            .liveness
+            .intervals
+            .values()
+            .filter(|interval| {
+                interval
+                    .slot_ranges
+                    .iter()
+                    .any(|range| range.start <= index && index <= range.end)
+            })
+            .filter_map(|interval| interval.stack)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
     /// 变量在当前函数中的稳定栈槽；未参与复用的死值使用 scratch 槽。
     pub fn stack_slot(&mut self, var: MirValueId) -> usize {
         self.liveness.ensure_stack(var)

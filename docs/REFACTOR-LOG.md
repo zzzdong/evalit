@@ -366,3 +366,14 @@
   - **Resolver 适配**：`tests/system/host_driven.rs` 7 条：小预算跨 poll + budget self-wake、`call_function` 成功/缺参/未知函数/带位置错误、`get_global`/`set_global` 后脚本读取新值、tokio 任务持有 `Resolver` 驱动的 `Session::run().await`、手动 waker + 后台线程 resolve（锁外 wake、不依赖 tokio）并验证挂起期间拒绝重入、`Resolver::cancel` 唤醒并返回带 trace 的 `AwaitableCancelled`、同步入口 `CannotSuspend` 带 trace。
   - 验证：`cargo test --all-targets --no-fail-fast`（lib 166 / correctness 36 / feature 147 / performance 24+2 ignored / regression 30 / smoke 13 / system 114）全绿；`cargo clippy --all-targets -- -D warnings`、`cargo fmt -- --check` 通过。
   - 偏差：`call_function` 只支持具名脚本函数（匿名闭包不能按名调用，宿主可通过返回/注入的可调用值走低层 `VM::call_value`）；「全局」指 `Environment` 变量而非脚本顶层 `let`（后者在编译期是局部符号）；`set_global` 仅对编译期已存在的名字有意义；`Session::run` 使用默认 `PollBudget` 循环（单次 poll 预算见 `Session::poll`）；`Session` 不暴露裸 `&mut VM`。
+
+- P1-F：GC 可观测、阈值配置、命名根守卫与按活跃槽扫描。
+  - **可观测/配置**：`Heap` 增加 `HeapStats`（live_objects / slot_bytes / 阈值 / collections / allocations / chunks），`Heap::set_gc_threshold`；`VM::gc_collect()` 公开，`VM::gc_stats() -> GcStats`（含 `live_bytes` 近似计费与根守卫数）；`Limits::gc_threshold_bytes` + `Limits::with_gc_threshold`、`VM::with_gc_threshold`、`Script::with_gc_threshold`；`GcStats` 从 `lib.rs` 导出。
+  - **命名根守卫**：`RootStack` 存 `RootEntry { gc, name }`；`Root::named` / `Root::name`、`VM::root_named` / `VM::root_names`；数组高阶回调的根改名为 `callback-predicate` / `callback-element`。
+  - **按活跃槽扫描**（P1-F 核心）：
+    - `Frame.stack_size` + `State.main_stack_size` 记录函数入口 `AddC rsp += n` 的局部窗口；`Module.live_slots: pc → Vec<slot>` 由 codegen 记录（`RegAlloc::live_stack_slots` 用 `slot_ranges`：活跃区间 + def 点 + 边复制约束；块出口 `spill_all_bound` 的 pc 也映射到终结符索引）。
+    - `live_stack_indices`：主程序/各帧按其当前或挂起 pc（下层帧取更高帧 `return_pc - 1`，主程序取首帧 `return_pc - 1`）查活跃槽；帧局部窗口之外（实参、寄存器备份、临时 push、`invoke_script_sync` 保存的寄存器、host 调用栈）全量扫描；`VMRoots::trace` 与 `heap_live_bytes` 共用这套索引，保持 GC 根与内存计费一致。
+    - 顶层 `Ret`/`Halt` 完成后清空 `registers`/`rsp`/`frames`，返回值/旧局部不再当根；修复了调试中发现的「块出口 spill 的 pc 未映射导致 GC 在分支前回收目标块参数/边值」问题（`gc_roots` 2 条 for-loop 用例暴露；把 poll 的 `start_pc` 提前到 `spill_all_bound` 之前）。
+  - 测试：新增 `tests/system/gc_observability.rs` 5 条（统计与显式回收、阈值触发、死亡槽不保活 3000 元素数组/长字符串、命名根可观测与保活、跨线程 drop 根）；既有 `gc_roots`/`guardrails`/`stack_usage`/全部组件通过。
+  - 验证：`cargo test --all-targets --no-fail-fast`（lib 166 / correctness 36 / feature 147 / performance 24+2 ignored / regression 30 / smoke 13 / system 119）；`cargo clippy --all-targets -- -D warnings` 通过。
+  - 偏差：活跃槽扫描按 `slot_ranges` 保守覆盖 def 点与边约束（可能短暂保活旧槽值，但不会漏根）；帧内活跃槽按**值**而非寄存器内容扫描（值在寄存器时其槽位内容可能陈旧，仅保守保留）；寄存器文件仍整组扫描（函数内可能短暂保留死值）；异常退出路径（非顶层完成）不清空 registers/frames；`HostAwaitable` 仍不是 GC 对象，生命周期边界由 `Resolver` 状态机与 Host 持有权保证（`host_driven`/`async_support` 的取消/跨线程 resolve/VM drop 测试覆盖）。
