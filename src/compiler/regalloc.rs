@@ -262,10 +262,9 @@ impl LiveIntervalAnalyzer {
                         out.extend(set.iter().copied());
                     }
                 }
-                for param in &block.params {
-                    out.remove(param);
-                }
-
+                // 块参数在块入口定义：只在计算 live_in 时从 `cur` 移除，
+                // 不能从 live_out 移除——块参数可以被后继块使用，仍属于本块
+                // 的 live-out（否则活跃区间/栈槽复用会与块内临时值重叠）。
                 let mut cur = out.clone();
                 // 终结符视为块内最后一条指令：只使用操作数，不定义值。
                 for used in mir_terminator_uses_vec(&block.terminator) {
@@ -667,7 +666,6 @@ impl RegAlloc {
 
     pub fn arrange(&mut self, function: &MirFunction, block_layout: &MirBlockLayout) {
         self.liveness = LiveIntervalAnalyzer::scan(function, block_layout);
-
         // 1. 按 live interval 复用栈槽（确定性 first-fit）。
         self.liveness.assign_stack_slots();
 
