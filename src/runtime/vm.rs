@@ -25,9 +25,9 @@ use std::{
 };
 
 use super::{
-    Enumerator, EnvVariable, Environment, Object, Range, RuntimeError, Value,
+    Enumerator, EnvVariable, Environment, Object, OwnedValue, Range, RuntimeError, Value,
     gc::{Gc, Heap, Trace},
-    object::{ArrayObject, MapObject},
+    object::{ArrayObject, EnumObject, MapObject, StructObject, TableObject, TupleObject},
 };
 use crate::bytecode::{
     Bytecode, Constant, FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register,
@@ -97,6 +97,8 @@ pub struct VM {
     spare_state: Option<State>,
     /// 当前 `call_value` 的 Rust 递归深度。
     native_call_depth: usize,
+    /// 环境里的 owned / deferred 宿主值是否已物化到本 VM 的堆上。
+    prepared: bool,
     guard_steps: u64,
     next_guard_check: u64,
 }
@@ -129,6 +131,7 @@ impl VM {
             scheduler_initialized: false,
             spare_state: None,
             native_call_depth: 0,
+            prepared: false,
             guard_steps: 0,
             next_guard_check: GUARD_CHECK_INTERVAL,
         }
@@ -173,6 +176,18 @@ impl VM {
         }
     }
 
+    /// 同步执行并在返回前把结果快照成 [`OwnedValue`]（不泄漏 `Gc`）。
+    ///
+    /// 安全的宿主入口；`run` 保留为「VM 仍存活时直接拿原始值并回调脚本」的
+    /// 低层接口。
+    pub fn run_blocking(&mut self) -> Result<Option<OwnedValue>, RuntimeError> {
+        let ret = self.run()?;
+        match ret {
+            Some(value) => Ok(Some(value.to_owned_value()?)),
+            None => Ok(None),
+        }
+    }
+
     /// 异步执行 VM，返回结果值。
     ///
     /// 脚本 `await` 一个未就绪的 promise 时，本 future 会**挂起**并把控制权
@@ -204,6 +219,7 @@ impl VM {
     }
 
     fn call_value_inner(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        self.ensure_prepared()?;
         let gc = match callable {
             Value::Object(gc) => gc,
             other => {
@@ -370,7 +386,7 @@ impl VM {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Value>, RuntimeError>> {
         if !self.scheduler_initialized {
-            if let Err(err) = self.materialize_deferred() {
+            if let Err(err) = self.ensure_prepared() {
                 return Poll::Ready(Err(err));
             }
             // 主任务栈先存进挂起槽，self.state 变成占位/活动槽。
@@ -742,6 +758,35 @@ impl VM {
         Ok(Value::Promise(task_id))
     }
 
+    /// 把宿主注入的 owned / deferred 值物化到本 VM 的堆上（幂等）。
+    fn ensure_prepared(&mut self) -> Result<(), RuntimeError> {
+        if self.prepared {
+            return Ok(());
+        }
+        // 先物化 owned 数据：每个 VM 拿到独立的一份脚本对象。
+        let owned: Vec<(String, OwnedValue)> = self
+            .env
+            .symbols
+            .iter()
+            .filter_map(|(name, var)| match var {
+                EnvVariable::Owned(value) => Some((name.clone(), value.clone())),
+                _ => None,
+            })
+            .collect();
+        for (name, value) in owned {
+            let materialized = value.to_value(self)?;
+            self.env.set_value(&name, materialized);
+        }
+        // 再调用延迟工厂（serde / host object 等）。
+        let pending = self.env.take_deferred();
+        for (name, deferred) in pending {
+            let value = (deferred.factory())(self)?;
+            self.env.set_value(&name, value);
+        }
+        self.prepared = true;
+        Ok(())
+    }
+
     /// 把一个值钉成根，直到返回的守卫被 drop。
     ///
     /// 宿主注册的异步函数若捕获了 `Value`，必须用它在 future 存活期间保住对象
@@ -764,6 +809,44 @@ impl VM {
             .heap
             .alloc(Object::Map(MapObject::from_entries(entries)));
         Value::Object(map)
+    }
+
+    /// 在堆上分配一个元组。
+    pub fn new_tuple(&mut self, items: Vec<Value>) -> Value {
+        let tuple = self.heap.alloc(Object::Tuple(TupleObject::new(items)));
+        Value::Object(tuple)
+    }
+
+    /// 在堆上分配一个 Lua 风格动态表。
+    pub fn new_table(&mut self, entries: Vec<(Value, Value)>) -> Result<Value, RuntimeError> {
+        let mut table = TableObject::new();
+        for (key, value) in entries {
+            table.set(&key, value)?;
+        }
+        let table = self.heap.alloc(Object::Table(table));
+        Ok(Value::Object(table))
+    }
+
+    /// 在堆上分配一个结构体实例。
+    pub fn new_struct(
+        &mut self,
+        type_name: Arc<str>,
+        fields: std::collections::BTreeMap<String, Value>,
+    ) -> Value {
+        let mut object = StructObject::with_type(type_name);
+        for (key, value) in fields {
+            object.make_field(key, value);
+        }
+        let object = self.heap.alloc(Object::Struct(object));
+        Value::Object(object)
+    }
+
+    /// 在堆上分配一个枚举变体实例。
+    pub fn new_enum(&mut self, tag: Arc<str>, fields: Vec<Value>) -> Value {
+        let object = self
+            .heap
+            .alloc(Object::Enum(EnumObject::new(tag, fields)));
+        Value::Object(object)
     }
 
     /// 在堆上分配一个普通对象（属性映射）。
@@ -803,19 +886,6 @@ impl VM {
                 method: name.to_string(),
             }),
         }
-    }
-
-    /// 把环境里的**延迟值**物化成真正的脚本值。
-    ///
-    /// 环境在 VM 之前就存在，而堆在 VM 构造时才诞生；因此需要堆分配的值
-    /// （数组、map、宿主对象）只能等到这一刻才算出来。
-    fn materialize_deferred(&mut self) -> Result<(), RuntimeError> {
-        let pending = self.env.take_deferred();
-        for (name, deferred) in pending {
-            let value = (deferred.factory())(self)?;
-            self.env.set_value(&name, value);
-        }
-        Ok(())
     }
 
     fn gc_collect(&mut self) {
@@ -1135,6 +1205,11 @@ impl VM {
                     Constant::String(name) => match self.env.get(name.as_str()) {
                         Some(EnvVariable::Value(value)) => {
                             self.set_value(operands[0], value.clone())?;
+                        }
+                        Some(EnvVariable::Owned(_)) => {
+                            return Err(RuntimeError::internal(
+                                "host owned value was not materialized before execution",
+                            ));
                         }
                         Some(EnvVariable::Function(function)) => {
                             let nf_obj = function.clone();

@@ -78,6 +78,15 @@ pub struct HostObject {
     methods: BTreeMap<String, HostMethod>,
 }
 
+impl PartialEq for HostObject {
+    /// 克隆体共享同一份宿主数据；按数据指针判等。
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+}
+
+impl Eq for HostObject {}
+
 impl std::fmt::Debug for HostObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostObject")

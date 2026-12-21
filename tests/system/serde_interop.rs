@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use evalit::{Environment, Interpreter, Script, VM, from_value, to_value};
+use evalit::{Environment, Interpreter, OwnedValue, Script, VM, from_value, to_value};
 use serde::{Deserialize, Serialize};
 
 /// 一个普通的数据 struct。
@@ -29,8 +29,8 @@ struct Config {
     dry_run: bool,
 }
 
-/// 求值并返回顶层值。
-fn eval(script: &str, env: Environment) -> evalit::Value {
+/// 求值并返回顶层 owned 值。
+fn eval(script: &str, env: Environment) -> OwnedValue {
     Interpreter::eval(script, env)
         .expect("script should evaluate")
         .expect("script should return a value")
@@ -51,17 +51,12 @@ fn a_rust_struct_becomes_a_script_object() {
         tags: vec!["admin".into(), "dev".into()],
     };
 
-    let mut vm = vm();
-    let value = to_value(&user, &mut vm).expect("conversion should succeed");
-
-    // 字段按 serde 的名字暴露给脚本。
-    let mut env = Environment::new();
-    env.insert("user", value.clone());
+    // 字段按 serde 的名字暴露给脚本；注入走 owned/延迟物化，不跨 VM 传 Gc。
+    let env = Environment::new().with_serde("user", user.clone());
     let id = eval("return user.id;", env);
     assert_eq!(id.as_int(), Some(7));
 
-    let mut env = Environment::new();
-    env.insert("user", value.clone());
+    let env = Environment::new().with_serde("user", user);
     let name = eval("return user.name;", env);
     assert_eq!(name.as_string().map(|s| s.as_ref()), Some("Alice"));
 }
@@ -75,15 +70,16 @@ fn a_script_can_mutate_a_struct_and_the_host_reads_it_back() {
         tags: vec![],
     };
 
-    let mut vm = vm();
-    let value = to_value(&user, &mut vm).expect("conversion should succeed");
-
-    let mut env = Environment::new();
-    env.insert("user", value.clone());
-    eval("user.name = \"Bob\"; user.id = 2;", env);
-
-    // 宿主读回：脚本的修改必须看得见。
-    let back: User = from_value(&value).expect("deserialization should succeed");
+    // 读取宿主对象：每个 VM 物化独立一份，脚本修改后由 run_blocking_serde 读回。
+    let env = Environment::new().with_serde("user", user.clone());
+    let back: User = Script::compile(
+        "user.name = \"Bob\"; user.id = 2; return user;",
+        env,
+    )
+    .expect("compile")
+    .run_blocking_serde()
+    .expect("run")
+    .expect("script returns a value");
     assert_eq!(back.name, "Bob");
     assert_eq!(back.id, 2);
 }
@@ -131,20 +127,20 @@ fn serde_rename_rules_are_respected() {
         dry_run: true,
     };
 
-    let mut vm = vm();
-    let value = to_value(&config, &mut vm).expect("conversion should succeed");
-
-    let mut env = Environment::new();
-    env.insert("config", value.clone());
+    let env = Environment::new().with_serde("config", config.clone());
     let size = eval("return config.maxSize;", env);
     assert_eq!(size.as_int(), Some(1024));
 
-    let mut env = Environment::new();
-    env.insert("config", value.clone());
+    let env = Environment::new().with_serde("config", config.clone());
     let dry = eval("return config.dryRun;", env);
     assert_eq!(dry.as_bool(), Some(true));
 
-    let back: Config = from_value(&value).expect("deserialization should succeed");
+    let env = Environment::new().with_serde("config", config.clone());
+    let back: Config = Script::compile("return config;", env)
+        .expect("compile")
+        .run_blocking_serde()
+        .expect("run")
+        .expect("script returns a value");
     assert_eq!(back, config);
 }
 

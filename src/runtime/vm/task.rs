@@ -171,10 +171,12 @@ impl TaskTable {
     }
 
     /// 枚举所有**已完成**任务里存放的值，供 GC 根集合追踪。
+    ///
+    /// 失败任务里的 `RuntimeError` 已改为 owned（`Thrown(OwnedValue)` 不含 `Gc`），
+    /// 因此只有成功结果需要追踪。
     pub fn ready_values(&self) -> impl Iterator<Item = &Value> {
         self.slots.iter().filter_map(|slot| match slot {
             TaskSlot::Ready(value) => Some(value),
-            TaskSlot::Failed(err) => err.thrown_value(),
             _ => None,
         })
     }

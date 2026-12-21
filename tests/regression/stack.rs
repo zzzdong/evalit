@@ -3,9 +3,9 @@
 //! 删除 ctrl_stack / PushC / PopC / MovC 之后，返回地址与帧基址由 VM 的
 //! Frame 管理：`rbp` 只在开帧写一次，退帧时由帧派生。这些用例专门验证
 //! 「被调函数不能碰坏调用方的局部槽」以及实参顺序。
-use evalit::{Environment, Interpreter, Value};
+use evalit::{Environment, Interpreter, OwnedValue};
 
-fn run(script: &str) -> Value {
+fn run(script: &str) -> OwnedValue {
     Interpreter::eval(script, Environment::new())
         .unwrap()
         .unwrap()

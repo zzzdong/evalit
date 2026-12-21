@@ -35,7 +35,7 @@ async fn gateway_handler_flow() {
 
     let json = value
         .as_ref()
-        .map(evalit::value_to_json)
+        .map(evalit::OwnedValue::to_json)
         .transpose()
         .expect("json");
     println!("json = {json:?}");

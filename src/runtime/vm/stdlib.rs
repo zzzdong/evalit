@@ -209,7 +209,7 @@ fn call_assert(
             .get(1)
             .cloned()
             .unwrap_or_else(|| Value::String(Arc::from("assertion failed")));
-        Err(RuntimeError::Thrown(message))
+        Err(RuntimeError::Thrown(message.to_owned_value()?))
     }
 }
 
@@ -223,7 +223,7 @@ fn call_error(
         .first()
         .cloned()
         .unwrap_or_else(|| Value::String(Arc::from("error")));
-    Err(RuntimeError::Thrown(value))
+    Err(RuntimeError::Thrown(value.to_owned_value()?))
 }
 
 fn call_pcall(
@@ -238,7 +238,7 @@ fn call_pcall(
     let outcome = vm.call_value(callable, &args[1..]);
     let result = match outcome {
         Ok(value) => vec![Value::Bool(true), value],
-        Err(err) => vec![Value::Bool(false), error_value(err)],
+        Err(err) => vec![Value::Bool(false), error_value(vm, err)?],
     };
     Ok(vm.new_array(result))
 }
@@ -729,7 +729,7 @@ fn call_panic(
         .first()
         .cloned()
         .unwrap_or_else(|| Value::String(Arc::from("panicked")));
-    Err(RuntimeError::Thrown(message))
+    Err(RuntimeError::Thrown(message.to_owned_value()?))
 }
 
 /// `to_int` 的字符串解析辅助：复用 `tonumber` 的逻辑。
@@ -774,10 +774,14 @@ fn call_json_stringify(
     Ok(Value::from(text.as_str()))
 }
 
-pub fn error_value(err: RuntimeError) -> Value {
+/// 把运行时错误转成 `pcall` 的第二个返回值。
+///
+/// `Thrown` 携带的是 owned 值，需要在 VM 堆上物化回脚本值；其他错误按
+/// `Display` 文本转成字符串。
+pub fn error_value(vm: &mut VM, err: RuntimeError) -> Result<Value, RuntimeError> {
     match err {
-        RuntimeError::Thrown(value) => value,
-        other => Value::String(Arc::from(other.to_string())),
+        RuntimeError::Thrown(value) => value.to_value(vm),
+        other => Ok(Value::String(Arc::from(other.to_string()))),
     }
 }
 

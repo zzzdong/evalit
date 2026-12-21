@@ -1,7 +1,7 @@
 //! 类型系统特性：类型标注、类型检查、any/null 行为、严格性规则。
 //!
 //! 关注类型规则本身，而非某个类型的具体取值。
-use evalit::{Environment, Interpreter, Null, Value};
+use evalit::{Environment, Interpreter, Null, OwnedValue};
 
 use crate::support::init_logger;
 
@@ -83,7 +83,7 @@ fn test_null_operations() {
         let ret = Interpreter::eval(&script, env);
         assert!(ret.is_ok(), "{} should evaluate, got {:?}", op, ret);
         let val = ret.unwrap().unwrap();
-        assert_eq!(val, Value::Bool(expected), "{} should be {}", op, expected);
+        assert_eq!(val, expected, "{} should be {}", op, expected);
     }
 }
 
@@ -241,7 +241,7 @@ fn test_variable_declaration() {
     "#;
     let ret = Interpreter::eval(script, env);
     assert!(ret.is_ok());
-    assert_eq!(ret.unwrap().unwrap(), evalit::Value::Null);
+    assert_eq!(ret.unwrap().unwrap(), OwnedValue::Null);
 
     // 3. 类型推断
     let env = Environment::new();

@@ -133,3 +133,29 @@
     `'static` trait object 返回；运行时错误可返回但为保持一致暂留默认 `None`），
     待 P1-C 让编译错误持有源码/行表后统一；`Type`/`Semantic` 的 `detail` 仍用内部
     结构的 Debug 文本，P1-C 再统一格式化。`Thrown(OwnedValue)` 依赖 P0-A，仍待办。
+
+- P0-A（阶段 1）：引入 `OwnedValue`，`Script`/`Interpreter`/`Environment`/`RuntimeError`
+  不再泄漏裸 `Gc`。
+  - 新增 `src/runtime/owned.rs`：VM 无关的 owned 值（标量 / 字符串 / 数组 / 元组 / map /
+    普通对象 / 表 / 结构体 / 枚举 /宿主对象），`Value::to_owned_value()` 深拷贝快照
+    （循环引用检测 + `MAX_OWNED_DEPTH = 128`），`OwnedValue::to_value(&mut VM)` 在 VM 堆上
+    物化（子对象用 `VM::root` 保活）。`OwnedValue` 提供 `as_*`/类型名/`PartialEq` 与
+    `From` 标量、`Vec`、`Option`、map 转换；`Serialize` + `to_json()`（serde feature）。
+  - `RuntimeError::Thrown(Value)` → `Thrown(OwnedValue)`；`error`/`assert`/`panic` 在抛出时
+    快照，`pcall` 通过 `error_value(vm, err)` 物化回脚本值。错误不再持有 `Gc`，可安全显示。
+  - `Environment::insert` / `with_variable` 接受 `Into<OwnedValue>`；`EnvVariable` 新增
+    `Owned(OwnedValue)`，VM 启动时 `ensure_prepared()` 物化（每个 VM 独立一份）；
+    `remove_as` 替换为 `remove_owned`。
+  - `Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回
+    `Option<OwnedValue>`；`Script::run_*_as` / `run_*_serde` 仍在 VM 存活期间转换。
+  - 测试：新增 `tests/system/owned_value.rs`（每 VM 独立物化、跨 VM 往返结构体/枚举/数组、
+    VM 销毁后读取、循环引用/深嵌套拒绝、Thrown owned、owned→JSON）；测试辅助迁移到
+    `OwnedValue`；serde 跨 VM 注入测试改用 `with_serde`/`run_blocking_serde`；
+    `value_to_json` 的 gateway 用例改用 `OwnedValue::to_json`。
+  - 验证：`cargo test --all-targets --no-fail-fast`、`cargo test --no-default-features`、
+    `cargo test --doc` 全绿；`EVALIT_GC_STRESS=1` 下 `system owned_value` 与 `feature native`
+    全绿。
+  - 偏差：`VM::run` / `VM::run_async` / `VM::call_value` 暂时仍返回裸 `Value`（低层接口，
+    调用方必须保持 VM 存活）；P0-B 会把 `VM::run_blocking` / `poll_run` 定为 owned 入口。
+    `HostObject` 字段/方法签名仍是 `Value`（P0-C 处理）；`to_value`/`from_value`/
+    `value_to_json` 仍是 VM 绑定的低层接口，宿主优先用 owned 路径。

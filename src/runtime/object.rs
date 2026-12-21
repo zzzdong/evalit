@@ -352,6 +352,11 @@ impl TupleObject {
     pub fn get(&self, index: usize) -> Option<Value> {
         self.elements.get(index).cloned()
     }
+
+    /// 元素切片（跨边界快照用）。
+    pub fn elements(&self) -> &[Value] {
+        &self.elements
+    }
 }
 
 impl Trace for TupleObject {

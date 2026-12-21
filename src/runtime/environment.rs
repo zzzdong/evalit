@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::Value;
+use super::{OwnedValue, Value};
 use crate::RuntimeError;
 use crate::runtime::object::Function;
 use crate::runtime::vm::native::{NativeFunctionObject, NativeSpec};
 
 #[derive(Debug, Clone)]
 pub enum EnvVariable {
+    /// VM 启动/运行时内部使用的物化值；宿主注入走 `Owned`。
     Value(Value),
+    /// 宿主注入的 owned 值；VM 启动时物化成 `Value`（每个 VM 一份）。
+    Owned(OwnedValue),
     Function(NativeFunctionObject),
     /// 延迟物化的值：VM 就绪之后才算出来。
     Deferred(DeferredValue),
@@ -96,7 +99,11 @@ impl Environment {
         self.native_functions.keys()
     }
 
-    pub fn with_variable(mut self, name: impl ToString, value: Value) -> Self {
+    pub fn with_variable(
+        mut self,
+        name: impl ToString,
+        value: impl Into<OwnedValue>,
+    ) -> Self {
         self.insert(name, value);
         self
     }
@@ -110,9 +117,14 @@ impl Environment {
         self
     }
 
-    pub fn insert<T: Into<Value>>(&mut self, name: impl ToString, value: T) {
+    /// 注入一个宿主数据值（owned 快照，不含 `Gc`）。
+    ///
+    /// 值在 VM 启动时物化；每个 VM 拿到独立的一份脚本对象，脚本对它的修改
+    /// 不会写回宿主。需要共享可变数据请用 [`Environment::insert_host`] /
+    /// [`Environment::insert_host_object`]。
+    pub fn insert<T: Into<OwnedValue>>(&mut self, name: impl ToString, value: T) {
         self.symbols
-            .insert(name.to_string(), EnvVariable::Value(value.into()));
+            .insert(name.to_string(), EnvVariable::Owned(value.into()));
     }
 
     /// 注入任意 `T: Serialize` 作为脚本字段映射。
@@ -294,17 +306,14 @@ impl Environment {
         self.native_functions.get(name)
     }
 
-    pub fn remove_as<T: std::any::Any + Clone>(&mut self, name: impl AsRef<str>) -> Option<T> {
-        match self.symbols.remove(name.as_ref()) {
-            Some(EnvVariable::Value(value)) => {
-                if let Value::Object(gc) = value {
-                    let obj = gc.borrow();
-                    (&*obj as &dyn std::any::Any).downcast_ref::<T>().cloned()
-                } else {
-                    None
-                }
+    /// 移除并取回一个宿主注入的 owned 值。
+    pub fn remove_owned(&mut self, name: impl AsRef<str>) -> Option<OwnedValue> {
+        match self.symbols.remove(name.as_ref())? {
+            EnvVariable::Owned(value) => Some(value),
+            other => {
+                self.symbols.insert(name.as_ref().to_string(), other);
+                None
             }
-            _ => None,
         }
     }
 }

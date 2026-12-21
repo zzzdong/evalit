@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use evalit::{Environment, Error, Module, RuntimeError, VM, Value, compile};
+use evalit::{Environment, Error, Module, OwnedValue, RuntimeError, VM, compile};
 
 // ---------------------------------------------------------------------------
 // 日志
@@ -57,7 +57,7 @@ pub enum Expect {
 }
 
 /// 断言脚本返回值符合期望。
-pub fn assert_expect(name: &str, value: &Value, expect: &Expect) {
+pub fn assert_expect(name: &str, value: &OwnedValue, expect: &Expect) {
     match expect {
         Expect::Int(expected) => assert_eq!(
             value.as_int(),
@@ -82,7 +82,7 @@ pub fn assert_expect(name: &str, value: &Value, expect: &Expect) {
             );
         }
         Expect::Null => assert!(
-            matches!(value, Value::Null),
+            matches!(value, OwnedValue::Null),
             "case `{name}`: expected null, got {value:?}"
         ),
         Expect::Array(expected_items) => {
@@ -104,7 +104,7 @@ pub fn assert_expect(name: &str, value: &Value, expect: &Expect) {
             let got = value
                 .as_map()
                 .unwrap_or_else(|| panic!("case `{name}`: expected map/object, got {value:?}"));
-            let got_map: BTreeMap<String, Value> = got.into_iter().collect();
+            let got_map: BTreeMap<String, OwnedValue> = got.into_iter().collect();
             assert_eq!(
                 got_map.len(),
                 expected_entries.len(),
@@ -138,27 +138,27 @@ pub fn compile_script(script: &str) -> Arc<Module> {
 ///
 /// VM 同时提供 `run`（同步）与 `run_async`（异步）两个入口；测试默认用同步
 /// 入口，需要验证异步路径的用例请直接调 `run_async`。
-pub fn run_module(module: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
+pub fn run_module(module: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeError> {
     let mut vm = VM::new(module, env);
-    let ret = vm.run()?;
-    Ok(ret.unwrap_or(Value::Null))
+    let ret = vm.run_blocking()?;
+    Ok(ret.unwrap_or(OwnedValue::Null))
 }
 
 /// 运行一个已编译的 Module，返回顶层值（无返回值时为 `Null`）。
-pub fn run_module_value(module: Arc<Module>, env: Environment) -> Value {
+pub fn run_module_value(module: Arc<Module>, env: Environment) -> OwnedValue {
     run_module(module, env).unwrap_or_else(|err| panic!("VM run failed: {err:?}"))
 }
 
 /// 用 `Interpreter` 求值，返回顶层值（无返回值时为 `Null`）。
-pub fn eval_value(script: &str) -> Value {
+pub fn eval_value(script: &str) -> OwnedValue {
     eval_value_with(script, Environment::new())
 }
 
 /// 用指定的宿主环境求值，返回顶层值（无返回值时为 `Null`）。
-pub fn eval_value_with(script: &str, env: Environment) -> Value {
+pub fn eval_value_with(script: &str, env: Environment) -> OwnedValue {
     evalit::Interpreter::eval(script, env)
         .unwrap_or_else(|err| panic!("failed to evaluate script:\n{script}\n{err:?}"))
-        .unwrap_or(Value::Null)
+        .unwrap_or(OwnedValue::Null)
 }
 
 /// 用 `Interpreter` 求值并要求结果是整数。
@@ -199,8 +199,8 @@ pub fn eval_array_len(script: &str) -> usize {
         .unwrap_or_else(|| panic!("expected an array result from:\n{script}"))
 }
 
-/// 用 `Interpreter` 求值并要求结果是数组，返回数组引用。
-pub fn eval_array(script: &str) -> Vec<Value> {
+/// 用 `Interpreter` 求值并要求结果是数组，返回数组元素。
+pub fn eval_array(script: &str) -> Vec<OwnedValue> {
     eval_value(script)
         .as_array()
         .unwrap_or_else(|| panic!("expected an array result from:\n{script}"))
@@ -235,43 +235,36 @@ pub fn assert_compiles(script: &str) {
     }
 }
 
-/// 断言两个 Value 相等（支持数组、对象等复杂类型）。
-///
-/// 数组以 `Value::Object(Object::Array(...))` 表示，因此按 `as_array()` 对比；
-/// 普通对象/结构体/映射以 `as_map()` 对比。
-pub fn assert_value_eq(actual: &Value, expected: &Value) {
+/// 断言两个 owned 值相等（支持数组、对象等复杂类型）。
+pub fn assert_value_eq(actual: &OwnedValue, expected: &OwnedValue) {
     match (actual, expected) {
-        (Value::Null, Value::Null) => {}
-        (Value::Bool(a), Value::Bool(b)) => assert_eq!(a, b),
-        (Value::Int(a), Value::Int(b)) => assert_eq!(a, b),
-        (Value::Float(a), Value::Float(b)) => {
+        (OwnedValue::Null, OwnedValue::Null) => {}
+        (OwnedValue::Bool(a), OwnedValue::Bool(b)) => assert_eq!(a, b),
+        (OwnedValue::Int(a), OwnedValue::Int(b)) => assert_eq!(a, b),
+        (OwnedValue::Float(a), OwnedValue::Float(b)) => {
             assert!((a - b).abs() < f64::EPSILON, "{a} != {b}")
         }
-        (Value::String(a), Value::String(b)) => assert_eq!(a.as_ref(), b.as_ref()),
-        (Value::Char(a), Value::Char(b)) => assert_eq!(a, b),
-        (Value::Object(_), Value::Object(_)) => {
-            let a_arr = actual.as_array();
-            let b_arr = expected.as_array();
-            match (a_arr, b_arr) {
-                (Some(a), Some(b)) => {
-                    assert_eq!(
-                        a.len(),
-                        b.len(),
-                        "array length mismatch: {actual:?} != {expected:?}"
-                    );
-                    for (x, y) in a.iter().zip(b.iter()) {
-                        assert_value_eq(x, y);
-                    }
-                }
-                (None, None) => {
-                    // 都不是数组，按 map 对比
-                    let a_map = actual.as_map().unwrap_or_default();
-                    let b_map = expected.as_map().unwrap_or_default();
-                    assert_eq!(
-                        a_map.len(),
-                        b_map.len(),
-                        "object key count mismatch"
-                    );
+        (OwnedValue::String(a), OwnedValue::String(b)) => assert_eq!(a.as_ref(), b.as_ref()),
+        (OwnedValue::Char(a), OwnedValue::Char(b)) => assert_eq!(a, b),
+        (OwnedValue::Array(_), OwnedValue::Array(_))
+        | (OwnedValue::Tuple(_), OwnedValue::Tuple(_)) => {
+            let a = actual.as_array().unwrap_or_default();
+            let b = expected.as_array().unwrap_or_default();
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "array length mismatch: {actual:?} != {expected:?}"
+            );
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_value_eq(x, y);
+            }
+        }
+        _ => {
+            let a_map = actual.as_map();
+            let b_map = expected.as_map();
+            match (a_map, b_map) {
+                (Some(a_map), Some(b_map)) => {
+                    assert_eq!(a_map.len(), b_map.len(), "object key count mismatch");
                     for (k, v) in &a_map {
                         let bv = b_map
                             .iter()
@@ -280,10 +273,10 @@ pub fn assert_value_eq(actual: &Value, expected: &Value) {
                         assert_value_eq(v, &bv.1);
                     }
                 }
-                _ => panic!("object type mismatch: {actual:?} != {expected:?}"),
+                (None, None) if actual == expected => {}
+                _ => panic!("value type mismatch: {actual:?} != {expected:?}"),
             }
         }
-        _ => panic!("value type mismatch: {actual:?} != {expected:?}"),
     }
 }
 
@@ -333,7 +326,7 @@ pub fn run_cases_with_env(
                     "failed to evaluate script `{name}`:\n{script}\n{err:?}"
                 )
             })
-            .unwrap_or(Value::Null);
+            .unwrap_or(OwnedValue::Null);
         assert_expect(name, &value, expect);
     }
 }

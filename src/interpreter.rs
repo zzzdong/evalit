@@ -26,7 +26,7 @@
 //! - **复用编译产物**：`Arc<Module>` 可在多个 `Script` 间共享。
 use crate::compiler::Compiler;
 use crate::runtime::{Environment, FromValue, VM};
-use crate::{Error, Value};
+use crate::{Error, OwnedValue, Value};
 
 /// 同步求值：编译并执行脚本，返回 `T`。
 ///
@@ -94,11 +94,19 @@ impl Interpreter {
     ///
     /// 生产环境推荐改用 [`Script::compile`] + [`Script::run_blocking`]，
     /// 避免重复编译并可挂执行护栏。
-    pub fn eval<'s>(script: &'s str, env: Environment) -> Result<Option<Value>, Error<'s>> {
+    pub fn eval<'s>(
+        script: &'s str,
+        env: Environment,
+    ) -> Result<Option<OwnedValue>, Error<'s>> {
         let module = Compiler::new().compile(script, &env)?;
 
         let mut vm = VM::new(module, env);
-        vm.run().map_err(Error::from)
+        let value = vm.run().map_err(Error::from)?;
+        // 在 VM 销毁前快照：宿主拿到的 `OwnedValue` 不含任何 `Gc` 句柄。
+        match value {
+            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
+            None => Ok(None),
+        }
     }
 
     /// 异步求值。
@@ -108,10 +116,14 @@ impl Interpreter {
     pub async fn eval_async<'s>(
         script: &'s str,
         env: Environment,
-    ) -> Result<Option<Value>, Error<'s>> {
+    ) -> Result<Option<OwnedValue>, Error<'s>> {
         let module = Compiler::new().compile(script, &env)?;
 
         let mut vm = VM::new(module, env);
-        vm.run_async().await.map_err(Error::from)
+        let value = vm.run_async().await.map_err(Error::from)?;
+        match value {
+            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
+            None => Ok(None),
+        }
     }
 }

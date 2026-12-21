@@ -1,8 +1,8 @@
 //! 调用约定回归：返回值走通用寄存器 R0（类比 x86-64 RAX / AArch64 x0），
 //! 不再有专用 Rv 伪寄存器；R0 仍参与普通分配，调用点按 caller-clobbered 处理。
-use evalit::{Environment, Interpreter, Null, Value};
+use evalit::{Environment, Interpreter, Null, OwnedValue};
 
-fn run(script: &str) -> Value {
+fn run(script: &str) -> OwnedValue {
     Interpreter::eval(script, Environment::new())
         .unwrap()
         .unwrap()

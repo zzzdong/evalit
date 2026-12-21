@@ -6,10 +6,10 @@
 //! - 每个内建方法在它的接收者类型上都工作；
 //! - 方法名在**编译期**解析：未知方法名是编译错误，不是运行期错误；
 //! - 接收者类型不对、参数个数不对时报的是明确的运行时错误。
-use evalit::{Environment, Interpreter, RuntimeError, Value};
+use evalit::{Environment, Interpreter, OwnedValue, RuntimeError};
 
 /// 求值并返回顶层值。
-fn eval(script: &str) -> Value {
+fn eval(script: &str) -> OwnedValue {
     Interpreter::eval(script, Environment::new())
         .unwrap_or_else(|err| panic!("failed to evaluate {script:?}: {err:?}"))
         .unwrap()
@@ -199,9 +199,9 @@ fn wrong_argument_count_is_a_runtime_error() {
 fn global_print_and_println() {
     // print/println 返回 null，且不影响求值结果
     let v = eval("print(1, 2, 3); return 42;");
-    assert_eq!(v, Value::Int(42));
+    assert_eq!(v, 42i64);
     let v = eval("println(\"hello\", \"world\"); return 0;");
-    assert_eq!(v, Value::Int(0));
+    assert_eq!(v, 0i64);
 }
 
 #[test]
@@ -324,9 +324,9 @@ fn global_repr_and_panic() {
 fn string_char_at_and_char_code_at() {
     assert_eq!(eval("return \"abc\".char_at(1);").as_char().unwrap(), 'b');
     // char_at 越界返回 null
-    assert_eq!(eval("return \"abc\".char_at(5);"), Value::Null);
+    assert_eq!(eval("return \"abc\".char_at(5);"), OwnedValue::Null);
     assert_eq!(eval_int("return \"abc\".char_code_at(1);"), 'b' as i64);
-    assert_eq!(eval("return \"abc\".char_code_at(5);"), Value::Null);
+    assert_eq!(eval("return \"abc\".char_code_at(5);"), OwnedValue::Null);
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn array_find_and_find_index() {
         fn gt10(x) { return x > 10; }
         return [1, 2, 3].find(gt10);
     "#;
-    assert_eq!(eval(script), Value::Null);
+    assert_eq!(eval(script), OwnedValue::Null);
     let script = r#"
         fn gt2(x) { return x > 2; }
         return [1, 2, 3, 4].find_index(gt2);
@@ -534,10 +534,10 @@ fn number_is_() {
 #[test]
 fn map_merge() {
     let v = eval("let m1 = {\"a\": 1}; let m2 = {\"b\": 2}; m1.merge(m2); return m1[\"b\"];");
-    assert_eq!(v, Value::Int(2));
+    assert_eq!(v, 2i64);
     // 合并后原键保留
     let v = eval("let m1 = {\"a\": 1}; let m2 = {\"a\": 100}; m1.merge(m2); return m1[\"a\"];");
-    assert_eq!(v, Value::Int(100));
+    assert_eq!(v, 100i64);
 }
 
 // ---------------------------------------------------------------------------
@@ -573,8 +573,8 @@ fn global_invalid_argument_type() {
 
 #[test]
 fn global_json() {
-    assert_eq!(eval(r#"return json_parse("true");"#), Value::Bool(true));
-    assert_eq!(eval(r#"return json_parse("12");"#), Value::Int(12));
+    assert_eq!(eval(r#"return json_parse("true");"#), true);
+    assert_eq!(eval(r#"return json_parse("12");"#), 12i64);
     assert_eq!(eval_int(r#"return json_parse("{\"a\": 7}").a;"#), 7);
     assert_eq!(
         eval(r#"return json_stringify({"a": 1, "b": [2, 3]});"#)
@@ -615,7 +615,7 @@ fn native_method_bad_inputs_return_errors_instead_of_panicking() {
     );
     let value = Interpreter::eval("return [].last_index_of(\"a\");", Environment::new())
         .expect("empty array last_index_of should return a value");
-    assert_eq!(value.unwrap(), Value::Int(-1));
+    assert_eq!(value.unwrap(), -1i64);
 
     // 负 pad 长度 / 空 pad / 无参 format / abs(i64::MIN) /
     // 负 to_fixed 参数都必须返回 Err。

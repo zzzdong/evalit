@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 
 use evalit::{
-    CompileErrorKind, Environment, Error, Module, RuntimeError, Script, Value, compile,
+    CompileErrorKind, Environment, Error, Module, OwnedValue, RuntimeError, Script, compile,
 };
 
 use crate::support::{expect_compile_error, run_module};
@@ -49,7 +49,7 @@ fn runtime_failures_surface_as_runtime_errors() {
 fn a_failing_run_does_not_poison_the_compiled_module() {
     // 宿主变量必须在编译期与运行期都可见：语义分析阶段会拒绝未定义的标识符，
     // 运行期的 `load_env` 也要求环境里真的有这个键。
-    let failing_env = Environment::new().with_variable("divisor", Value::from(0i64));
+    let failing_env = Environment::new().with_variable("divisor", 0i64);
     let module: Arc<Module> = compile(
         r#"
         if divisor == 0 {
@@ -69,8 +69,8 @@ fn a_failing_run_does_not_poison_the_compiled_module() {
     );
 
     // 换一个宿主环境，同一个模块可以正常跑出正确结果。
-    let ok_env = Environment::new().with_variable("divisor", Value::from(4i64));
-    assert_eq!(run_module(module, ok_env).unwrap(), Value::from(25i64));
+    let ok_env = Environment::new().with_variable("divisor", 4i64);
+    assert_eq!(run_module(module, ok_env).unwrap(), 25i64);
 }
 
 /// 宿主注册的 native 函数可以正常参与计算。
@@ -78,7 +78,7 @@ fn a_failing_run_does_not_poison_the_compiled_module() {
 fn host_native_functions_participate_in_the_pipeline() {
     let env = Environment::new().with_function("add", |a: i64, b: i64| a + b);
     let module = compile("return add(20, 22);", &env).unwrap();
-    assert_eq!(run_module(module, env).unwrap(), Value::from(42i64));
+    assert_eq!(run_module(module, env).unwrap(), 42i64);
 }
 
 /// 宿主 native 函数返回的错误必须原样传回脚本。
@@ -301,7 +301,7 @@ fn compile_error_exposes_structured_accessors() {
 /// `Box<dyn Error>` 传播；编译错误与运行时错误都保留可读消息。
 #[test]
 fn error_implements_display_and_std_error() {
-    fn compile_and_run() -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn compile_and_run() -> Result<Option<OwnedValue>, Box<dyn std::error::Error>> {
         let script = Script::compile("return 1 / 0;", Environment::new())?;
         Ok(script.run_blocking()?)
     }

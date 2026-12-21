@@ -5,11 +5,13 @@
 //! 同步/异步入口一致性。
 use std::sync::Arc;
 
-use evalit::{Environment, Error, Interpreter, Module, RuntimeError, VM, Value, compile, eval};
+use evalit::{
+    Environment, Error, Interpreter, Module, OwnedValue, RuntimeError, VM, compile, eval,
+};
 
 use crate::support::run_module;
 
-fn run_vm(program: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
+fn run_vm(program: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeError> {
     run_module(program, env)
 }
 
@@ -25,48 +27,48 @@ fn compiler_vm_pipeline_agrees_with_interpreter() {
     let module = compile(script, &env).unwrap();
     let via_vm = run_vm(module, env.clone()).unwrap();
     let via_interpreter = Interpreter::eval(script, env).unwrap().unwrap();
-    assert_eq!(via_vm, Value::from(42i64));
-    assert_eq!(via_interpreter, Value::from(42i64));
+    assert_eq!(via_vm, 42i64);
+    assert_eq!(via_interpreter, 42i64);
 }
 
 #[test]
 fn one_module_runs_with_different_environments() {
     let script = "return factor * 3;";
-    let env1 = Environment::new().with_variable("factor", Value::from(4i64));
-    let env2 = Environment::new().with_variable("factor", Value::from(7i64));
+    let env1 = Environment::new().with_variable("factor", 4i64);
+    let env2 = Environment::new().with_variable("factor", 7i64);
 
     let module = compile(script, &env1).unwrap();
 
     let r1 = run_vm(module.clone(), env1).unwrap();
     let r2 = run_vm(module, env2).unwrap();
 
-    assert_eq!(r1, Value::from(12i64));
-    assert_eq!(r2, Value::from(21i64));
+    assert_eq!(r1, 12i64);
+    assert_eq!(r2, 21i64);
 }
 
 #[test]
 fn host_values_can_be_read_back_from_environment() {
     let mut env = Environment::new();
-    env.insert("x", Value::from(42i64));
+    env.insert("x", 42i64);
 
     let script = "return x;";
     let module = compile(script, &env).unwrap();
 
     let ret = run_vm(module, env).unwrap();
-    assert_eq!(ret, Value::from(42i64));
+    assert_eq!(ret, 42i64);
 }
 
 #[test]
 fn host_string_value_crosses_the_whole_pipeline() {
     let mut env = Environment::new();
-    env.insert("greet", Value::from("hello".to_string()));
+    env.insert("greet", "hello".to_string());
 
     let script = "return greet;";
     let module = compile(script, &env).unwrap();
     let ret = run_vm(module, env).unwrap();
 
     match ret {
-        Value::String(s) => assert_eq!(s.as_ref(), "hello"),
+        OwnedValue::String(s) => assert_eq!(s.as_ref(), "hello"),
         _ => panic!("expected string"),
     }
 }
@@ -87,8 +89,8 @@ fn module_exposes_a_consistent_snapshot() {
     let ret1 = run_vm(module.clone(), Environment::new()).unwrap();
     let ret2 = run_vm(module, Environment::new()).unwrap();
 
-    assert_eq!(ret1, Value::from(7i64));
-    assert_eq!(ret2, Value::from(7i64));
+    assert_eq!(ret1, 7i64);
+    assert_eq!(ret2, 7i64);
 }
 
 #[tokio::test]
@@ -105,13 +107,13 @@ async fn async_entry_matches_sync_entry() {
 
     let sync_ret = run_vm(module, env).unwrap();
 
-    assert_eq!(async_ret, Value::from(42i64));
-    assert_eq!(sync_ret, Value::from(42i64));
+    assert_eq!(async_ret, 42i64);
+    assert_eq!(sync_ret, 42i64);
 }
 
 #[test]
 fn typed_eval_returns_host_values() {
-    let env = Environment::new().with_variable("answer", Value::from(42i64));
+    let env = Environment::new().with_variable("answer", 42i64);
 
     let ret = eval::<i64>("return answer;", env).unwrap();
     assert_eq!(ret, Some(42));
@@ -125,7 +127,7 @@ fn compiler_vm_pipeline_agrees_with_interpreter2() {
     let env = Environment::new();
     let module = compile(script, &env).unwrap();
     let via_vm = run_vm(module, env).unwrap();
-    assert_eq!(via_vm, Value::from(100i64));
+    assert_eq!(via_vm, 100i64);
 }
 
 #[test]
@@ -144,15 +146,15 @@ fn compile_and_runtime_failures_are_distinct() {
 #[test]
 fn environment_is_reusable_across_compilations() {
     let mut env = Environment::new();
-    env.insert("base", Value::from(100i64));
+    env.insert("base", 100i64);
 
     let script1 = "return base + 1;";
     let module1 = compile(script1, &env).unwrap();
     let ret1 = run_vm(module1, env.clone()).unwrap();
-    assert_eq!(ret1, Value::from(101i64));
+    assert_eq!(ret1, 101i64);
 
     let script2 = "return base * 2;";
     let module2 = compile(script2, &env).unwrap();
     let ret2 = run_vm(module2, env).unwrap();
-    assert_eq!(ret2, Value::from(200i64));
+    assert_eq!(ret2, 200i64);
 }

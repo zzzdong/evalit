@@ -30,7 +30,7 @@
 //!
 //! // 2️⃣ 执行：字节码 → 值（可重复执行，可挂护栏）
 //! let ret = script.run_blocking()?;
-//! assert_eq!(ret, Some(evalit::Value::Int(5050)));
+//! assert_eq!(ret, Some(evalit::OwnedValue::Int(5050)));
 //! # Ok::<_, evalit::Error<'static>>(())
 //! ```
 //!
@@ -76,7 +76,7 @@ use std::time::Duration;
 
 use crate::compiler::Compiler;
 use crate::runtime::{Environment, VM};
-use crate::{Error, Value};
+use crate::{Error, OwnedValue};
 
 /// 一个已编译的脚本。
 ///
@@ -167,11 +167,16 @@ impl Script {
     ///
     /// 适合 CPU 密集脚本：在 tokio 里请配合 `spawn_blocking` 使用，
     /// 否则会占住工作线程。
-    pub fn run_blocking(self) -> Result<Option<Value>, Error<'static>> {
+    pub fn run_blocking(self) -> Result<Option<OwnedValue>, Error<'static>> {
         let mut vm = self.build_vm();
         // 运行时错误不借用脚本源码，因此可以给一个 'static 的生命周期；
         // 必须原样保留错误变体，宿主才能按 `RuntimeError` 分支处理。
-        vm.run().map_err(Error::from)
+        // 返回值在 VM 销毁前快照成 owned 数据，宿主拿不到悬垂的 `Gc`。
+        let value = vm.run().map_err(Error::from)?;
+        match value {
+            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
+            None => Ok(None),
+        }
     }
 
     /// **异步**执行。
@@ -179,9 +184,13 @@ impl Script {
     /// 脚本 `await` 未就绪的 promise 时，本 future 会挂起并把控制权
     /// 交还调度器。返回的 future 是 `Send` + `'static` 的，可以直接
     /// 交给 `tokio::spawn`。
-    pub async fn run(self) -> Result<Option<Value>, Error<'static>> {
+    pub async fn run(self) -> Result<Option<OwnedValue>, Error<'static>> {
         let mut vm = self.build_vm();
-        vm.run_async().await.map_err(Error::from)
+        let value = vm.run_async().await.map_err(Error::from)?;
+        match value {
+            Some(value) => value.to_owned_value().map(Some).map_err(Error::from),
+            None => Ok(None),
+        }
     }
 
     /// 同步执行并把结果转换成目标类型。

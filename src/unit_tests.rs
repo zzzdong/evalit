@@ -238,24 +238,23 @@ mod symbol {
 }
 
 mod environment {
-    use crate::runtime::{EnvVariable, Environment, Value};
+    use crate::runtime::{EnvVariable, Environment, OwnedValue};
 
     #[test]
-    fn insert_get_and_remove_as() {
+    fn insert_get_and_remove_owned() {
         let mut env = Environment::new();
         assert!(env.get("a").is_none());
         env.insert("a", 42i64);
-        assert!(matches!(env.get("a"), Some(EnvVariable::Value(_))));
-        // remove_as 目前仅支持对象类型，基本类型返回 None
-        assert_eq!(env.remove_as::<i64>("a"), None);
+        assert!(matches!(env.get("a"), Some(EnvVariable::Owned(_))));
+        assert_eq!(env.remove_owned("a"), Some(OwnedValue::Int(42)));
         assert!(env.get("a").is_none());
     }
 
     #[test]
     fn keys_are_sorted_and_builders_chain() {
         let env = Environment::new()
-            .with_variable("b", Value::from(2i64))
-            .with_variable("a", Value::from(1i64));
+            .with_variable("b", 2i64)
+            .with_variable("a", 1i64);
         let keys: Vec<_> = env.keys().map(String::as_str).collect();
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(keys.contains(&"a") && keys.contains(&"b"));
@@ -365,9 +364,9 @@ mod errors {
 /// 新增标准库函数通过 `Interpreter::eval` 验证其纯计算逻辑。
 /// 每个用例独立编译求值，互不污染状态。
 mod stdlib {
-    use crate::{Environment, Interpreter, Value};
+    use crate::{Environment, Interpreter, OwnedValue};
 
-    fn eval(script: &str) -> Value {
+    fn eval(script: &str) -> OwnedValue {
         Interpreter::eval(script, Environment::new())
             .unwrap_or_else(|err| panic!("failed to evaluate {script:?}: {err:?}"))
             .unwrap()
@@ -444,7 +443,7 @@ mod stdlib {
     fn string_char_at_and_code_at() {
         assert_eq!(eval(r#"return "abc".char_at(1);"#).as_char().unwrap(), 'b');
         assert_eq!(eval(r#"return "abc".char_code_at(1);"#), 'b' as i64);
-        assert_eq!(eval(r#"return "abc".char_at(5);"#), Value::Null);
+        assert_eq!(eval(r#"return "abc".char_at(5);"#), OwnedValue::Null);
     }
 
     #[test]
@@ -534,7 +533,7 @@ mod stdlib {
     fn map_merge() {
         assert_eq!(
             eval(r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#),
-            Value::Int(2)
+            OwnedValue::Int(2)
         );
     }
 
@@ -564,13 +563,13 @@ mod stdlib {
 
     #[test]
     fn json_roundtrip() {
-        assert_eq!(eval(r#"return json_parse("null");"#), Value::Null);
-        assert_eq!(eval(r#"return json_parse("true");"#), Value::Bool(true));
-        assert_eq!(eval(r#"return json_parse("42");"#), Value::Int(42));
-        assert_eq!(eval(r#"return json_parse("3.5");"#), Value::Float(3.5));
+        assert_eq!(eval(r#"return json_parse("null");"#), OwnedValue::Null);
+        assert_eq!(eval(r#"return json_parse("true");"#), OwnedValue::Bool(true));
+        assert_eq!(eval(r#"return json_parse("42");"#), OwnedValue::Int(42));
+        assert_eq!(eval(r#"return json_parse("3.5");"#), OwnedValue::Float(3.5));
         assert_eq!(
             eval(r#"return json_parse("\"hi\"");"#),
-            Value::String("hi".into())
+            OwnedValue::String("hi".into())
         );
 
         // 嵌套数组 / 对象；数组是 GC 对象，跨 VM 边界只取标量。

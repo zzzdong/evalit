@@ -14,15 +14,15 @@
 //! ```
 use std::sync::Arc;
 
-use evalit::{Environment, Module, RuntimeError, VM, Value, compile};
+use evalit::{Environment, Module, OwnedValue, RuntimeError, VM, compile};
 
 use crate::support::run_module;
 
-fn run_vm(program: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
+fn run_vm(program: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeError> {
     run_module(program, env)
 }
 
-fn compile_and_run(script: &str, env: Environment) -> Value {
+fn compile_and_run(script: &str, env: Environment) -> OwnedValue {
     let module = compile(script, &env).unwrap_or_else(|err| {
         panic!("failed to compile script:\n{script}\n{err:?}")
     });
@@ -38,7 +38,7 @@ fn global_print_and_println_via_vm() {
     let script = "print(1, 2, 3); println(\"hello\", \"world\"); return 42;";
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Int(42));
+    assert_eq!(ret, 42);
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn global_format_via_vm() {
     let script = r#"return format("hello {}", "world");"#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::String(Arc::from("hello world")));
+    assert_eq!(ret, "hello world");
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn global_max_min_abs_clamp_via_vm() {
     let script = "return max(3, 7) + min(3, 7) + abs(-5) + clamp(5, 0, 10);";
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Int(7 + 3 + 5 + 5));
+    assert_eq!(ret, 7 + 3 + 5 + 5);
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn global_floor_ceil_round_via_vm() {
     let script = "return floor(3.7) + ceil(3.2) + round(3.5);";
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Int(3 + 4 + 4));
+    assert_eq!(ret, 3 + 4 + 4);
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn global_sqrt_via_vm() {
     let script = "return sqrt(16);";
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Float(4.0));
+    assert_eq!(ret, 4.0);
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn global_type_of_and_is_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn global_is_type_checks_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn global_to_type_conversions_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn global_repr_and_panic_via_vm() {
     let script = r#"return repr(42);"#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::String(Arc::from("Int(42)")));
+    assert_eq!(ret, "Int(42)");
 
     let err = evalit::Interpreter::eval(r#"panic("boom");"#, Environment::new()).unwrap_err();
     assert!(matches!(err, evalit::Error::Runtime(_)));
@@ -141,7 +141,7 @@ fn array_join_concat_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn array_filter_map_reduce_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn array_for_each_reverse_sort_shift_unshift_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn array_splice_and_fill_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn array_every_and_some_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +232,7 @@ fn string_char_at_and_code_at_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn string_pad_start_and_pad_end_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn string_slice_substring_index_of_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn string_includes_and_replace_all_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +287,7 @@ fn number_to_fixed_and_sign_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn number_is_checks_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +317,7 @@ fn map_merge_via_vm() {
     "#;
     let env = Environment::new();
     let ret = compile_and_run(script, env);
-    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(ret, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,8 +334,8 @@ fn stdlib_module_reused_across_vms() {
     let r1 = run_vm(module.clone(), env1).unwrap();
     let r2 = run_vm(module, env2).unwrap();
 
-    assert_eq!(r1, Value::Int(30));
-    assert_eq!(r2, Value::Int(30));
+    assert_eq!(r1, 30);
+    assert_eq!(r2, 30);
 }
 
 // ---------------------------------------------------------------------------
@@ -350,8 +350,8 @@ fn stdlib_functions_respect_step_limit() {
     let mut vm = VM::new(module, env);
     vm = vm.with_step_limit(1);
     // 步数限制为 1 时，标准库函数调用应能在一步内完成
-    let ret = vm.run().unwrap();
-    assert_eq!(ret, Some(Value::Int(2)));
+    let ret = vm.run_blocking().unwrap();
+    assert_eq!(ret, Some(OwnedValue::Int(2)));
 }
 
 #[test]

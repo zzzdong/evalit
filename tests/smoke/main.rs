@@ -17,7 +17,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
-use evalit::{Environment, Error, Interpreter, Value};
+use evalit::{Environment, Error, Interpreter, OwnedValue};
 
 use support::{Expect, ScriptCase, assert_expect, eval_value, run_cases};
 
@@ -131,7 +131,7 @@ fn smoke_suite() {
 /// 宿主可以注入变量，脚本可以读到并使用。
 #[test]
 fn host_variable_is_visible_to_the_script() {
-    let env = Environment::new().with_variable("base", Value::from(40i64));
+    let env = Environment::new().with_variable("base", 40i64);
     let value = Interpreter::eval("return base + 2;", env).unwrap().unwrap();
     assert_eq!(value, 42i64);
 }
@@ -146,16 +146,18 @@ fn host_native_function_is_callable_from_the_script() {
     assert_eq!(value, 42i64);
 }
 
-/// 宿主值可以在求值后取回（`remove_as` 往返）。
+/// 宿主注入的 owned 值可以正常参与求值，也可以从环境取回原值。
 #[test]
 fn host_value_survives_the_round_trip() {
     let mut env = Environment::new();
-    env.insert("answer", Value::from(42i64));
+    env.insert("answer", 42i64);
 
     let value = Interpreter::eval("return answer;", env.clone())
         .unwrap()
         .unwrap();
     assert_eq!(value, 42i64);
+    assert_eq!(env.remove_owned("answer"), Some(OwnedValue::Int(42)));
+    assert!(env.get("answer").is_none());
 }
 
 /// 空脚本 / 只有空白与注释的脚本都是合法的，不能报错。
@@ -173,7 +175,7 @@ fn empty_and_whitespace_only_scripts_are_valid() {
 #[test]
 fn crlf_script_with_comment_still_evaluates() {
     let script = "\r\n// header comment\r\nlet a = 3;\r\nreturn a * 2;\r\n";
-    assert_eq!(eval_value(script), Value::from(6i64));
+    assert_eq!(eval_value(script), 6i64);
 }
 
 /// 语法错误必须报告为编译错误，而不是 panic。
@@ -190,7 +192,7 @@ fn invalid_syntax_is_reported_as_a_compile_error() {
 fn repeated_evaluation_is_stable() {
     let script = "let a = 2; return a * 21;";
     for _ in 0..5 {
-        assert_eq!(eval_value(script), Value::from(42i64));
+        assert_eq!(eval_value(script), 42i64);
     }
 }
 
@@ -301,8 +303,8 @@ fn new_stdlib_functions_are_callable() {
             result.is_ok(),
             "stdlib function `{name}` ({script}) must not error, got {result:?}"
         );
-        let value = result.unwrap().unwrap_or(Value::Null);
-        assert!(!matches!(value, Value::Null) || name == "print" || name == "println",
+        let value = result.unwrap().unwrap_or(OwnedValue::Null);
+        assert!(!matches!(value, OwnedValue::Null) || name == "print" || name == "println",
             "stdlib function `{name}` ({script}) should not return null unexpectedly, got {value:?}");
     }
 }

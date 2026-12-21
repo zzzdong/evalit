@@ -96,6 +96,6 @@ return rec(50);
     );
     assert_eq!(
         shallow_result.expect("50 levels of callback recursion must succeed"),
-        Some(evalit::Value::Int(50))
+        Some(evalit::OwnedValue::Int(50))
     );
 }

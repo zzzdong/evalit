@@ -3,14 +3,13 @@
 //! 关注「宿主 ↔ 脚本」边界上的数据往返，而不是语言特性本身。
 use std::sync::Arc;
 
-use evalit::{Environment, Module, RuntimeError, VM, Value, compile};
+use evalit::{Environment, Module, OwnedValue, RuntimeError, VM, Value, compile};
 
 use crate::support::init_logger;
 
-fn run_vm(program: Arc<Module>, env: Environment) -> Result<Value, RuntimeError> {
+fn run_vm(program: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeError> {
     let mut vm = VM::new(program, env);
-    let ret = vm.run().unwrap();
-    Ok(ret.unwrap_or(Value::Null))
+    Ok(vm.run_blocking()?.unwrap_or(OwnedValue::Null))
 }
 
 #[test]
@@ -37,7 +36,7 @@ fn test_basic_embedding() {
 
     let retval = run_vm(program, env).unwrap();
 
-    assert_eq!(retval, Value::from(10i64));
+    assert_eq!(retval, 10i64);
 }
 
 #[test]
@@ -47,7 +46,7 @@ fn test_rust_interop() {
     let mut env = Environment::new();
 
     // 将Rust字符串值注册到环境中
-    env.insert("greeting", Value::from("Hello, World!".to_string()));
+    env.insert("greeting", "Hello, World!".to_string());
 
     let script = r#"
     // 使用注册的值
@@ -60,7 +59,7 @@ fn test_rust_interop() {
     let program = compile(script, &env).unwrap();
     let retval = run_vm(program, env).unwrap();
 
-    assert_eq!(retval, Value::from(true));
+    assert_eq!(retval, true);
 }
 
 #[test]
@@ -83,8 +82,8 @@ fn test_multiple_vm_instances() {
 
     let retval2 = run_vm(program, env).unwrap();
 
-    assert_eq!(retval1, Value::from(2i64));
-    assert_eq!(retval2, Value::from(2i64));
+    assert_eq!(retval1, 2i64);
+    assert_eq!(retval2, 2i64);
 }
 
 #[test]
@@ -111,7 +110,7 @@ fn test_shared_compiled_program() {
         let program = program.clone();
         let env = Environment::new();
         let retval = run_vm(program, env).unwrap();
-        assert_eq!(retval, Value::from(5i64));
+        assert_eq!(retval, 5i64);
     }
 }
 
@@ -121,7 +120,7 @@ fn test_rust_object_interop() {
 
     // 测试基本的环境变量交互
     let mut env = Environment::new();
-    env.insert("myValue", Value::from(42i64));
+    env.insert("myValue", 42i64);
 
     let script = r#"
         if myValue != 42 {
@@ -133,7 +132,7 @@ fn test_rust_object_interop() {
     let program = compile(script, &env).unwrap();
     let retval = run_vm(program, env.clone()).unwrap();
 
-    assert_eq!(retval, Value::from(true));
+    assert_eq!(retval, true);
 
     // 检查环境变量仍然可读
     assert!(
@@ -143,7 +142,7 @@ fn test_rust_object_interop() {
 }
 
 mod async_embed {
-    use evalit::{Environment, VM, Value, compile};
+    use evalit::{Environment, VM, compile};
 
     use crate::support::init_logger;
 
@@ -152,14 +151,14 @@ mod async_embed {
         init_logger();
 
         let mut env = Environment::new();
-        env.insert("x", Value::from(42i64));
+        env.insert("x", 42i64);
 
         let script = "return x * 2;";
         let program = compile(script, &env).unwrap();
         let mut vm = VM::new(program, env);
         let retval = vm.run_async().await.unwrap().unwrap();
 
-        assert_eq!(retval, Value::from(84i64));
+        assert_eq!(retval, 84i64);
     }
 
     #[tokio::test]
@@ -167,14 +166,14 @@ mod async_embed {
         init_logger();
 
         let mut env = Environment::new();
-        env.insert("base", Value::from(100i64));
+        env.insert("base", 100i64);
 
         let script = "return base + 1;";
         let program = compile(script, &env).unwrap();
         let mut vm = VM::new(program, env);
         let retval = vm.run_async().await.unwrap().unwrap();
 
-        assert_eq!(retval, Value::from(101i64));
+        assert_eq!(retval, 101i64);
     }
 }
 
@@ -208,5 +207,5 @@ fn pcall_catches_host_function_errors() {
     "#;
     let program = compile(script, &env).unwrap();
     let report = run_vm(program, env).unwrap();
-    assert_eq!(report, Value::from(true));
+    assert_eq!(report, true);
 }

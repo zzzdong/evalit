@@ -3,9 +3,9 @@
 //! 对应 biujs 在同源分配器上踩过的四个缺陷：区间空洞、`alloc` 吞掉 spill、
 //! 跨块寄存器状态不可信、phi 交接不一致。这些脚本都要求「跨块的值不丢」，
 //! 单看编译成功是抓不到的。
-use evalit::{Environment, Interpreter, Value};
+use evalit::{Environment, Interpreter, OwnedValue};
 
-fn run(script: &str) -> Value {
+fn run(script: &str) -> OwnedValue {
     Interpreter::eval(script, Environment::new())
         .unwrap()
         .unwrap()

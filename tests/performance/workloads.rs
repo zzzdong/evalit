@@ -4,7 +4,7 @@
 //! 大容器下才会出现的问题：寄存器溢出、栈槽错位、GC rooting 丢失、phi 交接错误。
 //!
 //! 断言的是**精确数值**，不是耗时，因此在任何机器上结果都一致。
-use evalit::{Environment, Value};
+use evalit::Environment;
 
 use crate::support::{eval_bool, eval_int};
 
@@ -90,7 +90,11 @@ fn run_depth(depth: usize) -> Option<i64> {
         "#
     );
     match evalit::Interpreter::eval(&script, Environment::new()) {
-        Ok(Some(Value::Int(v))) => Some(v),
+        Ok(Some(value)) => Some(
+            value
+                .as_int()
+                .unwrap_or_else(|| panic!("expected an int result, got {value:?}")),
+        ),
         Ok(other) => panic!("expected an int result, got {other:?}"),
         Err(_) => None,
     }

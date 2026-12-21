@@ -50,13 +50,14 @@
 `evalit` 是自有脚本语法的 toy 解释器（edition 2024，默认开启 `serde` feature，可用
 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
 `Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、
-`VM`/`Environment`/`Value`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、
+`VM`/`Environment`/`Value`/`OwnedValue`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、
 `Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成
 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物、挂护栏、
-或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`/
-`define_function`/`with_function` 注入宿主值与 native 函数，`insert_host`/
-`insert_host_object` 注入需要堆的宿主值与宿主对象，`define_async_function` 注册异步宿主函数，
-`remove_as::<T>()` 取回。
+或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`（接受
+`Into<OwnedValue>` 的宿主数据，每个 VM 物化独立一份）、`define_function`/`with_function`
+注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，
+`define_async_function` 注册异步宿主函数，`remove_owned()` 取回注入的 owned 值。
+`Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回 `Option<OwnedValue>`。
 
 README 的主示例已更新为 `Script::compile` + `run_blocking`，并导入 `Environment`；
 语言语法索引（primitive type / variable / expression / control flow / fn item）仍有效。
@@ -208,9 +209,11 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 | **数据**（struct ↔ 脚本） | serde 桥接：字段映射，字段名按 serde 规则；默认开启 | `runtime::serde_bridge` |
 | **行为**（struct 的方法） | 宿主对象：字段读写直接落到宿主数据 | `runtime::host` |
 
-- `Value` 实现 `Serialize`，**不实现** `Deserialize`（反序列化要造堆对象，而 `Deserialize`
-  手上没有 VM）。`from_value` 是脚本值 → Rust 结构体的**直通**反序列化，不经过
-  `serde_json::Value` 中转；只有确实是 JSON 边界时才走 `json_to_value` / `value_to_json`。
+- `Value` 与 `OwnedValue` 实现 `Serialize`，**不实现** `Deserialize`（反序列化要造堆对象，
+  而 `Deserialize` 手上没有 VM）。`from_value` 是脚本值 → Rust 结构体的**直通**反序列化，
+  不经过 `serde_json::Value` 中转；只有确实是 JSON 边界时才走 `json_to_value` /
+  `value_to_json`（`Value`）或 `OwnedValue::to_json`（宿主侧 owned 结果）。`to_value` /
+  `from_value` 是低层 VM 绑定接口，宿主优先用 `insert_serde` / `run_blocking_serde`。
 - 宿主对象的数据放在 `Arc<Mutex<..>>` 里，因此可 `Clone`、克隆体共享同一份数据，
   脚本改了字段宿主立刻能看到。
 - 方法名在**编译期**校验：环境登记了宿主提供的方法名；运行期按**接收者**的方法表分派。
@@ -218,9 +221,13 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 - 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM 构造时才诞生：
   需要堆分配的值必须**延迟物化**（`Environment::insert_host` / `insert_host_object` →
   `VM::materialize_deferred`）。
-- **跨 VM 边界的返回值**：数组 / 对象 / map 是 GC 句柄，`Interpreter::eval` 返回裸 `Value`
-  后 VM 已析构，**不要**在脚本外解引用它；把断言放进脚本，或用
-  `Script::run_blocking_as::<T>` 在 VM 存活期间完成转换。
+- **跨 VM 边界的返回值**：`Value` / `Gc` 只在 VM 内部有效。安全入口
+  （`Interpreter::eval`、`Script::run_blocking`/`run`）在 VM 销毁前把结果快照成
+  `OwnedValue`（深拷贝、无 `Gc`）；需要 Rust 类型时用 `run_blocking_as::<T>` /
+  `run_blocking_serde::<T>` 在 VM 存活期间完成转换。低层 `VM::run` / `VM::call_value`
+  仍返回裸 `Value`，调用方必须保证 VM 存活（例如拿到脚本返回的闭包后立即回调）。
+  宿主注入 `Environment` 只接受 `OwnedValue`（`Value` 不再是 `Into<OwnedValue>`，
+  避免把别的 VM 的 `Gc` 带进来）；`RuntimeError::Thrown` 携带 `OwnedValue`。
 
 **脚本标准库**：`Environment::new()` 安装全局函数（数值 / 字符串 / 类型 / JSON 等）与内建
 方法（见 `src/runtime/vm/stdlib.rs` 与 `src/runtime/vm/builtin.rs`）。`json_parse(text)` /

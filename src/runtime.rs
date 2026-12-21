@@ -5,6 +5,7 @@ mod environment;
 mod host;
 mod json;
 mod object;
+mod owned;
 #[cfg(feature = "serde")]
 mod serde_bridge;
 mod value;
@@ -16,6 +17,7 @@ pub use convert::{FromValue, ToValue};
 pub use environment::{EnvVariable, Environment};
 pub use host::HostObject;
 pub use object::{AsyncCallable, AsyncFunction, Callable, Enumerator, Null, Object, Range};
+pub use owned::OwnedValue;
 #[cfg(feature = "serde")]
 pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
 pub use value::Value;
@@ -80,11 +82,14 @@ pub enum RuntimeError {
         property: String,
     },
     /// 脚本主动抛出的错误值（`error(value)` / `assert(false, msg)`）。
-    Thrown(Value),
+    ///
+    /// 用 [`OwnedValue`] 而非 `Value`：`RuntimeError` 可以安全地跨出 VM 边界
+    /// （宿主线程、`pcall`、awaitable reject），不持有任何 `Gc` 句柄。
+    Thrown(OwnedValue),
 }
 
 impl RuntimeError {
-    pub(crate) fn thrown_value(&self) -> Option<&Value> {
+    pub(crate) fn thrown_value(&self) -> Option<&OwnedValue> {
         match self {
             RuntimeError::Thrown(value) => Some(value),
             _ => None,

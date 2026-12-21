@@ -3,10 +3,10 @@ use evalit::{Environment, Interpreter};
 
 use crate::support::{expect_compile_error, expect_runtime_error, init_logger};
 
-fn eval(script: &str) -> evalit::Value {
+fn eval(script: &str) -> evalit::OwnedValue {
     Interpreter::eval(script, Environment::new())
         .unwrap_or_else(|err| panic!("script should evaluate:\n{script}\n{err:?}"))
-        .unwrap_or(evalit::Value::Null)
+        .unwrap_or(evalit::OwnedValue::Null)
 }
 
 #[test]
@@ -148,7 +148,7 @@ async fn spawned_tasks_interleave_while_awaiting_host_futures() {
     let value = Interpreter::eval_async(script, env)
         .await
         .expect("script should evaluate");
-    assert_eq!(value, Some(evalit::Value::Bool(true)));
+    assert_eq!(value, Some(evalit::OwnedValue::Bool(true)));
 }
 
 #[test]

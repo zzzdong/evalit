@@ -26,7 +26,7 @@
 //!
 //! // 2️⃣ 执行：字节码 → 值（可重复执行，可挂护栏）
 //! let ret = script.run_blocking()?;
-//! assert_eq!(ret, Some(evalit::Value::Int(5050)));
+//! assert_eq!(ret, Some(evalit::OwnedValue::Int(5050)));
 //! # Ok::<_, evalit::Error<'static>>(())
 //! ```
 //!
@@ -35,7 +35,7 @@
 //! | Step | API | Description |
 //! |------|-----|-------------|
 //! | Compile | [`Script::compile`] | `&str` + `Environment` → `Script` (holds `Arc<Module>`) |
-//! | Run (sync) | [`Script::run_blocking`] | Blocking, returns `Result<Option<Value>, Error>` |
+//! | Run (sync) | [`Script::run_blocking`] | Blocking, returns `Result<Option<OwnedValue>, Error>` |
 //! | Run (async) | [`Script::run`] | `async`, `Send` future, suitable for `tokio::spawn` |
 //! | Run + convert | [`Script::run_blocking_as`] / [`Script::run_as`] | Convert result to `T: FromValue` |
 //! | Run + serde | [`Script::run_blocking_serde`] / [`Script::run_serde`] | Deserialize to `T: DeserializeOwned` |
@@ -55,7 +55,8 @@
 //! - [`Interpreter`] / [`eval`] / [`eval_async`] — convenience one-shot API
 //! - [`Environment`] — host variables & native function registry
 //! - [`VM`] — virtual machine (usually used via `Script`, not directly)
-//! - [`Value`] — runtime value representation
+//! - [`Value`] — runtime value representation (VM-internal, may hold GC handles)
+//! - [`OwnedValue`] — VM-independent owned snapshot safe to hand to the host
 //! - [`Error`] / [`RuntimeError`] — error types
 //! - [`FromValue`] / [`ToValue`] — Rust type ↔ script value conversion
 //!
@@ -75,7 +76,9 @@ pub use interpreter::{Interpreter, eval, eval_async};
 pub use script::Script;
 
 pub use runtime::vm::task::TaskId;
-pub use runtime::{Environment, NativeFunctionObject, Null, Object, RuntimeError, VM, Value};
+pub use runtime::{
+    Environment, NativeFunctionObject, Null, Object, OwnedValue, RuntimeError, VM, Value,
+};
 pub use runtime::{FromValue, HostObject, ToValue};
 #[cfg(feature = "serde")]
 pub use runtime::{from_value, json_to_value, to_value, value_to_json};

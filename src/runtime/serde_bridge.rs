@@ -43,6 +43,7 @@ use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, Serializer};
 
 use crate::RuntimeError;
 use crate::runtime::Object;
+use crate::runtime::OwnedValue;
 use crate::runtime::Value;
 use crate::runtime::gc::Gc;
 use crate::runtime::vm::VM;
@@ -1097,5 +1098,71 @@ impl Serialize for Value {
                 }
             }
         }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// OwnedValue 的 serde 序列化（跨 VM 边界的 JSON / 宿主侧读取）
+// ---------------------------------------------------------------------------
+
+impl Serialize for OwnedValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            OwnedValue::Null => serializer.serialize_unit(),
+            OwnedValue::Bool(b) => serializer.serialize_bool(*b),
+            OwnedValue::Int(i) => serializer.serialize_i64(*i),
+            OwnedValue::Float(f) => serializer.serialize_f64(*f),
+            OwnedValue::Char(c) => serializer.serialize_char(*c),
+            OwnedValue::String(s) => serializer.serialize_str(s.as_ref()),
+            OwnedValue::Array(items) | OwnedValue::Tuple(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            OwnedValue::Map(entries) | OwnedValue::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            OwnedValue::Table(entries) => {
+                let string_entries = entries
+                    .iter()
+                    .filter_map(|(key, value)| match key {
+                        OwnedValue::String(key) => Some((key.as_ref(), value)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut map = serializer.serialize_map(Some(string_entries.len()))?;
+                for (key, value) in string_entries {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            OwnedValue::Struct { fields, .. } => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            OwnedValue::Enum { .. } => Err(ser::Error::custom("an enum value cannot be serialized")),
+            OwnedValue::HostObject(host) => Err(ser::Error::custom(format!(
+                "a host object ({}) cannot be serialized",
+                host.type_name()
+            ))),
+        }
+    }
+}
+
+impl OwnedValue {
+    /// owned 值 → `serde_json::Value`（JSON 边界）。
+    pub fn to_json(&self) -> Result<serde_json::Value, RuntimeError> {
+        serde_json::to_value(self).map_err(|err| RuntimeError::internal(format!("json error: {err}")))
     }
 }

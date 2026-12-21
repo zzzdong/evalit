@@ -11,7 +11,7 @@
 //! ```
 use std::time::{Duration, Instant};
 
-use evalit::{Environment, RuntimeError, Value, compile};
+use evalit::{Environment, RuntimeError, compile};
 
 use crate::support::run_module;
 
@@ -90,7 +90,7 @@ fn guardrails_do_not_fire_on_normal_scripts() {
     .expect("must compile");
     assert_eq!(
         run_module(module, Environment::new()).unwrap(),
-        Value::from(5050i64)
+        5050i64
     );
 }
 
@@ -128,7 +128,7 @@ fn a_representative_workload_stays_within_budget() {
     let value = run_module(module, Environment::new()).unwrap();
     let elapsed = start.elapsed();
 
-    assert_eq!(value, Value::from(143i64));
+    assert_eq!(value, 143i64);
     assert!(
         elapsed <= budget,
         "workload took {elapsed:?}, budget is {budget:?}"
@@ -156,7 +156,7 @@ fn a_long_loop_stays_within_budget() {
     let value = run_module(module, Environment::new()).unwrap();
     let elapsed = start.elapsed();
 
-    assert_eq!(value, Value::from(20000i64 * 20001 / 2));
+    assert_eq!(value, 20000i64 * 20001 / 2);
     assert!(
         elapsed <= budget,
         "long loop took {elapsed:?}, budget is {budget:?}"
