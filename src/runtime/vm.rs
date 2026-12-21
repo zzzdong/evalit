@@ -23,8 +23,8 @@ use std::{
 };
 
 use super::{
-    Enumerator, EnvVariable, Environment, Object, OwnedValue, Range, RuntimeError, RuntimeFrame,
-    RuntimeTrace, Value,
+    Enumerator, EnvVariable, Environment, NativeFunctionObject, Object, OwnedValue, Range,
+    RuntimeError, RuntimeFrame, RuntimeTrace, Value,
     gc::{Gc, Heap, Trace},
     object::{ArrayObject, EnumObject, MapObject, StructObject, TableObject, TupleObject},
 };
@@ -168,6 +168,9 @@ pub struct VM {
     function_cache: BTreeMap<FunctionId, Gc<Object>>,
     /// 根栈：内建方法回调等同步重入期间用 `VM::root` 钉住的对象。
     roots: RootStack,
+    /// 内建回调（pcall / 数组高阶方法）的显式续体栈；最内层在末尾。
+    /// 续体里的 `Value` 是 GC 根（见 `VMRoots`/`heap_live_bytes`）。
+    continuations: Vec<Continuation>,
     step_limit: Option<u64>,
     deadline: Option<Instant>,
     memory_limit_bytes: Option<usize>,
@@ -206,6 +209,7 @@ impl VM {
             global_object: global_obj,
             function_cache: BTreeMap::new(),
             roots: root::new_root_stack(),
+            continuations: Vec::new(),
             step_limit: None,
             deadline: None,
             memory_limit_bytes: None,
@@ -374,8 +378,11 @@ impl VM {
 
             if let Err(err) = self.tick_guard() {
                 let pc = self.state.pc;
-                self.completed = true;
-                return Poll::Ready(Err(self.attach_trace(err, pc)));
+                if let Err(err) = self.handle_error(err, pc) {
+                    self.completed = true;
+                    return Poll::Ready(Err(err));
+                }
+                continue;
             }
 
             let inst_pc = self.state.pc;
@@ -389,6 +396,7 @@ impl VM {
             match opcode {
                 Opcode::Halt => {
                     self.completed = true;
+                    self.continuations.clear();
                     self.state.clear_after_completion();
                     return Poll::Ready(Ok(Some(Value::Null)));
                 }
@@ -396,13 +404,27 @@ impl VM {
                     let ret = match self.get_value(Operand::Register(RETURN_REGISTER)) {
                         Ok(ret) => ret,
                         Err(err) => {
-                            self.completed = true;
-                            return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
+                            if let Err(err) = self.handle_error(err, inst_pc) {
+                                self.completed = true;
+                                return Poll::Ready(Err(err));
+                            }
+                            continue;
                         }
                     };
+                    let was_callback = self.state.frames.last().is_some_and(|frame| frame.callback);
                     let closed = self.state.close_frame();
+                    if was_callback {
+                        if let Err(err) = self.resume_continuation(ret)
+                            && let Err(err) = self.handle_error(err, inst_pc)
+                        {
+                            self.completed = true;
+                            return Poll::Ready(Err(err));
+                        }
+                        continue;
+                    }
                     if !closed {
                         self.completed = true;
+                        self.continuations.clear();
                         self.state.clear_after_completion();
                         return Poll::Ready(Ok(Some(ret)));
                     }
@@ -411,8 +433,11 @@ impl VM {
                     let awaited = match self.get_value(operands[1]) {
                         Ok(awaited) => awaited,
                         Err(err) => {
-                            self.completed = true;
-                            return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
+                            if let Err(err) = self.handle_error(err, inst_pc) {
+                                self.completed = true;
+                                return Poll::Ready(Err(err));
+                            }
+                            continue;
                         }
                     };
                     match awaited {
@@ -421,40 +446,63 @@ impl VM {
                                 Poll::Ready(Ok(owned)) => match owned.to_value(self) {
                                     Ok(value) => {
                                         if let Err(err) = self.set_value(operands[0], value) {
-                                            self.completed = true;
-                                            return Poll::Ready(Err(
-                                                self.attach_trace(err, inst_pc)
-                                            ));
+                                            if let Err(err) = self.handle_error(err, inst_pc) {
+                                                self.completed = true;
+                                                return Poll::Ready(Err(err));
+                                            }
+                                            continue;
                                         }
                                         self.state.jump_offset(1);
                                     }
                                     Err(err) => {
-                                        self.completed = true;
-                                        return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
+                                        if let Err(err) = self.handle_error(err, inst_pc) {
+                                            self.completed = true;
+                                            return Poll::Ready(Err(err));
+                                        }
+                                        continue;
                                     }
                                 },
                                 Poll::Ready(Err(err)) => {
-                                    self.completed = true;
-                                    return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
+                                    if let Err(err) = self.handle_error(err, inst_pc) {
+                                        self.completed = true;
+                                        return Poll::Ready(Err(err));
+                                    }
+                                    continue;
                                 }
-                                Poll::Pending => return Poll::Pending,
+                                Poll::Pending => {
+                                    if self.continuations.is_empty() {
+                                        return Poll::Pending;
+                                    }
+                                    // 回调续体内不能挂起（与同步路径同一错误语义）。
+                                    let err = RuntimeError::CannotSuspend {
+                                        message: "cannot await a pending host awaitable inside a native callback; return to the host executor and await outside the callback".to_string(),
+                                    };
+                                    if let Err(err) = self.handle_error(err, inst_pc) {
+                                        self.completed = true;
+                                        return Poll::Ready(Err(err));
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         other => {
-                            self.completed = true;
-                            return Poll::Ready(Err(self.attach_trace(
-                                RuntimeError::InvalidAwaitable {
-                                    got: other.type_name().to_string(),
-                                },
-                                inst_pc,
-                            )));
+                            let err = RuntimeError::InvalidAwaitable {
+                                got: other.type_name().to_string(),
+                            };
+                            if let Err(err) = self.handle_error(err, inst_pc) {
+                                self.completed = true;
+                                return Poll::Ready(Err(err));
+                            }
+                            continue;
                         }
                     }
                 }
                 _ => {
-                    if let Err(err) = self.exec_instruction(&inst) {
+                    if let Err(err) = self.exec_instruction(&inst)
+                        && let Err(err) = self.handle_error(err, inst_pc)
+                    {
                         self.completed = true;
-                        return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
+                        return Poll::Ready(Err(err));
                     }
                 }
             }
@@ -490,16 +538,6 @@ impl VM {
             return args[..count].to_vec();
         }
         args.to_vec()
-    }
-
-    /// 以回调适配规则调用脚本/原生可调用值（`pcall` 与宿主显式调用不走这里）。
-    pub(crate) fn call_callback(
-        &mut self,
-        callable: Value,
-        args: &[Value],
-    ) -> Result<Value, RuntimeError> {
-        let adapted = self.callback_args(&callable, args);
-        self.call_value(callable, &adapted)
     }
 
     fn call_value_inner(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -538,8 +576,25 @@ impl VM {
                 _ => unreachable!("function kind checked above"),
             }
         };
+        if matches!(&native, NativeFunctionObject::Builtin(spec) if spec.name == "pcall") {
+            return self.pcall_host_sync(args);
+        }
         let program = self.program.clone();
         native.call(self, Value::Null, args, &program)
+    }
+
+    /// 宿主通过 `VM::call_value` 调用 pcall 函数值时的同步入口（脚本内的 pcall
+    /// 走续体；这里只多一层 `call_value` 重入，回调内部仍由续体驱动）。
+    fn pcall_host_sync(&mut self, args: &[Value]) -> Result<Value, RuntimeError> {
+        let Some(callable) = args.first().cloned() else {
+            return Err(RuntimeError::invalid_argument_count(1, 0));
+        };
+        let outcome = self.call_value(callable, &args[1..]);
+        let result = match outcome {
+            Ok(value) => vec![Value::Bool(true), value],
+            Err(err) => vec![Value::Bool(false), stdlib::error_value(self, err)?],
+        };
+        Ok(self.new_array(result))
     }
 
     fn invoke_script_sync(
@@ -579,6 +634,7 @@ impl VM {
         let saved_rbp = self.state.rbp;
         let saved_registers = self.state.registers.clone();
         let base_depth = self.state.frames.len();
+        let cont_base = self.continuations.len();
 
         // 把旧寄存器压进数据栈，作为嵌套执行期间的 GC 根。
         for value in &saved_registers {
@@ -590,7 +646,7 @@ impl VM {
 
         let result = (|| -> Result<Value, RuntimeError> {
             self.state.open_frame_with_closure(entry, Some(closure))?;
-            self.run_sync_until_depth(base_depth)
+            self.run_sync_until_depth(base_depth, cont_base)
         })();
 
         self.state.frames.truncate(base_depth);
@@ -610,75 +666,113 @@ impl VM {
         }
     }
 
-    /// 同步执行到帧深度回到 `base_depth`（供 `call_value` / `pcall` 使用）。
-    fn run_sync_until_depth(&mut self, base_depth: usize) -> Result<Value, RuntimeError> {
+    /// 同步执行到帧深度回到 `base_depth`（供宿主 `call_value` 重入使用）。
+    ///
+    /// 宿主主动调用的脚本函数仍带着外层调用者的 `cont_base`；错误只会展开本层
+    /// 新建的续体（`continuations.len() > cont_base`），不会误触发外层脚本的 pcall。
+    fn run_sync_until_depth(
+        &mut self,
+        base_depth: usize,
+        cont_base: usize,
+    ) -> Result<Value, RuntimeError> {
         loop {
             if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect_inner();
             }
             let inst_pc = self.state.pc;
-            // 与主循环共享同一份 guard_steps / 阈值：pcall / 回调重入里的指令
-            // 同样计入全局步数、超时与内存预算，不能靠重入绕过护栏。
-            self.tick_guard()
-                .map_err(|err| self.attach_trace(err, inst_pc))?;
+            // 与主循环共享同一份 guard_steps / 阈值：重入里的指令同样计入全局
+            // 步数、超时与内存预算，不能靠重入绕过护栏。
+            if let Err(err) = self.tick_guard() {
+                self.handle_error_until(err, inst_pc, cont_base)?;
+                continue;
+            }
 
-            let inst = self
-                .program
-                .instructions
-                .get(inst_pc)
-                .cloned()
-                .ok_or_else(|| {
-                    self.attach_trace(
-                        RuntimeError::internal("pc out of bounds during nested call"),
-                        inst_pc,
-                    )
-                })?;
+            let Some(inst) = self.program.instructions.get(inst_pc).cloned() else {
+                self.handle_error_until(
+                    RuntimeError::internal("pc out of bounds during nested call"),
+                    inst_pc,
+                    cont_base,
+                )?;
+                continue;
+            };
 
             match inst.opcode {
                 Opcode::Ret => {
-                    let ret = self
-                        .get_value(Operand::Register(RETURN_REGISTER))
-                        .map_err(|err| self.attach_trace(err, inst_pc))?;
+                    let ret = match self.get_value(Operand::Register(RETURN_REGISTER)) {
+                        Ok(ret) => ret,
+                        Err(err) => {
+                            self.handle_error_until(err, inst_pc, cont_base)?;
+                            continue;
+                        }
+                    };
+                    let was_callback = self.state.frames.len() > base_depth
+                        && self.state.frames.last().is_some_and(|frame| frame.callback);
                     let closed = self.state.close_frame();
+                    if was_callback {
+                        if let Err(err) = self.resume_continuation(ret) {
+                            self.handle_error_until(err, inst_pc, cont_base)?;
+                        }
+                        continue;
+                    }
                     if !closed || self.state.frames.len() <= base_depth {
                         return Ok(ret);
                     }
                 }
                 Opcode::Halt => {
-                    return Err(self.attach_trace(
+                    self.handle_error_until(
                         RuntimeError::internal("script halted during nested call"),
                         inst_pc,
-                    ));
+                        cont_base,
+                    )?;
+                    continue;
                 }
                 Opcode::Await => {
-                    let awaited = self
-                        .get_value(inst.operands[1])
-                        .map_err(|err| self.attach_trace(err, inst_pc))?;
-                    let owned = match awaited {
-                        Value::HostAwaitable(awaitable) => awaitable
-                            .poll_blocking(
-                                "cannot await a pending host awaitable inside a native callback; return to the host executor and await outside the callback",
-                            )
-                            .map_err(|err| self.attach_trace(err, inst_pc))?,
-                        other => {
-                            return Err(self.attach_trace(
-                                RuntimeError::InvalidAwaitable {
-                                    got: other.type_name().to_string(),
-                                },
-                                inst_pc,
-                            ));
+                    let awaited = match self.get_value(inst.operands[1]) {
+                        Ok(awaited) => awaited,
+                        Err(err) => {
+                            self.handle_error_until(err, inst_pc, cont_base)?;
+                            continue;
                         }
                     };
-                    let value = owned
-                        .to_value(self)
-                        .map_err(|err| self.attach_trace(err, inst_pc))?;
-                    self.set_value(inst.operands[0], value)
-                        .map_err(|err| self.attach_trace(err, inst_pc))?;
+                    let owned = match awaited {
+                        Value::HostAwaitable(awaitable) => {
+                            match awaitable.poll_blocking(
+                                "cannot await a pending host awaitable inside a native callback; return to the host executor and await outside the callback",
+                            ) {
+                                Ok(owned) => owned,
+                                Err(err) => {
+                                    self.handle_error_until(err, inst_pc, cont_base)?;
+                                    continue;
+                                }
+                            }
+                        }
+                        other => {
+                            let err = RuntimeError::InvalidAwaitable {
+                                got: other.type_name().to_string(),
+                            };
+                            self.handle_error_until(err, inst_pc, cont_base)?;
+                            continue;
+                        }
+                    };
+                    let value = match owned.to_value(self) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            self.handle_error_until(err, inst_pc, cont_base)?;
+                            continue;
+                        }
+                    };
+                    if let Err(err) = self.set_value(inst.operands[0], value) {
+                        self.handle_error_until(err, inst_pc, cont_base)?;
+                        continue;
+                    }
                     self.state.jump_offset(1);
                 }
-                _ => self
-                    .exec_instruction(&inst)
-                    .map_err(|err| self.attach_trace(err, inst_pc))?,
+                _ => {
+                    if let Err(err) = self.exec_instruction(&inst) {
+                        self.handle_error_until(err, inst_pc, cont_base)?;
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -900,6 +994,7 @@ impl VM {
             env,
             roots,
             program,
+            continuations,
             ..
         } = self;
         let mut roots_guard = VMRoots {
@@ -909,6 +1004,7 @@ impl VM {
             env,
             roots,
             program,
+            continuations,
         };
         heap.collect(&mut roots_guard);
     }
@@ -979,6 +1075,11 @@ impl VM {
         for value in &self.state.registers {
             account_value(value, &mut bytes, &mut worklist, &mut visited);
         }
+        for continuation in &self.continuations {
+            continuation.trace_values(&mut |value| {
+                account_value(value, &mut bytes, &mut worklist, &mut visited);
+            });
+        }
         for frame in &self.state.frames {
             if let Some(gc) = frame.closure
                 && visited.insert(gc)
@@ -1041,15 +1142,15 @@ impl VM {
     /// 分流后重入链上不再有大栈帧，`MAX_NATIVE_CALL_DEPTH` 才有实用空间。
     fn exec_instruction(&mut self, inst: &Bytecode) -> Result<(), RuntimeError> {
         match inst.opcode {
-            Opcode::CallMethod => {
-                self.exec_call_method(&inst.operands)?;
-                self.state.jump_offset(1);
-                Ok(())
-            }
-            Opcode::CallNative => {
-                self.exec_call_native(&inst.operands)?;
-                self.state.jump_offset(1);
-                Ok(())
+            // 两类会执行回调的调用指令在这里分流：内建 pcall/数组高阶方法走显式
+            // 续体（不开 Rust 递归），由 step 函数自行推进 pc 或打开回调帧。
+            Opcode::CallMethod => self.exec_call_method_step(&inst.operands),
+            Opcode::CallNative => self.exec_call_native_step(&inst.operands),
+            Opcode::CallEx => {
+                if self.try_start_call_ex_pcall(inst)? {
+                    return Ok(());
+                }
+                self.run_instruction(inst)
             }
             _ => self.run_instruction(inst),
         }
@@ -1701,11 +1802,11 @@ impl VM {
                 }
             }
 
-            // Object Method Call
-            Opcode::CallMethod => self.exec_call_method(operands)?,
+            // Object Method Call / Native call：正常由 `exec_instruction` 分流；
+            // 这里保留防御性分派，避免直接调用 `run_instruction` 时误落到 unsupported。
+            Opcode::CallMethod => return self.exec_call_method_step(operands),
 
-            // Native method call
-            Opcode::CallNative => self.exec_call_native(operands)?,
+            Opcode::CallNative => return self.exec_call_native_step(operands),
 
             opcode => {
                 return Err(RuntimeError::internal(format!(
@@ -1718,43 +1819,487 @@ impl VM {
         Ok(())
     }
 
-    /// 执行 `CallMethod` 的调用动作（不推进 pc，由调用方推进）。
-    fn exec_call_method(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
-        let object = self.get_value(operands[0])?;
-        // 方法键：非负是内建方法 id（零名字分派），负数是宿主方法
-        // （编码的是常量池下标的补码）。
-        let method_key = operands[1].as_immd();
-        let arg_count = operands[2].as_immd() as usize;
-        // 从栈上取实参（按 rsp-1-i 逆序入栈，这里按顺序读回）。
-        let mut args = Vec::with_capacity(arg_count);
-        for i in 0..arg_count {
-            let arg = self.state.call_arg(i, arg_count)?;
-            args.push(arg);
+    /// 当前调用指令处的调用者状态快照（必须在推进 pc / 压回调实参之前取）。
+    fn caller_state(&self) -> CallerState {
+        CallerState {
+            pc: self.state.pc,
+            rsp: self.state.rsp,
+            rbp: self.state.rbp,
+            depth: self.state.frames.len(),
+        }
+    }
+
+    /// 续体完成：恢复调用者栈指针/帧基址，把结果放进 R0 并跳到调用指令下一条。
+    fn finish_continuation(
+        &mut self,
+        caller: CallerState,
+        result: Value,
+    ) -> Result<(), RuntimeError> {
+        self.state.rsp = caller.rsp;
+        self.state.rbp = caller.rbp;
+        self.state.set_register(RETURN_REGISTER, result)?;
+        self.state.pc = caller.pc + 1;
+        Ok(())
+    }
+
+    /// pcall 完成：`[ok, value]`。
+    fn finish_pcall(
+        &mut self,
+        caller: CallerState,
+        ok: bool,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        let result = self.new_array(vec![Value::Bool(ok), value]);
+        self.finish_continuation(caller, result)
+    }
+
+    /// 打开回调：脚本函数打开 `callback` 帧并返回 `None`；原生函数同步执行并返回
+    /// `Some(value)`（不产生 Rust 递归，除非宿主原生函数自己调用 `VM::call_value`）。
+    fn open_cont_callback(
+        &mut self,
+        callable: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, RuntimeError> {
+        let Value::Object(obj) = callable else {
+            return Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Call,
+                format!("value is not callable: {callable:?}"),
+            ));
+        };
+        enum Kind {
+            Script(FunctionId, usize),
+            Native(NativeFunctionObject),
+        }
+        let kind = {
+            let borrowed = obj.borrow();
+            match &*borrowed {
+                Object::Function(func) => Kind::Script(func.id, func.param_count),
+                Object::NativeFunction(nf) => Kind::Native(nf.clone()),
+                other => {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Call,
+                        format!("{} is not callable", other.type_name()),
+                    ));
+                }
+            }
+        };
+        match kind {
+            Kind::Script(func_id, param_count) => {
+                if param_count != args.len() {
+                    return Err(RuntimeError::invalid_argument_count(
+                        param_count,
+                        args.len(),
+                    ));
+                }
+                let Some(entry) = self.program.symtab.get(&func_id).copied() else {
+                    return Err(RuntimeError::SymbolNotFound {
+                        name: format!("{func_id:?}"),
+                    });
+                };
+                let saved_rsp = self.state.rsp;
+                for arg in args.iter().rev() {
+                    if let Err(err) = self.state.push(arg.clone()) {
+                        self.state.rsp = saved_rsp;
+                        return Err(err);
+                    }
+                }
+                if let Err(err) = self.state.open_callback_frame(entry, Some(*obj)) {
+                    self.state.rsp = saved_rsp;
+                    return Err(err);
+                }
+                Ok(None)
+            }
+            Kind::Native(nf) => {
+                let program = self.program.clone();
+                let ret = nf.call(self, Value::Null, args, &program)?;
+                Ok(Some(ret))
+            }
+        }
+    }
+
+    /// 回调返回后恢复内建操作；可能继续发起下一个回调（原生回调同步完成时循环），
+    /// 直到操作结束并写回结果，或打开下一个脚本回调帧。
+    fn resume_continuation(&mut self, ret: Value) -> Result<(), RuntimeError> {
+        let mut ret = ret;
+        loop {
+            let Some(mut continuation) = self.continuations.pop() else {
+                return Err(RuntimeError::internal(
+                    "callback returned without an active continuation",
+                ));
+            };
+            let caller = continuation.caller();
+            self.state.rsp = caller.rsp;
+            self.state.rbp = caller.rbp;
+
+            let Continuation::Array {
+                op,
+                predicate,
+                elements,
+                index,
+                acc,
+                results,
+                ..
+            } = &mut continuation
+            else {
+                // pcall 回调成功返回：[true, value]。
+                return self.finish_pcall(caller, true, ret);
+            };
+            let op = *op;
+
+            let done_result: Option<Value> = match op {
+                CallbackOp::Map => {
+                    results.push(ret);
+                    *index += 1;
+                    if *index >= elements.len() {
+                        Some(self.new_array(std::mem::take(results)))
+                    } else {
+                        None
+                    }
+                }
+                CallbackOp::Filter => {
+                    if ret.is_truthy() {
+                        results.push(elements[*index].clone());
+                    }
+                    *index += 1;
+                    if *index >= elements.len() {
+                        Some(self.new_array(std::mem::take(results)))
+                    } else {
+                        None
+                    }
+                }
+                CallbackOp::Find => {
+                    if ret.is_truthy() {
+                        Some(elements[*index].clone())
+                    } else {
+                        *index += 1;
+                        if *index >= elements.len() {
+                            Some(Value::Null)
+                        } else {
+                            None
+                        }
+                    }
+                }
+                CallbackOp::FindIndex => {
+                    if ret.is_truthy() {
+                        Some(Value::Int(*index as i64))
+                    } else {
+                        *index += 1;
+                        if *index >= elements.len() {
+                            Some(Value::Int(-1))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                CallbackOp::ForEach => {
+                    *index += 1;
+                    if *index >= elements.len() {
+                        Some(Value::Null)
+                    } else {
+                        None
+                    }
+                }
+                CallbackOp::Every => {
+                    if !ret.is_truthy() {
+                        Some(Value::Bool(false))
+                    } else {
+                        *index += 1;
+                        if *index >= elements.len() {
+                            Some(Value::Bool(true))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                CallbackOp::Some => {
+                    if ret.is_truthy() {
+                        Some(Value::Bool(true))
+                    } else {
+                        *index += 1;
+                        if *index >= elements.len() {
+                            Some(Value::Bool(false))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                CallbackOp::Reduce => {
+                    *acc = ret;
+                    *index += 1;
+                    if *index >= elements.len() {
+                        Some(acc.clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(result) = done_result {
+                return self.finish_continuation(caller, result);
+            }
+
+            // 继续下一个回调：回调实参按声明参数个数适配（map 可只声明 |x|）。
+            let callback_args = match op {
+                CallbackOp::Reduce => vec![
+                    acc.clone(),
+                    elements[*index].clone(),
+                    Value::Int(*index as i64),
+                ],
+                _ => vec![elements[*index].clone(), Value::Int(*index as i64)],
+            };
+            let adapted = self.callback_args(predicate, &callback_args);
+            let callable = predicate.clone();
+            self.continuations.push(continuation);
+            match self.open_cont_callback(&callable, &adapted)? {
+                Some(value) => {
+                    ret = value;
+                    continue;
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// 错误传播/捕获：按续体栈从内到外展开。`pcall` 续体捕获错误并变成
+    /// `[false, message]` 继续执行；数组高阶方法不捕获，丢弃续体并继续向外传播。
+    fn handle_error(&mut self, error: RuntimeError, pc: usize) -> Result<(), RuntimeError> {
+        self.handle_error_until(error, pc, 0)
+    }
+
+    fn handle_error_until(
+        &mut self,
+        error: RuntimeError,
+        pc: usize,
+        cont_base: usize,
+    ) -> Result<(), RuntimeError> {
+        let mut traced = self.attach_trace(error, pc);
+        while self.continuations.len() > cont_base {
+            let Some(continuation) = self.continuations.pop() else {
+                break;
+            };
+            let caller = continuation.caller();
+            self.state.frames.truncate(caller.depth);
+            self.state.rsp = caller.rsp;
+            self.state.rbp = caller.rbp;
+            if matches!(continuation, Continuation::Pcall { .. }) {
+                let value = match super::vm::stdlib::error_value(self, traced.clone()) {
+                    Ok(value) => value,
+                    Err(next) => {
+                        traced = self.attach_trace(next, caller.pc);
+                        continue;
+                    }
+                };
+                return self.finish_pcall(caller, false, value);
+            }
+            // 数组高阶方法错误向上冒泡：回到调用点（outer pcall 仍可捕获）。
+            self.state.pc = caller.pc.saturating_add(1);
+        }
+        Err(traced)
+    }
+
+    /// 启动 `pcall(callable, args...)`：脚本可调用值走回调帧 + 续体；原生/不可调用
+    /// 值同步执行并直接得到 `[bool, value]`。
+    fn start_pcall(&mut self, args: Vec<Value>) -> Result<(), RuntimeError> {
+        let caller = self.caller_state();
+        if args.is_empty() {
+            return Err(RuntimeError::invalid_argument_count(1, 0));
+        }
+        let callable = args[0].clone();
+        let call_args = args[1..].to_vec();
+
+        let Value::Object(obj) = &callable else {
+            let err = RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Call,
+                format!("value is not callable: {callable:?}"),
+            );
+            let value = stdlib::error_value(self, err)?;
+            return self.finish_pcall(caller, false, value);
+        };
+        enum Kind {
+            Script(usize),
+            Native(NativeFunctionObject),
+            NotCallable(String),
+        }
+        let kind = {
+            let borrowed = obj.borrow();
+            match &*borrowed {
+                Object::Function(func) => Kind::Script(func.param_count),
+                Object::NativeFunction(nf) => Kind::Native(nf.clone()),
+                other => Kind::NotCallable(other.type_name().to_string()),
+            }
+        };
+        match kind {
+            Kind::NotCallable(type_name) => {
+                let err = RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Call,
+                    format!("{type_name} is not callable"),
+                );
+                let value = stdlib::error_value(self, err)?;
+                self.finish_pcall(caller, false, value)
+            }
+            Kind::Native(nf) => {
+                let program = self.program.clone();
+                let outcome = nf.call(self, Value::Null, &call_args, &program);
+                match outcome {
+                    Ok(value) => self.finish_pcall(caller, true, value),
+                    Err(err) => {
+                        let value = stdlib::error_value(self, err)?;
+                        self.finish_pcall(caller, false, value)
+                    }
+                }
+            }
+            Kind::Script(param_count) => {
+                if param_count != call_args.len() {
+                    let err = RuntimeError::invalid_argument_count(param_count, call_args.len());
+                    let value = stdlib::error_value(self, err)?;
+                    return self.finish_pcall(caller, false, value);
+                }
+                self.continuations.push(Continuation::Pcall {
+                    caller,
+                    callable: callable.clone(),
+                    args: call_args.clone(),
+                });
+                // 打开失败（如栈溢出）留给 handle_error 的 pcall 分支捕获。
+                match self.open_cont_callback(&callable, &call_args)? {
+                    Some(value) => {
+                        // 不应出现（脚本函数只会开帧），防御性处理为成功结果。
+                        self.resume_continuation(value)
+                    }
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// 启动数组高阶方法：校验 arity/receiver，快照元素并建立续体，随后发起第一次回调。
+    fn start_array_continuation(
+        &mut self,
+        op: CallbackOp,
+        receiver: Value,
+        args: Vec<Value>,
+    ) -> Result<(), RuntimeError> {
+        let caller = self.caller_state();
+        let (predicate, initial) = match op {
+            CallbackOp::Reduce => {
+                if args.is_empty() {
+                    return Err(RuntimeError::invalid_argument_count(1, 0));
+                }
+                (args[0].clone(), args.get(1).cloned())
+            }
+            _ => {
+                if args.len() != 1 {
+                    return Err(RuntimeError::invalid_argument_count(1, args.len()));
+                }
+                (args[0].clone(), None)
+            }
+        };
+        let elements = match &receiver {
+            Value::Object(gc) => {
+                let borrowed = gc.borrow();
+                match &*borrowed {
+                    Object::Array(arr) => arr.as_slice().to_vec(),
+                    _ => return Err(builtin::wrong_receiver_for(&receiver, "Array")),
+                }
+            }
+            _ => return Err(builtin::wrong_receiver_for(&receiver, "Array")),
+        };
+
+        let (index, acc) = match op {
+            CallbackOp::Reduce => match initial {
+                Some(value) => (0, value),
+                None => {
+                    if let Some(first) = elements.first() {
+                        (1, first.clone())
+                    } else {
+                        (0, Value::Null)
+                    }
+                }
+            },
+            _ => (0, Value::Null),
+        };
+
+        if elements.is_empty() {
+            let result = match op {
+                CallbackOp::Reduce => acc,
+                CallbackOp::Map | CallbackOp::Filter => self.new_array(Vec::new()),
+                CallbackOp::Find | CallbackOp::ForEach => Value::Null,
+                CallbackOp::FindIndex => Value::Int(-1),
+                CallbackOp::Every => Value::Bool(true),
+                CallbackOp::Some => Value::Bool(false),
+            };
+            return self.finish_continuation(caller, result);
+        }
+        // reduce 无 initial 且只有一个元素：start_idx=1，直接返回首元素。
+        if op == CallbackOp::Reduce && index >= elements.len() {
+            return self.finish_continuation(caller, acc);
         }
 
-        let ret = if method_key >= 0 {
+        let callback_args = match op {
+            CallbackOp::Reduce => vec![
+                acc.clone(),
+                elements[index].clone(),
+                Value::Int(index as i64),
+            ],
+            _ => vec![elements[index].clone(), Value::Int(index as i64)],
+        };
+        let adapted = self.callback_args(&predicate, &callback_args);
+        let mut continuation = Continuation::Array {
+            caller,
+            op,
+            predicate: predicate.clone(),
+            elements,
+            index,
+            acc,
+            results: Vec::new(),
+        };
+        // `acc` 可能在回调中变化；第一组实参已按当前值构造。
+        let _ = &mut continuation;
+        self.continuations.push(continuation);
+        match self.open_cont_callback(&predicate, &adapted)? {
+            Some(value) => self.resume_continuation(value),
+            None => Ok(()),
+        }
+    }
+
+    /// `CallMethod` 执行：内建回调方法转续体；其余同步调用后推进 pc。
+    fn exec_call_method_step(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
+        let object = self.get_value(operands[0])?;
+        let method_key = operands[1].as_immd();
+        let arg_count = operands[2].as_immd() as usize;
+        let mut args = Vec::with_capacity(arg_count);
+        for i in 0..arg_count {
+            args.push(self.state.call_arg(i, arg_count)?);
+        }
+
+        if method_key >= 0 {
             let index = method_key as usize;
             if index >= builtin::BUILTIN_METHODS.len() {
                 return Err(RuntimeError::internal(format!(
                     "invalid builtin method id {method_key}"
                 )));
             }
+            let method = builtin::BUILTIN_METHODS[index].method;
+            if let Some(op) = CallbackOp::from_method(method) {
+                return self.start_array_continuation(op, object, args);
+            }
             let spec = builtin::BUILTIN_METHODS[index].spec;
-            // NativeSpec 零名字分派：直接取静态入口。
             let program = self.program.clone();
-            (spec.call)(self, object, &args, &program)?
+            let ret = (spec.call)(self, object, &args, &program)?;
+            self.state.set_register(RETURN_REGISTER, ret)?;
+            self.state.jump_offset(1);
+            Ok(())
         } else {
-            // 宿主方法：按名字在**接收者**的方法表里找。
+            // 宿主方法：按名字在接收者的方法表里找。
             let const_index = (-(method_key + 1)) as usize;
             let name = self.load_string(Operand::new_immd(const_index as isize))?;
-            self.call_host_method(object, &name, &args)?
-        };
-        self.state.set_register(RETURN_REGISTER, ret)?;
-        Ok(())
+            let ret = self.call_host_method(object, &name, &args)?;
+            self.state.set_register(RETURN_REGISTER, ret)?;
+            self.state.jump_offset(1);
+            Ok(())
+        }
     }
 
-    /// 执行 `CallNative` 的调用动作（不推进 pc，由调用方推进）。
-    fn exec_call_native(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
+    /// `CallNative` 执行：内建 `pcall` 转续体；其余同步调用后推进 pc。
+    fn exec_call_native_step(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
         let func = self.get_value(operands[0])?;
         let arg_count = operands[1].as_immd() as usize;
         let Value::Object(native_obj) = func else {
@@ -1762,21 +2307,49 @@ impl VM {
         };
         let mut args = Vec::with_capacity(arg_count);
         for i in 0..arg_count {
-            let arg = self.state.call_arg(i, arg_count)?;
-            args.push(arg);
+            args.push(self.state.call_arg(i, arg_count)?);
         }
-        let ret = {
+        let native = {
             let obj = native_obj.borrow();
-            if let Object::NativeFunction(nf) = &*obj {
-                // NativeSpec 零名字分派：直接调用 spec.call
-                let program = self.program.clone();
-                nf.call(self, Value::Null, &args, &program)?
-            } else {
-                return Err(RuntimeError::invalid_operand(operands[0]));
+            match &*obj {
+                Object::NativeFunction(nf) => nf.clone(),
+                _ => return Err(RuntimeError::invalid_operand(operands[0])),
             }
         };
+        if matches!(&native, NativeFunctionObject::Builtin(spec) if spec.name == "pcall") {
+            return self.start_pcall(args);
+        }
+        let program = self.program.clone();
+        let ret = native.call(self, Value::Null, &args, &program)?;
         self.state.set_register(RETURN_REGISTER, ret)?;
+        self.state.jump_offset(1);
         Ok(())
+    }
+
+    /// `CallEx` 的原生 `pcall` 值调用也走续体；不是则返回 `false` 交给常规路径。
+    fn try_start_call_ex_pcall(&mut self, inst: &Bytecode) -> Result<bool, RuntimeError> {
+        let argc = inst.operands[1].as_immd();
+        if argc < 0 {
+            return Err(RuntimeError::internal("negative argument count"));
+        }
+        let argc = argc as usize;
+        let callable = self.get_value(inst.operands[0])?;
+        let Value::Object(obj) = &callable else {
+            return Ok(false);
+        };
+        let is_pcall = {
+            let borrowed = obj.borrow();
+            matches!(&*borrowed, Object::NativeFunction(NativeFunctionObject::Builtin(spec)) if spec.name == "pcall")
+        };
+        if !is_pcall {
+            return Ok(false);
+        }
+        let mut args = Vec::with_capacity(argc);
+        for i in 0..argc {
+            args.push(self.state.call_arg(i, argc)?);
+        }
+        self.start_pcall(args)?;
+        Ok(true)
     }
 
     /// 按 `FunctionId` 构造脚本函数值（用于宿主 `Session::call_function` /
@@ -2121,6 +2694,118 @@ impl VM {
     }
 }
 
+/// 调用内建回调前的调用者状态快照（pc/rsp/rbp/帧深度）。
+#[derive(Debug, Clone, Copy)]
+struct CallerState {
+    /// 触发内建操作的字节码指令 pc（CallNative/CallMethod/CallEx）。
+    pc: usize,
+    /// 调用指令处的 rsp（实参/备份已压栈，尚未清理）。
+    rsp: usize,
+    /// 调用指令处的 rbp（当前脚本帧基址）。
+    rbp: usize,
+    /// 调用指令处的帧深度；错误展开时回退到这里。
+    depth: usize,
+}
+
+/// 数组高阶方法（由 VM 续体驱动，不再经 Rust 递归重入脚本）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallbackOp {
+    Map,
+    Filter,
+    Find,
+    FindIndex,
+    ForEach,
+    Every,
+    Some,
+    Reduce,
+}
+
+impl CallbackOp {
+    fn from_method(method: builtin::BuiltinMethod) -> Option<Self> {
+        use builtin::BuiltinMethod;
+        match method {
+            BuiltinMethod::Map => Some(CallbackOp::Map),
+            BuiltinMethod::Filter => Some(CallbackOp::Filter),
+            BuiltinMethod::Find => Some(CallbackOp::Find),
+            BuiltinMethod::FindIndex => Some(CallbackOp::FindIndex),
+            BuiltinMethod::ForEach => Some(CallbackOp::ForEach),
+            BuiltinMethod::Every => Some(CallbackOp::Every),
+            BuiltinMethod::Some => Some(CallbackOp::Some),
+            BuiltinMethod::Reduce => Some(CallbackOp::Reduce),
+            _ => None,
+        }
+    }
+}
+
+/// 内建回调的显式续体：替代 native 回调里 `call_value` 的 Rust 递归。
+///
+/// 每次需要调用脚本回调时，续体保存快照/中间值并打开一个 `callback` 帧；回调
+/// `Ret` 后由 `resume_continuation` 恢复并继续，直到操作完成，再把结果写入 R0
+/// 并跳到调用指令的下一条。续体里的 `Value` 都是 GC 根。
+#[derive(Debug)]
+enum Continuation {
+    /// `pcall(callable, args...)`：成功/失败都汇成 `[bool, value]`。
+    Pcall {
+        caller: CallerState,
+        callable: Value,
+        args: Vec<Value>,
+    },
+    /// 数组高阶方法：map/filter/find/find_index/for_each/every/some/reduce。
+    Array {
+        caller: CallerState,
+        op: CallbackOp,
+        predicate: Value,
+        elements: Vec<Value>,
+        /// 下一次要回调的元素下标。
+        index: usize,
+        /// reduce 累加器；其它操作未使用。
+        acc: Value,
+        /// map 结果 / filter 保留元素。
+        results: Vec<Value>,
+    },
+}
+
+impl Continuation {
+    fn caller(&self) -> CallerState {
+        match self {
+            Continuation::Pcall { caller, .. } | Continuation::Array { caller, .. } => *caller,
+        }
+    }
+
+    fn trace_values(&self, f: &mut impl FnMut(&Value)) {
+        match self {
+            Continuation::Pcall {
+                callable,
+                args,
+                caller: _,
+            } => {
+                f(callable);
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Continuation::Array {
+                op: _,
+                predicate,
+                elements,
+                index: _,
+                acc,
+                results,
+                caller: _,
+            } => {
+                f(predicate);
+                for element in elements {
+                    f(element);
+                }
+                f(acc);
+                for result in results {
+                    f(result);
+                }
+            }
+        }
+    }
+}
+
 /// 计算当前状态下需要作为 GC 根扫描的数据栈下标。
 ///
 /// 每个帧（含主程序）有局部窗口 `[base, base + stack_size)`：只扫描该帧当前/
@@ -2196,11 +2881,20 @@ struct VMRoots<'a> {
     env: &'a Environment,
     roots: &'a RootStack,
     program: &'a Module,
+    continuations: &'a [Continuation],
 }
 
 impl Trace for VMRoots<'_> {
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
         self.state.trace_into(self.program, worklist);
+        // 内建回调续体里的快照元素 / 回调对象 / 累加器 / 中间结果都是 GC 根。
+        for continuation in self.continuations {
+            continuation.trace_values(&mut |value| {
+                if let Value::Object(gc) = value {
+                    gc.trace(worklist);
+                }
+            });
+        }
         // 全局对象
         self.global_object.trace(worklist);
         for gc in self.function_cache.values() {
@@ -2238,6 +2932,8 @@ struct Frame {
     closure: Option<Gc<Object>>,
     /// 帧入口 `AddC rsp += n` 分配的局部槽数量；GC 只扫描该窗口内的活跃槽。
     stack_size: usize,
+    /// 该帧是否是内建回调（pcall / 数组高阶方法）的脚本回调帧；返回时恢复续体。
+    callback: bool,
 }
 
 /// State
@@ -2349,9 +3045,24 @@ impl State {
             base: self.rsp,
             closure,
             stack_size: 0,
+            callback: false,
         });
         self.rbp = self.rsp;
         self.jump(callee_pc);
+        Ok(())
+    }
+
+    /// 打开一个由 VM 续体驱动的脚本回调帧；`Ret` 时不会直接返回字节码调用方，
+    /// 而是交给 `resume_continuation` 恢复内建操作。
+    pub fn open_callback_frame(
+        &mut self,
+        callee_pc: usize,
+        closure: Option<Gc<Object>>,
+    ) -> Result<(), RuntimeError> {
+        self.open_frame_with_closure(callee_pc, closure)?;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.callback = true;
+        }
         Ok(())
     }
 

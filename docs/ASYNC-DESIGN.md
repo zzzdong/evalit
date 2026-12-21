@@ -1,6 +1,6 @@
 # evalit Async 支持系统设计
 
-> 状态：**已实施（P0-B，2026-12-21）**。旧的 VM 内置 `TaskTable`、`Value::Promise`、脚本 `spawn` 与内部调度器已删除；本文描述的是当前实现遵循的契约。P1-E（统一调用帧，彻底移除 native 回调的 Rust 递归）与 P1-D（Session/HostContext 完整宿主驱动适配）仍待办，见第 9 节。
+> 状态：**已实施（P0-B + P1-E，2026-12-21）**。旧的 VM 内置 `TaskTable`、`Value::Promise`、脚本 `spawn` 与内部调度器已删除；P1-E 已把 `pcall`/数组高阶方法/回调改成 VM 帧 + 续体驱动（旧 Rust 递归回调实现已删除）。本文描述的是当前实现遵循的契约。宿主同步调用边界（`Session::call_function`/`VM::call_value`）仍是同步入口，见第 9 节。
 >
 > 关联文档：`AGENTS.md`、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/REFACTOR-PLAN.md`。
 
@@ -159,7 +159,7 @@ Resolved / Failed / Cancelled
    - `Cancelled`：返回取消/awaitable 已关闭错误；
    - `Pending`：登记 waker，挂起 VM 状态，`poll_run` 返回 `Pending`；
    - `Consumed`：返回已消费错误。
-3. `await` 不能在 native 回调的 Rust 递归栈中挂起，直到调用模型统一（见第 9 节）。
+3. 回调运行在 VM 回调帧上，但内建回调（`pcall`/数组高阶方法）仍是同步操作：回调里 await **已就绪** awaitable 可以完成并继续；await **未完成** awaitable 返回 `CannotSuspend`（消息指明 native callback），不会挂起内建调用；`poll_run` 路径同样转成该错误，可由外层 `pcall` 捕获或向上抛（与同步路径一致）。
 
 ### 6.3 `poll_run` 与预算
 
@@ -268,26 +268,43 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 
 所有跨 host 边界的错误都不含 `Gc`。`RuntimeError::Thrown` 若保留，必须使用 owned 值。
 
-## 9. 调用边界与重入
+## 9. 调用边界与重入（P1-E 已实施）
 
-**P0-B 后的当前实现**：主脚本走单状态机 `poll_run`；`pcall`、数组 `map/filter/reduce` 和
-`VM::call_value` 仍通过 Rust 递归的 `run_sync_until_depth` 进入脚本执行（有
-`MAX_NATIVE_CALL_DEPTH = 128` 上限，见 P0-E）。这条路径不能与 `poll_run` 的单状态机 async
-完全统一：
+**当前实现**：
 
-- 回调里 await **已就绪** awaitable 可以同步完成（物化结果并继续）；
-- 回调里 await **未完成** awaitable 返回 `CannotSuspend`（消息指明 native callback），
-  不会假装可以挂起；
-- 调用 `call_value` / 回调仍会重置局部 step 计数（P0-F 处理全局化）。
+- **脚本→脚本调用**：字节码 `Call/CallEx` 直接压 VM `Frame`，与是否在回调中无关。
+- **内建回调（`pcall`、`map/filter/find/find_index/for_each/every/some/reduce`）**：由
+  `VM.continuations: Vec<Continuation>` 显式续体栈 + `Frame.callback` 回调帧驱动。
+  调用点保存 `CallerState { pc, rsp, rbp, depth }` 并把快照元素/谓词/累加器/中间结果放进续体
+  （它们由 `VMRoots`/`heap_live_bytes` 作为 GC 根追踪）；脚本回调通过
+  `State::open_callback_frame` 开帧，回调 `Ret` 后 `resume_continuation` 继续下一个回调，
+  完成后写 R0 并跳到调用指令下一条。原生回调（如 `map(abs)`）仍同步执行，但不再递归进入脚本。
+- **错误展开**：循环在错误点 `attach_trace` 后调用 `handle_error`/`handle_error_until` 从内向外
+  弹续体：`Continuation::Pcall` 把错误转成 `[false, message]` 并继续；数组高阶方法丢弃续体继续
+  向外冒泡（外层 `pcall` 仍可捕获）。trace 帧包含回调帧与脚本调用者。
+- **`await` 与回调**：回调运行在 VM 帧上，但内建回调没有可挂起的续体；回调里 await 已就绪
+  awaitable 正常完成，await pending awaitable 在同步路径返回 `CannotSuspend`，在 `poll_run`
+  路径检测到续体栈非空时同样返回 `CannotSuspend`（`tests/feature/async_support.rs`、
+  `tests/system/call_frames.rs`）。
+- **护栏**：主循环与 `run_sync_until_depth` 共享 `guard_steps`/`next_guard_check` 与
+  step/timeout/memory 检查，回调内部指令同样计入；`pcall` 捕获限流错误后下一条指令立即再次触发。
+- **宿主边界（保留同步重入）**：`VM::call_value`/`Session::call_function` 仍通过
+  `invoke_script_sync -> run_sync_until_depth` 同步执行（保存/恢复寄存器、pc、栈；`cont_base`
+  隔离本层续体，本层错误不会误触发外层脚本的 `pcall`）；这是宿主主动发起的同步调用，
+  不是脚本回调递归。`MAX_NATIVE_CALL_DEPTH = 128` 只约束宿主 `call_value` 重入与
+  `VM::call_value(pcall)` 回退（`call_value_inner` 的 pcall 分支）。脚本内 `pcall`（含作为
+  函数值的 `CallEx`）与数组回调不再消耗该深度，递归深度由 `STACK_MAX` 帧/数据栈上限保护并
+  返回 `StackOverflow`（`tests/system/stack_usage.rs` 在小栈上验证）。
 
-目标架构（P1-E）：
+**与 P1-E 目标的对应/偏差**：
 
-1. `Session::call` / host→script 调用也通过 VM 帧栈和同一状态机驱动，返回可 poll 的调用结果；同步调用用 `run_blocking` 语义。
-2. 所有脚本函数调用最终都在 VM 的帧栈上；`await` 只挂起 VM 状态，不依赖 Rust 调用栈。
-3. `pcall`、`map/filter/reduce` 等若要支持 `await`，必须改成 VM 帧/续体驱动，不能继续用 Rust 递归调用。
-4. 在统一调用帧完成前，native 回调路径遇到未完成 awaitable 必须返回明确错误（不得假装可以挂起）。
-
-这是 P1 的调用模型重构工作；它同时解决原生递归导致 2MB tokio 栈溢出和 step 计数局部化的问题。
+1. 所有脚本回调（`pcall`/数组高阶方法/脚本函数调用）都在 VM 帧/续体上，不依赖 Rust 调用栈；
+2. 2MB 线程栈安全：小栈（256KB）下 300 层 `map` 回调递归通过，1500 层返回 `StackOverflow`；
+3. 回调内 `await` 的规则已明确为 `CannotSuspend`（未完成）而不是让其挂起内建调用——这是
+   保留的语义决策，因为内建方法本身不返回 awaitable；`poll_run` 与同步路径一致；
+4. 尚未实现可 poll 的 host→script 异步调用（`Session` 的 `call_function` 仍是同步 API，需在
+   `poll` 的 `Ready` 后调用），属于宿主边界而非回调递归；`VM::call_value(pcall)` 回退仍多一层
+   Rust 重入（单层，内部回调走续体）。
 
 ## 10. 删除/替换清单
 
@@ -341,7 +358,7 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 - 改写：P0-F 不再处理 TaskTable 上限/回收；改为 host awaitable 生命周期由 Resolver 管理，VM 内存计费仍覆盖脚本侧对象。
 - 删除：旧 P1-4 的脚本任务生命周期、任务公平性、任务取消、任务表回收、deadlock 检测。
 - 替换：P1-D 的 host async API 采用 `HostContext::create_awaitable` + Resolver；`Session::poll` 成为宿主驱动入口。
-- 新增/强化：P1-E 调用帧统一，移除 `run_sync_until_depth` 作为 async 脚本入口；`await` 在 native 回调中的规则在统一前必须显式报错。
+- 新增/强化：P1-E 调用帧统一（已实施）：`pcall`/数组回调走 VM 续体，`run_sync_until_depth` 只保留为宿主同步重入入口；回调内 `await` pending 统一报 `CannotSuspend`。
 - 语言层：P1-G 要求 `await` 严格只接受 `HostAwaitable`，旧 Promise 测试删除或迁移到 host awaitable 测试。
 
 旧计划中的 async 部分不再独立存在；它是“值所有权 + 单状态 VM + Host Resolver + poll_run”这一条主线的组成部分。

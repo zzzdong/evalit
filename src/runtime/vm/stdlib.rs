@@ -93,7 +93,8 @@ static SPEC_TONUMBER: NativeSpec = NativeSpec::function("tonumber", call_tonumbe
 static SPEC_LEN: NativeSpec = NativeSpec::function("len", call_len as NativeCall, 1);
 static SPEC_ASSERT: NativeSpec = NativeSpec::function("assert", call_assert as NativeCall, 0);
 static SPEC_ERROR: NativeSpec = NativeSpec::function("error", call_error as NativeCall, 0);
-static SPEC_PCALL: NativeSpec = NativeSpec::function("pcall", call_pcall as NativeCall, 0);
+static SPEC_PCALL: NativeSpec =
+    NativeSpec::function("pcall", call_pcall_driver_stub as NativeCall, 0);
 static SPEC_PAIRS: NativeSpec = NativeSpec::function("pairs", call_pairs as NativeCall, 1);
 static SPEC_PRINT: NativeSpec = NativeSpec::function("print", call_print as NativeCall, 0);
 static SPEC_PRINTLN: NativeSpec = NativeSpec::function("println", call_println as NativeCall, 0);
@@ -259,21 +260,18 @@ fn call_error(
     Err(RuntimeError::Thrown(value.to_owned_value()?))
 }
 
-fn call_pcall(
-    vm: &mut VM,
+/// 占位：脚本里的 `pcall` 调用（CallNative/CallEx）由 VM 续体驱动；宿主经
+/// `VM::call_value` 调用 pcall 函数值时由 `call_value_inner` 的 pcall 分支同步处理。
+/// 此函数指针仅用于全局函数名/arity 注册表，正常路径不会执行。
+fn call_pcall_driver_stub(
+    _vm: &mut VM,
     _receiver: Value,
-    args: &[Value],
+    _args: &[Value],
     _module: &Module,
 ) -> Result<Value, RuntimeError> {
-    let Some(callable) = args.first().cloned() else {
-        return Err(RuntimeError::invalid_argument_count(1, 0));
-    };
-    let outcome = vm.call_value(callable, &args[1..]);
-    let result = match outcome {
-        Ok(value) => vec![Value::Bool(true), value],
-        Err(err) => vec![Value::Bool(false), error_value(vm, err)?],
-    };
-    Ok(vm.new_array(result))
+    Err(RuntimeError::internal(
+        "pcall must be driven by the VM continuation driver",
+    ))
 }
 
 fn call_pairs(

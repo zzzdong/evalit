@@ -173,7 +173,8 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   函数缓存 / env 物化值 / `Root` 守卫；VM 只有单一 `State`，没有任务表或挂起帧
   （`HostAwaitable` 不是 GC 对象，不参与 Trace）
 - 迭代器快照（`for x in arr { arr.clear(); ... }`）由 `Enumerator` 自身 Trace；数组高阶
-  回调把快照元素与回调对象钉成命名 `Root`（`callback-predicate` / `callback-element`）直到方法返回
+  回调的快照元素、谓词、累加器与中间结果保存在 `VM.continuations` 续体里，由 `VMRoots`/
+  `heap_live_bytes` 作为 GC 根追踪直到操作完成（`Frame.callback` 标记回调帧）
 - 根扫描精确到**活跃槽**：每个 `Frame` 记录入口 `AddC rsp += n` 的 `stack_size`（主程序用
   `State.main_stack_size`），`Module.live_slots[pc]`（来自 `slot_ranges`：活跃区间 + def 点 +
   边复制约束，且块出口 spill 的 pc 也映射到终结符索引）标出该帧 pc 处需要保活的局部槽；GC
@@ -237,9 +238,22 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   - `VM::run_blocking()` / `Script::run_blocking()` —— 同步循环，不 poll host future；遇到
     pending awaitable 返回 `CannotSuspend` 错误（已 resolve 的 awaitable 正常物化）。
   - `VM::run()` / `VM::call_value()` —— 低层同步接口，返回裸 `Value`（调用方必须保持 VM 存活）。
-- **native 回调**（`pcall`、数组 `map/filter/find/for_each/reduce` 等经 `call_value` 重入）仍走
-  Rust 递归；回调里 await 已就绪 awaitable 可以完成，await pending awaitable 返回
-  `CannotSuspend`（消息指明 native callback），不能在递归栈里挂起。彻底去掉 Rust 递归属于 P1-E。
+- **调用帧/续体（P1-E）**：`pcall` 与数组 `map/filter/find/find_index/for_each/every/some/reduce`
+  不再经 `call_value` 的 Rust 递归回调脚本；它们由 VM 续体栈 `VM.continuations`
+  （`Continuation::Pcall` / `Continuation::Array`）驱动：调用点保存 `CallerState{pc,rsp,rbp,depth}`，
+  压入续体后通过 `State::open_callback_frame` 打开 `Frame{callback:true}`；回调 `Ret` 后
+  `resume_continuation` 继续下一个回调或写回结果到 R0 并跳到调用指令下一条。错误由
+  `handle_error` 从内到外展开续体：`Pcall` 捕获成 `[false, message]`，数组高阶方法丢弃续体继续
+  冒泡；`Session`/`VM` 的 `call_value` 仍保留 `invoke_script_sync -> run_sync_until_depth`
+  用于宿主同步重入（`cont_base` 隔离本层续体，错误不会误触发外层 pcall），`MAX_NATIVE_CALL_DEPTH`
+  只约束这种宿主重入与宿主 `call_value(pcall)` 回退。旧的回调 `call_callback`/数组 builtin 同步
+  实现/`call_pcall` 已删除，`NativeSpec` 表项只是方法名/arity 占位。续体里的快照元素、谓词、
+  累加器与中间结果都是 GC 根（`VMRoots`/`heap_live_bytes` 追踪）。
+- **回调内的 `await`**：脚本回调现在运行在 VM 帧上，但仍不能挂起整个内建调用；回调里 await
+  已就绪 awaitable 可以完成（物化后继续），await pending awaitable 返回 `CannotSuspend`
+  （消息指明 native callback），`poll_run` 路径同样转成该错误（由外层 `pcall` 捕获或向上抛）。
+- **护栏与栈**：主循环与 `run_sync_until_depth` 共享 `guard_steps`/阈值，回调内部指令同样计入
+  step/timeout/memory；递归深度由数据栈/帧上限（`STACK_MAX`）保护，不再依赖 Rust 栈深度。
 - **错误**：`InvalidAwaitable { got }`、`AwaitableConsumed`、`AwaitableCancelled`、
   `CannotSuspend { message }`；host `reject` 原样携带 owned `RuntimeError`（不含 `Gc`）。
 - **宿主驱动会话 `Session`**：拥有一个 VM + `Arc<Module>`；`Session::new(module, env)` 会先验证，
@@ -252,7 +266,9 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   async 函数的 `Resolver` 由 tokio 任务或手动线程驱动（适配参考见 `tests/system/host_driven.rs`）。
 - **栈占用是硬约束**：tokio 工作线程默认 2MB 栈。`State.data_stack` 必须是 `Box<[Value]>`（堆上），
   **不能**内联回 `State`——否则移动一次 VM 就要在栈上拷 ~100KB。`tests/system/stack_usage.rs`
-  把 128KB 预算钉死；native 回调递归另有 `MAX_NATIVE_CALL_DEPTH = 128` 上限。
+  把 128KB 预算钉死；回调递归走续体循环，深递归由 `STACK_MAX` 数据栈/帧上限返回
+  `StackOverflow`，不再依赖 Rust 栈深度；`MAX_NATIVE_CALL_DEPTH = 128` 只限制宿主
+  `call_value` 重入（含宿主 `call_value(pcall)` 回退），`tests/system/call_frames.rs` 覆盖小栈深回调。
 - **`VM` 必须保持 `Send`**（`Gc<T>` 实现 `Send` 但**不**实现 `Sync`；字符串用 `Arc<str>`；
   迭代器必须 `+ Send`；`HostAwaitable`/`Resolver` 是 `Arc<Mutex<..>>`，`Resolver` 可跨线程移动）。
   网关场景要求脚本 future 能交给 `tokio::spawn`。
@@ -360,7 +376,7 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 |---|---|---|---|
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在，秒级 |
 | 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 |
-| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `sandbox` / `stack_usage` |
+| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `call_frames` / `sandbox` / `stack_usage` |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier` |
 | 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |

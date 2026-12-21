@@ -308,3 +308,11 @@ impl VM {
   `Script::with_gc_threshold` 配置；`VM::root_named` / `VM::root_names` / `Root::name` 支持命名根守卫。
 - 测试：`tests/system/gc_observability.rs`（统计/显式回收、阈值触发、死亡槽不保活、命名根、
   跨线程 drop 根）；既有 `gc_roots`、`guardrails`、`stack_usage` 继续全绿。
+
+## P1-E 补充（调用帧/续体）
+
+`pcall` 与数组高阶方法改为 VM 续体驱动后，回调期间需要保活的值不再靠临时 `Root` 守卫，而是
+保存在 `VM.continuations`（`Continuation::Pcall{callable,args}` / `Continuation::Array{predicate,
+elements,acc,results}`）里。`VMRoots::trace` 与 `VM::heap_live_bytes` 都显式遍历续体中的每个
+`Value`，因此回调触发 GC、回调里清空接收者、快照元素/累加器/中间结果都保持可达；回调帧通过
+`Frame.callback` 标记，`Ret` 后由 `resume_continuation` 恢复，不再有 native 回调的 Rust 递归栈。

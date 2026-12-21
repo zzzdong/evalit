@@ -26,7 +26,6 @@ use crate::{
 };
 
 use super::native::{NativeCall, NativeSpec};
-use super::root::Root;
 
 /// 内建方法 id。
 ///
@@ -463,6 +462,11 @@ fn wrong_receiver(type_name: &str, expected: &str) -> RuntimeError {
         object: type_name.to_string(),
         method: expected.to_string(),
     }
+}
+
+/// 供 VM 续体驱动的回调方法复用同一接收者错误格式。
+pub(crate) fn wrong_receiver_for(receiver: &Value, expected: &str) -> RuntimeError {
+    wrong_receiver(receiver_type(receiver), expected)
 }
 
 /// 取出字符串接收者的文本。
@@ -1464,236 +1468,18 @@ fn call_concat(
     Ok(result)
 }
 
-/// 把数组回调期间需要保活的快照元素与回调对象钉成 GC 根。
-///
-/// `vm.call_value` 可能触发 GC；回调里可以清空接收者，因此快照元素不能只靠
-/// “接收者还活着”来保活——`for x in a { a.clear(); }` 与高阶方法同理会 UAF。
-fn root_callback_operands(vm: &VM, predicate: &Value, elements: &[Value]) -> Vec<Root> {
-    let mut roots = Vec::new();
-    if let Some(root) = vm.root_named("callback-predicate", predicate) {
-        roots.push(root);
-    }
-    for element in elements {
-        if let Some(root) = vm.root_named("callback-element", element) {
-            roots.push(root);
-        }
-    }
-    roots
-}
-
-fn call_find(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
+/// 占位：数组高阶方法（map/filter/find/find_index/for_each/every/some/reduce）与
+/// `pcall` 由 VM 续体驱动（`VM::exec_call_method_step`/`start_pcall`），不会再走
+/// 这些 `NativeSpec` 的同步函数指针。保留表项仅用于方法名/arity 解析。
+fn call_driver_builtin(
+    _vm: &mut VM,
+    _receiver: Value,
+    _args: &[Value],
     _module: &Module,
 ) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_FIND;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 钉为 GC 根，避免 vm.call_value 触发 GC 时回收
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if result.is_truthy() {
-            return Ok(elem.clone());
-        }
-    }
-    Ok(Value::Null)
-}
-
-fn call_find_index(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_FIND_INDEX;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 钉为 GC 根
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if result.is_truthy() {
-            return Ok(Value::Int(i as i64));
-        }
-    }
-    Ok(Value::Int(-1))
-}
-
-fn call_filter(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_FILTER;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 和结果数组钉为 GC 根，避免 vm.call_value 触发 GC 时回收
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    let result = vm.new_array(Vec::new());
-    let _result_root = vm.root(&result);
-
-    // 先确定哪些元素保留（在可变借用之外调用 vm.call_value，避免与 GC 追踪冲突）
-    let mut keep_indices = Vec::new();
-    for (i, elem) in elements.iter().enumerate() {
-        let r = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if r.is_truthy() {
-            keep_indices.push(i);
-        }
-    }
-
-    // 填充结果数组（此时不再调用 vm.call_value，可安全独占借用）
-    let result_obj = result.as_object().unwrap();
-    let mut borrowed = result_obj.borrow_mut();
-    if let Object::Array(arr) = &mut *borrowed {
-        for &i in &keep_indices {
-            arr.push(elements[i].clone());
-        }
-    }
-    drop(borrowed);
-    Ok(result)
-}
-
-fn call_map(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_MAP;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 和结果数组钉为 GC 根
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    let result = vm.new_array(Vec::new());
-    let _result_root = vm.root(&result);
-
-    // 先计算映射结果，每个中间结果都通过 vm.root() 钉住，并在 roots 列表中
-    // 保留直到数组填充完成，避免在 vm.call_value 触发 GC 时被回收。
-    let mut mapped = Vec::new();
-    let mut roots: Vec<Root> = Vec::new();
-    for (i, elem) in elements.iter().enumerate() {
-        let r = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if let Some(r_root) = vm.root(&r) {
-            roots.push(r_root);
-        }
-        mapped.push(r);
-    }
-
-    // 填充结果数组（此时不再调用 vm.call_value，可安全独占借用）
-    let result_obj = result.as_object().unwrap();
-    let mut borrowed = result_obj.borrow_mut();
-    if let Object::Array(arr) = &mut *borrowed {
-        for v in mapped {
-            arr.push(v);
-        }
-    }
-    drop(borrowed);
-    Ok(result)
-}
-
-fn call_for_each(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_FOR_EACH;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 钉为 GC 根
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    for (i, elem) in elements.iter().enumerate() {
-        vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-    }
-    Ok(Value::Null)
+    Err(RuntimeError::internal(
+        "callback builtin must be driven by the VM continuation driver",
+    ))
 }
 
 fn call_reverse(
@@ -1920,135 +1706,6 @@ fn call_fill(
         }
         _ => Err(wrong_receiver(type_name, "Array")),
     }
-}
-
-fn call_every(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_EVERY;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    if elements.is_empty() {
-        return Ok(Value::Bool(true));
-    }
-
-    // 将 receiver 钉为 GC 根
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if !result.is_truthy() {
-            return Ok(Value::Bool(false));
-        }
-    }
-    Ok(Value::Bool(true))
-}
-
-fn call_some(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    let spec = &SPEC_SOME;
-    check_arity(spec, args)?;
-    let type_name = receiver_type(&receiver);
-    let predicate = args
-        .first()
-        .cloned()
-        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    // 将 receiver 钉为 GC 根
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
-        if result.is_truthy() {
-            return Ok(Value::Bool(true));
-        }
-    }
-    Ok(Value::Bool(false))
-}
-
-fn call_reduce(
-    vm: &mut VM,
-    receiver: Value,
-    args: &[Value],
-    _module: &Module,
-) -> Result<Value, RuntimeError> {
-    if args.is_empty() {
-        return Err(RuntimeError::invalid_argument_count(1, 0));
-    }
-    let type_name = receiver_type(&receiver);
-    let predicate = args[0].clone();
-    let initial = args.get(1).cloned();
-
-    let elements = match &receiver {
-        Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => arr.as_slice().to_vec(),
-                _ => return Err(wrong_receiver(type_name, "Array")),
-            }
-        }
-        _ => return Err(wrong_receiver(type_name, "Array")),
-    };
-
-    let mut acc = initial.clone().unwrap_or(Value::Null);
-    let mut start_idx = 0;
-    if initial.is_none() && !elements.is_empty() {
-        acc = elements[0].clone();
-        start_idx = 1;
-    }
-
-    // 将 receiver 钉为 GC 根；累加器也可能来自回调返回的对象，
-    // 在下一次回调触发 GC 前必须一直钉住。
-    let _receiver_root = vm.root(&receiver);
-    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
-    let mut roots: Vec<Root> = Vec::new();
-    if let Some(root) = vm.root(&acc) {
-        roots.push(root);
-    }
-    for (i, elem) in elements.iter().enumerate().skip(start_idx) {
-        acc = vm.call_callback(
-            predicate.clone(),
-            &[acc, elem.clone(), Value::Int(i as i64)],
-        )?;
-        if let Some(root) = vm.root(&acc) {
-            roots.push(root);
-        }
-    }
-    Ok(acc)
 }
 
 fn call_entries(
@@ -2459,21 +2116,24 @@ static SPEC_TO_STRING_METHOD: NativeSpec =
 
 static SPEC_JOIN: NativeSpec = NativeSpec::function("join", call_join as NativeCall, 0);
 static SPEC_CONCAT: NativeSpec = NativeSpec::function("concat", call_concat as NativeCall, 0);
-static SPEC_FIND: NativeSpec = NativeSpec::function("find", call_find as NativeCall, 1);
+static SPEC_FIND: NativeSpec = NativeSpec::function("find", call_driver_builtin as NativeCall, 1);
 static SPEC_FIND_INDEX: NativeSpec =
-    NativeSpec::function("find_index", call_find_index as NativeCall, 1);
-static SPEC_FILTER: NativeSpec = NativeSpec::function("filter", call_filter as NativeCall, 1);
-static SPEC_MAP: NativeSpec = NativeSpec::function("map", call_map as NativeCall, 1);
-static SPEC_FOR_EACH: NativeSpec = NativeSpec::function("for_each", call_for_each as NativeCall, 1);
+    NativeSpec::function("find_index", call_driver_builtin as NativeCall, 1);
+static SPEC_FILTER: NativeSpec =
+    NativeSpec::function("filter", call_driver_builtin as NativeCall, 1);
+static SPEC_MAP: NativeSpec = NativeSpec::function("map", call_driver_builtin as NativeCall, 1);
+static SPEC_FOR_EACH: NativeSpec =
+    NativeSpec::function("for_each", call_driver_builtin as NativeCall, 1);
 static SPEC_REVERSE: NativeSpec = NativeSpec::function("reverse", call_reverse as NativeCall, 0);
 static SPEC_SORT: NativeSpec = NativeSpec::function("sort", call_sort as NativeCall, 0);
 static SPEC_SHIFT: NativeSpec = NativeSpec::function("shift", call_shift as NativeCall, 0);
 static SPEC_UNSHIFT: NativeSpec = NativeSpec::function("unshift", call_unshift as NativeCall, 0);
 static SPEC_SPLICE: NativeSpec = NativeSpec::function("splice", call_splice as NativeCall, 0);
 static SPEC_FILL: NativeSpec = NativeSpec::function("fill", call_fill as NativeCall, 0);
-static SPEC_EVERY: NativeSpec = NativeSpec::function("every", call_every as NativeCall, 1);
-static SPEC_SOME: NativeSpec = NativeSpec::function("some", call_some as NativeCall, 1);
-static SPEC_REDUCE: NativeSpec = NativeSpec::function("reduce", call_reduce as NativeCall, 1);
+static SPEC_EVERY: NativeSpec = NativeSpec::function("every", call_driver_builtin as NativeCall, 1);
+static SPEC_SOME: NativeSpec = NativeSpec::function("some", call_driver_builtin as NativeCall, 1);
+static SPEC_REDUCE: NativeSpec =
+    NativeSpec::function("reduce", call_driver_builtin as NativeCall, 1);
 static SPEC_ENTRIES: NativeSpec = NativeSpec::function("entries", call_entries as NativeCall, 0);
 static SPEC_KEYS: NativeSpec = NativeSpec::function("keys", call_keys as NativeCall, 0);
 static SPEC_VALUES: NativeSpec = NativeSpec::function("values", call_values as NativeCall, 0);
