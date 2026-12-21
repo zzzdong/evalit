@@ -89,3 +89,21 @@ fn method_calls_keep_caller_stack_slots() {
     "#;
     assert_eq!(run(script), 102i64);
 }
+
+/// 低活跃的长函数：栈槽按 live interval 复用后，2100 个顺序局部变量不会耗尽 STACK_MAX。
+///
+/// 旧实现每个 SSA 值永久占一个槽，2×2100 个值（局部 + 加法结果）会超过 4095 槽上限。
+#[test]
+fn many_low_liveness_locals_reuse_stack_slots() {
+    let locals = 2100usize;
+    let mut script = String::from("let v0 = 0;\n");
+    for i in 1..locals {
+        script.push_str(&format!("let v{i} = v{} + 1;\n", i - 1));
+    }
+    script.push_str(&format!("return v{};\n", locals - 1));
+
+    let value = Interpreter::eval(&script, Environment::new())
+        .unwrap_or_else(|err| panic!("compile/run failed: {err:?}"))
+        .unwrap();
+    assert_eq!(value, (locals - 1) as i64);
+}

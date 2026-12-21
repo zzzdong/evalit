@@ -328,20 +328,28 @@ impl Trace for ArrayObject {
 #[derive(Debug)]
 pub struct FunctionObject {
     pub id: FunctionId,
+    /// 声明参数个数；`CallEx` / `call_value` 据此做运行期参数个数检查
+    /// （缺参/多参统一返回 `InvalidArgumentCount`，不能读调用者旧栈或静默忽略）。
+    pub param_count: usize,
     // 闭包环境：捕获的变量（后续扩展）
     pub closure: Vec<Value>,
 }
 
 impl FunctionObject {
-    pub fn new(id: FunctionId) -> Self {
+    pub fn new(id: FunctionId, param_count: usize) -> Self {
         Self {
             id,
+            param_count,
             closure: Vec::new(),
         }
     }
 
-    pub fn with_closure(id: FunctionId, closure: Vec<Value>) -> Self {
-        Self { id, closure }
+    pub fn with_closure(id: FunctionId, param_count: usize, closure: Vec<Value>) -> Self {
+        Self {
+            id,
+            param_count,
+            closure,
+        }
     }
 }
 

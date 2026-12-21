@@ -85,8 +85,7 @@ Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 S
 `aot.rs`（Cranelift 预留接口与能力校验）。
 
 `Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab`
-记录每个函数的起始 pc（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf`
-用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
+记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
 这个「先主后函数」布局是 `compile_inner` 与 `Module::Display` 共同约定的，也是字节码 golden
 快照的比对基础：`tests/regression/bytecode_golden.rs` 只 dump constants / symtab /
 instructions，调试文本不进快照。
@@ -109,10 +108,13 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 全内存驻留**，因为后续要做 AOT。不要「顺手简化」成纯栈帧。
 
 `src/compiler/regalloc.rs` 直接消费 `MirFunction` + `mir::cfg::MirBlockLayout` 计算 liveness。
-契约（文件头有完整不变量）：每个 MIR 值一个永不变更的固定栈槽，栈槽是跨块权威值；寄存器
-只是块内加速副本。块入口 `begin_block()` 清空 `reg_set`，块出口 `spill_all_bound()` 全量落栈，
-phi 由 `store_jump_args` 每条边写槽并 `invalidate` 旧副本——单趟按布局顺序的 codegen 无法
-知道真正走的是哪条前驱，编译期 `reg_set` 在块入口不可信。`alloc` 返回**按序**的
+契约（文件头有完整不变量）：每个变量在生成期间有稳定栈槽，不同变量按 live interval 复用槽位
+（`slot_ranges` = 活跃区间 + def 点 + 目标块参数在前驱终结符处的边复制约束；`begin_instruction`
+同步 MIR 索引）；死 def/未知临时共享最后一个 scratch 槽。槽位仍是跨块权威值；寄存器只是块内
+加速副本。块入口 `begin_block()` 清空 `reg_set`，块出口 `spill_all_bound()` 只把**仍活跃**的
+绑定值落栈（死亡绑定不再 spill，避免覆盖已复用槽位），phi 由 `store_jump_args` 每条边写槽并
+`invalidate` 旧副本——单趟按布局顺序的 codegen 无法知道真正走的是哪条前驱，编译期 `reg_set`
+在块入口不可信。`alloc` 返回**按序**的
 `Vec<Action>`（先 Spill 被驱逐者、再 Restore 目标），`codegen.emit_actions` 必须全部发射；
 同一条 IR 指令内已生成的操作数寄存器进入 `locked`，驱逐与固定寄存器分配都不得抢占。
 活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠。
@@ -129,6 +131,11 @@ callable/receiver（它若绑定在活跃寄存器上必须进入备份集），
 `release_operand_register`），`spill_return_register()`，发 `Call*`，`SubC` 清实参，逆序
 `Pop` 恢复备份，最后 `gen_operand_def` 把 R0 写到结果寄存器。`Call*` 会破坏全部通用寄存器；
 native/method 调用可能回调脚本（`pcall`、`map` 等），备份绝不能省略。
+`CallEx` 的 `operands[1]` 编码实参个数；脚本函数对象携带 `param_count`（`Module.param_counts`
+供静态函数值/符号调用使用），间接调用与 `call_value` 缺参/多参统一返回
+`InvalidArgumentCount`；`CallEx` 也支持原生函数值（此前只接受脚本函数）。内建高阶方法经
+`VM::call_callback` 按脚本回调声明的参数个数截断多余实参（`|x|` 不接收索引、`|x,i|` 接收），
+缺参仍报错；`pcall`/宿主显式调用不走适配。
 
 预留但**不要实现**：AOT 阶段把寄存器 / 栈槽抽象成 `Location`；异常边引入后 handler 入口复用
 「清空 reg_set + 从栈槽 Restore」。Cranelift 路线只预留 `src/compiler/mir/aot.rs`

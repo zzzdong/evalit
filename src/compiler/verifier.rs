@@ -592,6 +592,7 @@ mod tests {
             name: None,
             constants: vec![Constant::from("dummy")],
             symtab: BTreeMap::new(),
+            param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: Default::default(),
         }
@@ -607,6 +608,7 @@ mod tests {
             name: None,
             constants: vec![Constant::from("dummy")],
             symtab,
+            param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: Default::default(),
         }

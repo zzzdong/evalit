@@ -103,3 +103,72 @@ fn live_register_survives_simple_method_call() {
     "#;
     assert_eq!(run(script), 11i64);
 }
+
+/// 间接调用（`CallEx`）按函数声明的 `param_count` 严格检查实参个数：
+/// 缺参不再读调用者旧栈，多参不再静默忽略。
+#[test]
+fn indirect_calls_check_argument_count() {
+    // lambda 以值形式调用：缺参与多参都报 InvalidArgumentCount。
+    for (script, expected, got) in [
+        ("let f = |x| { return x + 1; }; return f();", 1usize, 0usize),
+        ("let f = |x| { return x + 1; }; return f(1, 2);", 1, 2),
+    ] {
+        let err = Interpreter::eval(script, Environment::new()).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                evalit::Error::Runtime(evalit::RuntimeError::InvalidArgumentCount {
+                    expected: e,
+                    got: g
+                }) if e == expected && g == got
+            ),
+            "unexpected error for `{script}`: {err:?}"
+        );
+    }
+
+    // 原生函数值同样可通过 `CallEx` 调用，并受参数个数约束。
+    let value = Interpreter::eval("let f = len; return f([1, 2, 3]);", Environment::new())
+        .expect("native function value is callable")
+        .unwrap();
+    assert_eq!(value, 3i64);
+    let err = Interpreter::eval("let f = len; return f();", Environment::new())
+        .expect_err("missing arg must fail");
+    assert!(
+        matches!(
+            err,
+            evalit::Error::Runtime(evalit::RuntimeError::InvalidArgumentCount { .. })
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // pcall 捕获缺参错误（返回 `[false, message]`），而不是读到旧栈值。
+    let value = Interpreter::eval(
+        "let r = pcall(|x| { return x; }); return r[0];",
+        Environment::new(),
+    )
+    .expect("pcall should succeed")
+    .unwrap();
+    assert_eq!(value, false);
+}
+
+/// 内建回调（map/filter/reduce/...）按脚本回调声明参数个数传参：
+/// `|x|` 只收到元素，`|x, i|` 同时收到索引；`reduce` 的 `|acc, x|` 不会因多传索引报错。
+#[test]
+fn callback_arity_adapts_to_declared_parameters() {
+    let script = r#"
+    let values = [10, 20, 30];
+    let one = values.map(|x| { return x + 1; });
+    let two = values.map(|x, i| { return x + i; });
+    let only = values.filter(|x| { return x > 10; });
+    let sum = values.reduce(|acc, x| { return acc + x; }, 0);
+    let with_index = values.reduce(|acc, x, i| { return acc + x * i; }, 0);
+    return one[0] * 10000 + two[2] * 1000 + only.len() * 100 + sum * 10 + with_index;
+    "#;
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("callbacks should run")
+        .unwrap();
+    // one[0]=11, two[2]=32, only.len()=2, sum=60,
+    // with_index = 10*0 + 20*1 + 30*2 = 80
+    // 11*10000 + 32*1000 + 2*100 + 60*10 + 80 = 142880
+    assert_eq!(value, 142_880i64);
+}

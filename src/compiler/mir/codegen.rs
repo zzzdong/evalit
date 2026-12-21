@@ -3,8 +3,8 @@
 //! `MirCodegen` 直接从 `MirFunction` 生成 `Vec<Bytecode>`，不再经过任何
 //! 二次 IR：块布局与 liveness 由 `mir::cfg` / `RegAlloc` 直接分析 MIR。
 //! 保持现有 regalloc 契约不变：
-//! - 每个变量一个固定栈槽；寄存器只是块内副本；
-//! - 块入口 `begin_block()` 清空，块出口 `spill_all_bound()` 全量落栈；
+//! - 每个变量在生成期间有稳定栈槽，不同变量按 live interval 复用；
+//! - 块入口 `begin_block()` 清空，块出口 `spill_all_bound()` 只把仍活跃的绑定落栈；
 //! - phi 由 `store_jump_args` 每条边写槽 + `invalidate` 完成；
 //! - `alloc` 返回按序动作，全部发射；
 //! - 同一条指令内已生成的操作数寄存器进入 `locked`。
@@ -238,6 +238,7 @@ impl MirCodegen {
             Operand::new_immd(0),
         ));
 
+        let mut instruction_index = 0usize;
         for mir_block in layout.iter(func) {
             let block_id = mir_block.id.as_usize() as isize;
             self.block_map.insert(block_id, self.codes.len() as isize);
@@ -245,18 +246,22 @@ impl MirCodegen {
 
             for inst in &mir_block.insts {
                 self.locked.clear();
+                self.reg_alloc.begin_instruction(instruction_index);
                 self.debug.insert(self.codes.len(), inst.to_string());
                 self.emit_mir_inst(inst, &ctx)?;
+                instruction_index += 1;
             }
 
-            // 块出口：先清 locked，然后把绑定值全部写回固定栈槽；
-            // 顺序与旧后端处理最后一条（终结符）指令一致。
+            // 块出口：先清 locked，然后把仍活跃的绑定值写回固定栈槽；
+            // 死亡绑定不 spill（槽位可能已复用）。终结符占一个索引。
             self.locked.clear();
+            self.reg_alloc.begin_instruction(instruction_index);
             let actions = self.reg_alloc.spill_all_bound();
             self.emit_actions(&actions);
             self.debug
                 .insert(self.codes.len(), mir_block.terminator.to_string());
             self.emit_mir_terminator(&mir_block.terminator, func, &ctx)?;
+            instruction_index += 1;
         }
 
         let patches = std::mem::take(&mut self.patches);
@@ -796,8 +801,11 @@ impl MirCodegen {
 
         self.spill_return_register();
 
-        self.codes
-            .push(Bytecode::single(Opcode::CallEx, callable_op));
+        self.codes.push(Bytecode::double(
+            Opcode::CallEx,
+            callable_op,
+            Operand::new_immd(args.len() as isize),
+        ));
 
         self.codes.push(Bytecode::triple(
             Opcode::SubC,
@@ -993,6 +1001,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
 
     let mut instructions: Vec<Bytecode> = Vec::new();
     let mut symtab: BTreeMap<FunctionId, usize> = BTreeMap::new();
+    let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
     let mut debug_instructions: BTreeMap<usize, String> = BTreeMap::new();
 
     let mut generate = |func: &MirFunction, offset: usize| -> Result<Vec<Bytecode>, String> {
@@ -1019,7 +1028,9 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         }
         let func_offset = offset;
         let codes = generate(func, func_offset)?;
-        symtab.insert(bytecode_function_id(func.id), func_offset);
+        let bc_id = bytecode_function_id(func.id);
+        symtab.insert(bc_id, func_offset);
+        param_counts.insert(bc_id, func.signature.param_count);
         offset += codes.len();
         instructions.extend(codes);
     }
@@ -1028,6 +1039,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         name: None,
         constants,
         symtab,
+        param_counts,
         instructions,
         debug_instructions,
     })

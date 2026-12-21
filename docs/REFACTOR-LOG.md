@@ -340,3 +340,13 @@
   - 偏差：MIR 边并行复制只做静态合法性约束（`j >= i`），未给后端实现带临时槽的通用并行复制；
     如未来 SSA 产出冲突边，需要改 SSA 消除或 codegen 增加临时寄存器轮换。`VM::new` 仍是
     unchecked 低层入口（所有安全入口与 `Script::from_module`/`VM::try_new` 已校验）。
+
+- P1-B：栈槽按活跃区间复用 + 间接调用参数个数检查（含护栏 hard-stop 修复）。
+  - **栈槽复用**：`LiveInterval` 增加 `slot_ranges`（活跃区间 + def 点 + 目标块参数在前驱终结符处的边复制约束），`Liveness::assign_stack_slots` 按首次索引/变量 id 确定性 first-fit 复用槽位；无冲突区间的死 def/未知临时共享最后一个 scratch 槽。寄存器着色仍用原 `ranges`（避免无谓的寄存器分配变化），槽位在生成期间保持稳定。
+  - **死亡绑定不再 spill**：`RegAlloc` 记录 `begin_instruction(index)`（codegen 每条指令/终结符同步 liveness 索引）；`spill_register` / `spill_return_register` / `spill_all_bound` / 驱逐路径只在变量当前仍活跃时发 `Spill`，死亡绑定仅释放。修复了「20 条点后旧值槽位复用给新值，但旧值仍绑定在寄存器里，块出口/驱逐时被 spill 覆盖新值槽位」的静默错误（`a.map(|x| { a.clear(); ... })`、表迭代循环、`pcall` 等用例暴露）。
+  - **函数对象与参数个数**：`FunctionObject` 增加 `param_count`；`Module` 增加与 `symtab` 对齐的 `param_counts`（codegen 从 `MirFunction.signature` 填充）；`CallEx` 的 `operands[1]` 编码 argc。间接脚本调用、符号形式 `CallEx`、`VM::call_value`/`invoke_script_sync` 严格检查参数个数，缺参/多参统一返回 `InvalidArgumentCount`（不再读调用者旧栈或静默忽略）。`CallEx` 新增原生函数值分派（`let f = len; f([1,2,3])` 可用），非可调用值返回结构化 `InvalidOperation(Call)`。
+  - **回调 arity 适配**：内建高阶方法（map/filter/find/find_index/for_each/every/some/reduce）改走 `VM::call_callback`：脚本回调按声明 `param_count` 截断多余实参（`|x|` 只收元素、`|x,i|` 收索引；reduce 支持 `|acc,x|` 与 `|acc,x,i|`），缺参仍报错；原生回调原样传参；`pcall` 与宿主显式 `call_value` 不做适配（严格检查）。
+  - **护栏 hard-stop**（P0-F 后续）：`tick_guard` 只在检查通过后推进 `next_guard_check`；步数/超时/内存超限后不推进，若 `pcall` 捕获限流错误，下一条指令立即再次触发，不能靠捕获继续执行（旧实现 `pcall` 可在下一次 1024 步检查前逃逸；新 codegen 指令数变少后原有性能用例暴露此问题）。
+  - 测试：`tests/regression/abi.rs` 新增间接调用缺参/多参、原生函数值调用、pcall 捕获、回调 arity 4 类断言；`tests/regression/stack.rs` 新增 2100 局部变量低活跃长函数；`tests/regression/regalloc.rs` 单测更新为 liveness-aware spill / scratch 槽语义；`tests/golden/bytecode/` 7 份快照按新槽位/更少死亡 spill 更新（先验证全量语义，再 `EVALIT_UPDATE_GOLDEN=1` 刷新）。
+  - 验证：`cargo test --all-targets --no-fail-fast`（lib 166 / correctness 36 / feature 147 / performance 24+2 ignored / regression 30 / smoke 13 / system 103）、`cargo test --no-default-features`、`cargo test --doc`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt -- --check`；artifact 519 passed，基线/README 更新（519/519）。
+  - 偏差：手写 `Module` 若未填 `param_counts`，符号形式 `CallEx` 跳过参数个数检查（编译产物总会填；`VM::try_new` 只验证字节码不补表）；直接 `Call` 仍依赖编译期/MIR 验证器参数个数（bytecode 无 argc）；回调 arity 截断仅针对脚本函数，原生回调由自身 arity 校验；槽位分配是近似 first-fit（未做最优着色），但确定性且满足冲突约束。

@@ -426,6 +426,31 @@ impl VM {
         result
     }
 
+    /// 内建高阶方法（map/filter/reduce/...）调用回调时的实参适配。
+    ///
+    /// 脚本回调按声明的 `param_count` 截断多余实参（例如 `map(|x| ...)` 只接收
+    /// 元素、不接收索引）；声明参数多于可提供实参时仍由 `call_value` 报缺参错误。
+    /// 原生回调保持原样（由其自身 arity 规则检查）。
+    fn callback_args(&self, callable: &Value, args: &[Value]) -> Vec<Value> {
+        if let Value::Object(gc) = callable
+            && let Object::Function(func) = &*gc.borrow()
+        {
+            let count = func.param_count.min(args.len());
+            return args[..count].to_vec();
+        }
+        args.to_vec()
+    }
+
+    /// 以回调适配规则调用脚本/原生可调用值（`pcall` 与宿主显式调用不走这里）。
+    pub(crate) fn call_callback(
+        &mut self,
+        callable: Value,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        let adapted = self.callback_args(&callable, args);
+        self.call_value(callable, &adapted)
+    }
+
     fn call_value_inner(&mut self, callable: Value, args: &[Value]) -> Result<Value, RuntimeError> {
         self.ensure_prepared()?;
         let gc = match callable {
@@ -472,6 +497,23 @@ impl VM {
         func_id: FunctionId,
         args: &[Value],
     ) -> Result<Value, RuntimeError> {
+        let param_count = {
+            let borrowed = closure.borrow();
+            match &*borrowed {
+                Object::Function(func) => func.param_count,
+                _ => {
+                    return Err(RuntimeError::internal(
+                        "invoke_script_sync called with non-script closure",
+                    ));
+                }
+            }
+        };
+        if param_count != args.len() {
+            return Err(RuntimeError::invalid_argument_count(
+                param_count,
+                args.len(),
+            ));
+        }
         let entry =
             *self
                 .program
@@ -739,10 +781,11 @@ impl VM {
         if self.guard_steps < self.next_guard_check {
             return Ok(());
         }
-        self.next_guard_check = self.guard_steps.saturating_add(GUARD_CHECK_INTERVAL);
         if let Some(limit) = self.step_limit
             && self.guard_steps > limit
         {
+            // 预算已经耗尽：不推进检查点。若 `pcall` 捕获了这次限流错误，
+            // 下一条指令的 tick 会立即再次触发，脚本不能靠捕获继续执行。
             return Err(RuntimeError::limit_exceeded(
                 "step",
                 format!(
@@ -768,6 +811,7 @@ impl VM {
                 ));
             }
         }
+        self.next_guard_check = self.guard_steps.saturating_add(GUARD_CHECK_INTERVAL);
         Ok(())
     }
 
@@ -884,31 +928,67 @@ impl VM {
                     }
                 }
             }
-            Opcode::CallEx => match operands[0] {
-                Operand::Symbol(sym) => match self.program.symtab.get(&FunctionId::new(sym)) {
-                    Some(location) => {
-                        self.state.open_frame(*location)?;
-                        return Ok(());
+            Opcode::CallEx => {
+                // operands[1] 编码实参个数（codegen 已压入实参）；运行期据此做
+                // 参数个数检查，缺参/多参统一返回 InvalidArgumentCount。
+                let argc = operands[1].as_immd();
+                if argc < 0 {
+                    return Err(RuntimeError::internal("negative argument count"));
+                }
+                let argc = argc as usize;
+                match operands[0] {
+                    Operand::Symbol(sym) => {
+                        let func_id = FunctionId::new(sym);
+                        if let Some(expected) = self.program.param_counts.get(&func_id)
+                            && *expected != argc
+                        {
+                            return Err(RuntimeError::invalid_argument_count(*expected, argc));
+                        }
+                        match self.program.symtab.get(&func_id) {
+                            Some(location) => {
+                                self.state.open_frame(*location)?;
+                                return Ok(());
+                            }
+                            None => {
+                                return Err(RuntimeError::SymbolNotFound {
+                                    name: format!("{sym}"),
+                                });
+                            }
+                        }
                     }
-                    None => {
-                        return Err(RuntimeError::SymbolNotFound {
-                            name: format!("{sym}"),
-                        });
-                    }
-                },
-                Operand::Register(_) | Operand::Stack(_) => {
-                    let value = self.get_value(operands[0])?;
-                    if let Value::Object(obj) = value {
-                        // 先复制 FunctionId 并释放 borrow，再开帧：函数对象本身
-                        // 作为闭包句柄绑定在新帧上，供 LoadCapture 读取。
-                        let func_id = {
+                    Operand::Register(_) | Operand::Stack(_) => {
+                        let value = self.get_value(operands[0])?;
+                        let Value::Object(obj) = value else {
+                            return Err(RuntimeError::invalid_operation(
+                                crate::bytecode::OperateKind::Call,
+                                format!("value is not callable: {value:?}"),
+                            ));
+                        };
+                        // 先复制函数信息并释放 borrow；脚本函数开帧，原生函数直接调用。
+                        let mut script_fn: Option<(FunctionId, usize)> = None;
+                        let mut native_fn = None;
+                        {
                             let borrowed = obj.borrow();
                             match &*borrowed {
-                                Object::Function(func) => Some(func.id),
-                                _ => None,
+                                Object::Function(func) => {
+                                    script_fn = Some((func.id, func.param_count));
+                                }
+                                Object::NativeFunction(nf) => native_fn = Some(nf.clone()),
+                                other => {
+                                    return Err(RuntimeError::invalid_operation(
+                                        crate::bytecode::OperateKind::Call,
+                                        format!("{} is not callable", other.type_name()),
+                                    ));
+                                }
                             }
-                        };
-                        if let Some(func_id) = func_id {
+                        }
+                        if let Some((func_id, param_count)) = script_fn {
+                            if param_count != argc {
+                                return Err(RuntimeError::invalid_argument_count(
+                                    param_count,
+                                    argc,
+                                ));
+                            }
                             match self.program.symtab.get(&func_id) {
                                 Some(location) => {
                                     self.state.open_frame_with_closure(*location, Some(obj))?;
@@ -921,11 +1001,19 @@ impl VM {
                                 }
                             }
                         }
+                        if let Some(nf) = native_fn {
+                            let mut args = Vec::with_capacity(argc);
+                            for i in 0..argc {
+                                args.push(self.state.call_arg(i, argc)?);
+                            }
+                            let program = self.program.clone();
+                            let ret = nf.call(self, Value::Null, &args, &program)?;
+                            self.state.set_register(RETURN_REGISTER, ret)?;
+                        }
                     }
-                    return Err(RuntimeError::invalid_operand(operands[0]));
+                    _ => return Err(RuntimeError::invalid_operand(operands[0])),
                 }
-                _ => return Err(RuntimeError::invalid_operand(operands[0])),
-            },
+            }
 
             Opcode::Jump => {
                 let offset = operands[0].as_immd();
@@ -1194,7 +1282,14 @@ impl VM {
                 for _ in 0..count {
                     closure.push(self.state.pop()?);
                 }
-                let function = super::object::FunctionObject::with_closure(func_id, closure);
+                let param_count = self
+                    .program
+                    .param_counts
+                    .get(&func_id)
+                    .copied()
+                    .unwrap_or(0);
+                let function =
+                    super::object::FunctionObject::with_closure(func_id, param_count, closure);
                 let gc = self.heap.alloc(Object::Function(function));
                 self.set_value(operands[0], Value::Object(gc))?;
             }
@@ -1542,10 +1637,17 @@ impl VM {
                 if let Some(cached) = self.function_cache.get(&func_id) {
                     return Ok(Value::Object(*cached));
                 }
+                let param_count = self
+                    .program
+                    .param_counts
+                    .get(&func_id)
+                    .copied()
+                    .unwrap_or(0);
                 let gc = self
                     .heap
                     .alloc(Object::Function(super::object::FunctionObject::new(
                         func_id,
+                        param_count,
                     )));
                 self.function_cache.insert(func_id, gc);
                 Ok(Value::Object(gc))

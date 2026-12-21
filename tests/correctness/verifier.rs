@@ -18,6 +18,7 @@ fn module(instructions: Vec<Bytecode>) -> Module {
         name: None,
         constants: vec![],
         symtab: BTreeMap::new(),
+        param_counts: BTreeMap::new(),
         instructions,
         debug_instructions: Default::default(),
     }
@@ -33,6 +34,7 @@ fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) 
         name: None,
         constants: vec![],
         symtab,
+        param_counts: BTreeMap::new(),
         instructions,
         debug_instructions: Default::default(),
     }
@@ -177,6 +179,7 @@ fn function_without_terminator_is_rejected() {
         name: None,
         constants: vec![],
         symtab,
+        param_counts: BTreeMap::new(),
         instructions: vec![
             Bytecode::empty(Opcode::Halt),
             Bytecode::double(

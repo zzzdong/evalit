@@ -1510,7 +1510,7 @@ fn call_find(
     let _receiver_root = vm.root(&receiver);
     let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
             return Ok(elem.clone());
         }
@@ -1547,7 +1547,7 @@ fn call_find_index(
     let _receiver_root = vm.root(&receiver);
     let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
             return Ok(Value::Int(i as i64));
         }
@@ -1589,7 +1589,7 @@ fn call_filter(
     // 先确定哪些元素保留（在可变借用之外调用 vm.call_value，避免与 GC 追踪冲突）
     let mut keep_indices = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
-        let r = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let r = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if r.is_truthy() {
             keep_indices.push(i);
         }
@@ -1643,7 +1643,7 @@ fn call_map(
     let mut mapped = Vec::new();
     let mut roots: Vec<Root> = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
-        let r = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let r = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if let Some(r_root) = vm.root(&r) {
             roots.push(r_root);
         }
@@ -1691,7 +1691,7 @@ fn call_for_each(
     let _receiver_root = vm.root(&receiver);
     let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
-        vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
     }
     Ok(Value::Null)
 }
@@ -1955,7 +1955,7 @@ fn call_every(
     let _receiver_root = vm.root(&receiver);
     let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if !result.is_truthy() {
             return Ok(Value::Bool(false));
         }
@@ -1992,7 +1992,7 @@ fn call_some(
     let _receiver_root = vm.root(&receiver);
     let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
-        let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
+        let result = vm.call_callback(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
             return Ok(Value::Bool(true));
         }
@@ -2040,7 +2040,7 @@ fn call_reduce(
         roots.push(root);
     }
     for (i, elem) in elements.iter().enumerate().skip(start_idx) {
-        acc = vm.call_value(
+        acc = vm.call_callback(
             predicate.clone(),
             &[acc, elem.clone(), Value::Int(i as i64)],
         )?;

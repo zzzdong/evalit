@@ -12,7 +12,7 @@
 **可以实现，技术上可行，而且 evalit 当前编译流水线前半段适合复用；但它不是简单替换 codegen，而是一次“新后端 + runtime 拆分 + ABI/GC 根模型设计”。**
 
 - 只做“脚本打进单个 exe”不等于原生 AOT：把现有 `Module` 字节码嵌入 Rust binary 由 VM 解释执行，工程上容易得多，但不是 Cranelift 原生代码，性能与沙箱边界不变。
-- 真正的 Cranelift AOT 建议从 **SSA IR** 直接降为 CLIF，**不要复用现有字节码 codegen/regalloc**；当前 `regalloc.rs` 的固定栈槽与 reg/stack 调用约定继续服务解释器后端，Cranelift 自己负责寄存器分配。
+- 真正的 Cranelift AOT 建议从 **SSA IR** 直接降为 CLIF，**不要复用现有字节码 codegen/regalloc**；当前 `regalloc.rs` 的按活跃区间复用栈槽与 reg/stack 调用约定继续服务解释器后端，Cranelift 自己负责寄存器分配。
 - 最大难点不是生成指令，而是：
   1. 原生栈/寄存器里的精确 GC 根追踪；
   2. Rust `Value` / `Object` / `Arc<str>` / generation-tagged `Gc` 的稳定 ABI 与所有权；
@@ -46,7 +46,7 @@ parse → 语义/类型检查 → AST lowering → IR/CFG(SSA) → ...
 
 #### 现有 regalloc + reg/stack 字节码约定
 
-`src/compiler/regalloc.rs` 与字节码调用约定（固定栈槽、R0 返回、Rsp/Rbp、spill/restore）是为自定义 VM 后端设计的：
+`src/compiler/regalloc.rs` 与字节码调用约定（按 live interval 复用的栈槽、R0 返回、Rsp/Rbp、spill/restore）是为自定义 VM 后端设计的：
 
 - 使用 Cranelift 时，寄存器分配由 Cranelift 完成；
 - 把现有字节码或 regalloc 结果硬塞进 Cranelift，只会得到“解释器语义的 native 壳”，复杂且无优化收益。

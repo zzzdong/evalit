@@ -13,6 +13,8 @@ pub struct Module {
     pub name: Option<String>,
     pub constants: Vec<Constant>,
     pub symtab: BTreeMap<FunctionId, usize>,
+    /// 函数参数个数表（与 `symtab` 对齐）；供 `CallEx` / 函数对象做运行期参数个数检查。
+    pub param_counts: BTreeMap<FunctionId, usize>,
     pub instructions: Vec<Bytecode>,
     /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
     pub debug_instructions: BTreeMap<usize, String>,
@@ -37,6 +39,7 @@ impl Module {
             name: name.into(),
             constants,
             symtab,
+            param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: BTreeMap::new(),
         }

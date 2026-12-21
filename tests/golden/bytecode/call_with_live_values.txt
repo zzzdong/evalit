@@ -1,8 +1,8 @@
 === constants ===
 === symtab ===
-0: 28
+0: 25
 === instructions ===
-0	: addc rsp, rsp, 6
+0	: addc rsp, rsp, 4
 1	: mov r0, [rbp+0], 0
 2	: mov r0, 1, 0
 3	: mov r1, [rbp+1], 0
@@ -20,25 +20,20 @@
 15	: pop r2, 0, 0
 16	: pop r1, 0, 0
 17	: mov r0, r0, 0
-18	: mov r1, [rbp+4], 0
+18	: mov r1, [rbp+0], 0
 19	: mov r1, r0, 0
-20	: mov [rbp+3], r0, 0
-21	: mov r0, [rbp+5], 0
-22	: addx r0, r1, r2
-23	: mov [rbp+5], r0, 0
-24	: mov [rbp+4], r1, 0
-25	: mov [rbp+2], r2, 0
-26	: mov r0, r0, 0
-27	: ret 0, 0, 0
-28	: addc rsp, rsp, 3
-29	: mov r0, [rbp+0], 0
-30	: mov r0, [rbp-1], 0
-31	: mov r1, [rbp+1], 0
-32	: mov r1, [rbp-2], 0
-33	: mov r2, [rbp+2], 0
-34	: addx r2, r0, r1
-35	: mov [rbp+0], r0, 0
-36	: mov [rbp+1], r1, 0
-37	: mov [rbp+2], r2, 0
-38	: mov r0, r2, 0
-39	: ret 0, 0, 0
+20	: mov r0, [rbp+1], 0
+21	: addx r0, r1, r2
+22	: mov [rbp+1], r0, 0
+23	: mov r0, r0, 0
+24	: ret 0, 0, 0
+25	: addc rsp, rsp, 3
+26	: mov r0, [rbp+0], 0
+27	: mov r0, [rbp-1], 0
+28	: mov r1, [rbp+1], 0
+29	: mov r1, [rbp-2], 0
+30	: mov r2, [rbp+2], 0
+31	: addx r2, r0, r1
+32	: mov [rbp+2], r2, 0
+33	: mov r0, r2, 0
+34	: ret 0, 0, 0

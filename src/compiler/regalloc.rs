@@ -1,14 +1,21 @@
-//! 寄存器分配：精确活跃区间分组着色 + 固定栈槽交接。
+//! 寄存器分配：精确活跃区间分组着色 + 按 live interval 复用的栈槽交接。
 //!
 //! 跨块正确性依赖这几条不变量：
-//! 1. 每个变量一个**固定**栈槽，槽位一经分配永不变更；栈槽是跨块的权威值。
-//! 2. 寄存器只是块内的加速副本：块入口清空 `reg_set`，块出口把绑定的值
-//!    全部写回栈槽；块参数（phi）由每条边写槽交接。单趟、按布局顺序的
-//!    codegen 无法知道真正执行的是哪条前驱路径，编译期 `reg_set` 在块入口
-//!    不可信，所以块边界只经内存交接。
+//! 1. 每个变量在生成期间有**稳定**槽位（`stack_slot` 不变），但不同变量按
+//!    冲突区间复用槽位：活跃区间/def 点/边复制约束不重叠的值可以共享同一槽。
+//!    槽位仍是跨块的权威值（块边界经内存交接）；冲突区间 `slot_ranges` 比
+//!    寄存器着色区间 `ranges` 多包含 def 点与「目标块参数在前驱终结符处」，
+//!    防止顺序边复制或死亡旧值 spill 覆盖新值槽位。
+//! 2. 寄存器只是块内的加速副本：块入口清空 `reg_set`，块出口把**仍活跃**的
+//!    绑定值写回栈槽（死亡绑定不再 spill，因为其槽位可能已复用）；块参数
+//!    （phi）由每条边写槽交接。单趟、按布局顺序的 codegen 无法知道真正执行
+//!    的是哪条前驱路径，编译期 `reg_set` 在块入口不可信，所以块边界只经
+//!    内存交接。
 //! 3. `alloc` 返回按序执行的动作列表（先 Spill 被驱逐者，再 Restore 目标），
 //!    调用方必须全部发射；旧实现只取一个动作，被驱逐的值会被静默丢掉。
 //! 4. 同一条 IR 指令内已生成的操作数寄存器被锁定，驱逐时不得覆盖。
+//! 5. codegen 每条指令/终结符前调用 `begin_instruction(index)`，与 liveness
+//!    索引对齐；没有活跃区间的死 def / 未知临时只写不读，共享最后一个 scratch 槽。
 //!
 //! 预留：AOT 阶段应把「寄存器 / 栈槽」抽象成 `Location`，这里分配的 R0..R15
 //! 是虚拟机寄存器，重定位到物理寄存器的入口留在本模块；异常边一旦引入，
@@ -42,7 +49,10 @@ pub struct LiveInterval {
     var: MirValueId,
     start: usize,
     end: usize,
+    /// 寄存器着色用的精确活跃区间。
     ranges: Vec<LiveRange>,
+    /// 栈槽复用用的冲突区间：活跃区间 + def 点 + 边复制约束（比 `ranges` 保守）。
+    slot_ranges: Vec<LiveRange>,
     reg: Option<Register>,
     stack: Option<usize>,
 }
@@ -54,6 +64,7 @@ impl LiveInterval {
             start: usize::MAX,
             end: 0,
             ranges: Vec::new(),
+            slot_ranges: Vec::new(),
             reg: None,
             stack: None,
         }
@@ -86,19 +97,39 @@ impl LiveInterval {
 
     /// 精确重叠判定：任一活跃区间相交即冲突，不再只比整体 [start, end]。
     fn overlaps(&self, other: &LiveInterval) -> bool {
-        self.ranges.iter().any(|a| {
-            other
-                .ranges
-                .iter()
-                .any(|b| a.start <= b.end && b.start <= a.end)
-        })
+        ranges_overlap(&self.ranges, &other.ranges)
     }
+
+    fn rebuild_slot_ranges(&mut self, indices: &BTreeSet<usize>) {
+        self.slot_ranges = merge_indices(indices);
+    }
+}
+
+fn merge_indices(indices: &BTreeSet<usize>) -> Vec<LiveRange> {
+    let mut ranges: Vec<LiveRange> = Vec::new();
+    for &index in indices {
+        match ranges.last_mut() {
+            Some(last) if last.end + 1 == index => last.end = index,
+            _ => ranges.push(LiveRange {
+                start: index,
+                end: index,
+            }),
+        }
+    }
+    ranges
+}
+
+fn ranges_overlap(a: &[LiveRange], b: &[LiveRange]) -> bool {
+    a.iter()
+        .any(|x| b.iter().any(|y| x.start <= y.end && y.start <= x.end))
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Liveness {
     intervals: BTreeMap<MirValueId, LiveInterval>,
     next_stack: usize,
+    /// 只写不读的值（死 def / 未知临时）统一使用的 scratch 槽。
+    scratch_slot: Option<usize>,
 }
 
 impl Liveness {
@@ -106,10 +137,6 @@ impl Liveness {
         self.intervals
             .entry(var)
             .or_insert_with(|| LiveInterval::new(var))
-    }
-
-    fn vars(&self) -> Vec<MirValueId> {
-        self.intervals.keys().copied().collect()
     }
 
     fn intervals(&self) -> Vec<LiveInterval> {
@@ -124,13 +151,64 @@ impl Liveness {
         self.intervals.get(&var).and_then(|interval| interval.stack)
     }
 
-    /// 槽位一经分配永不变更：同一条指令流里读写必须落在同一个槽上。
+    /// 按活跃区间复用的槽位分配：两两 `slot_ranges` 不重叠的值共享槽位。
+    ///
+    /// 排序按首次出现索引 + 变量 id 保证确定性；每个槽位维护已占用的
+    /// `LiveRange` 列表，新值选第一个不冲突的槽（first-fit），否则开新槽。
+    fn assign_stack_slots(&mut self) {
+        let mut intervals: Vec<LiveInterval> = self
+            .intervals
+            .values()
+            .filter(|interval| !interval.slot_ranges.is_empty())
+            .cloned()
+            .collect();
+        intervals.sort_by_key(|interval| {
+            (
+                interval
+                    .slot_ranges
+                    .first()
+                    .map(|range| range.start)
+                    .unwrap_or(usize::MAX),
+                interval.var.as_u32(),
+            )
+        });
+
+        let mut slot_ranges: Vec<Vec<LiveRange>> = Vec::new();
+        for interval in intervals {
+            let slot = match slot_ranges
+                .iter()
+                .position(|ranges| !ranges_overlap(&interval.slot_ranges, ranges))
+            {
+                Some(slot) => slot,
+                None => {
+                    slot_ranges.push(Vec::new());
+                    slot_ranges.len() - 1
+                }
+            };
+            slot_ranges[slot].extend(interval.slot_ranges.iter().copied());
+            self.interval_mut(interval.var).stack = Some(slot);
+        }
+        self.next_stack = slot_ranges.len();
+        self.scratch_slot = None;
+    }
+
+    /// 槽位分配是稳定的：同一变量的槽位在生成期间不变。
+    ///
+    /// 没有活跃/冲突区间的值（死 def / 未知临时）只写不读，共享一个 scratch 槽；
+    /// scratch 槽排在所有活跃槽之后，因此写入它不会覆盖任何活跃值。
     fn ensure_stack(&mut self, var: MirValueId) -> usize {
         if let Some(slot) = self.stack(var) {
             return slot;
         }
-        let slot = self.next_stack;
-        self.next_stack += 1;
+        let slot = match self.scratch_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.next_stack;
+                self.next_stack += 1;
+                self.scratch_slot = Some(slot);
+                slot
+            }
+        };
         self.interval_mut(var).stack = Some(slot);
         slot
     }
@@ -233,6 +311,9 @@ impl LiveIntervalAnalyzer {
         live_out: &BTreeMap<MirBlockId, BTreeSet<MirValueId>>,
     ) -> Liveness {
         let mut active: BTreeMap<MirValueId, BTreeSet<usize>> = BTreeMap::new();
+        // 栈槽复用额外约束：def 点（与同点最后使用的旧值冲突）与边复制
+        // （目标块参数在前驱终结符处也必须与边实参槽位冲突）。
+        let mut extra: BTreeMap<MirValueId, BTreeSet<usize>> = BTreeMap::new();
 
         for block in layout.iter(function) {
             let (start, _) = block_ranges[&block.id];
@@ -250,6 +331,13 @@ impl LiveIntervalAnalyzer {
             for (i, inst) in block.insts.iter().enumerate().rev() {
                 let defined = mir_inst_defs(inst);
                 let used = mir_inst_uses(inst);
+                // 定义后仍活跃的值：def 点也算进栈槽冲突区间，避免与同一条指令
+                // 最后使用的旧值共享槽位（旧值 spill 可能后写覆盖新值）。
+                for var in &defined {
+                    if live.contains(var) {
+                        extra.entry(*var).or_default().insert(start + i);
+                    }
+                }
                 for var in defined {
                     live.remove(&var);
                 }
@@ -270,9 +358,31 @@ impl LiveIntervalAnalyzer {
             }
         }
 
+        // 边复制约束：目标块参数在前驱终结符处也占用槽位，防止顺序写参数槽
+        // 覆盖尚未读取的边实参/跨边存活值。
+        for block in layout.iter(function) {
+            let (start, _) = block_ranges[&block.id];
+            let term_index = start + block.insts.len();
+            for succ in block.terminator.successors() {
+                if let Some(target) = function.blocks.get(succ.as_usize()) {
+                    for param in &target.params {
+                        extra.entry(*param).or_default().insert(term_index);
+                    }
+                }
+            }
+        }
+
         let mut liveness = Liveness::default();
-        for (var, indices) in active {
-            liveness.interval_mut(var).rebuild(&indices);
+        let vars: BTreeSet<MirValueId> = active.keys().chain(extra.keys()).copied().collect();
+        for var in vars {
+            let live_indices = active.get(&var).cloned().unwrap_or_default();
+            let slot_indices = match extra.get(&var) {
+                Some(extra_indices) => live_indices.union(extra_indices).copied().collect(),
+                None => live_indices.clone(),
+            };
+            let interval = liveness.interval_mut(var);
+            interval.rebuild(&live_indices);
+            interval.rebuild_slot_ranges(&slot_indices);
         }
         liveness
     }
@@ -282,6 +392,9 @@ impl LiveIntervalAnalyzer {
 pub struct RegAlloc {
     liveness: Liveness,
     pub(super) reg_set: RegisterSet,
+    /// 当前正在生成/处理的 MIR 索引（与 liveness 索引一致），用于判断
+    /// 寄存器里的旧绑定是否已经死亡——死亡绑定不再 spill，避免覆盖已复用的栈槽。
+    position: usize,
 }
 
 impl RegAlloc {
@@ -292,6 +405,7 @@ impl RegAlloc {
         Self {
             liveness: Liveness::default(),
             reg_set: RegisterSet::new(registers),
+            position: 0,
         }
     }
 
@@ -314,9 +428,23 @@ impl RegAlloc {
         self.liveness.stack_size()
     }
 
-    /// 变量的固定栈槽；缺失时按需分配，绝不 unwrap。
+    /// 变量在当前函数中的稳定栈槽；未参与复用的死值使用 scratch 槽。
     pub fn stack_slot(&mut self, var: MirValueId) -> usize {
         self.liveness.ensure_stack(var)
+    }
+
+    /// 设置当前 MIR 索引（codegen 在每条指令与终结符前调用）。
+    pub fn begin_instruction(&mut self, position: usize) {
+        self.position = position;
+    }
+
+    fn is_live_at(&self, var: MirValueId, position: usize) -> bool {
+        self.liveness.intervals.get(&var).is_some_and(|interval| {
+            interval
+                .ranges
+                .iter()
+                .any(|range| range.start <= position && position <= range.end)
+        })
     }
 
     /// 块入口：编译期寄存器状态跨块不可信，全部解绑。
@@ -333,8 +461,11 @@ impl RegAlloc {
     /// 写回固定栈槽并解绑，调用方之后从槽 Restore，不会丢值。
     pub fn spill_return_register(&mut self) -> Option<Action> {
         let var = self.reg_set.holder(RETURN_REGISTER)?;
-        let stack = self.stack_slot(var);
         self.reg_set.release(var);
+        if !self.is_live_at(var, self.position) {
+            return None;
+        }
+        let stack = self.stack_slot(var);
         Some(Action::Spill {
             register: RETURN_REGISTER,
             stack,
@@ -347,8 +478,11 @@ impl RegAlloc {
     /// 实参/捕获/枚举字段等长操作数列表同时占用超过寄存器文件容量的槽位。
     pub fn spill_register(&mut self, register: Register) -> Option<Action> {
         let var = self.reg_set.holder(register)?;
-        let stack = self.stack_slot(var);
         self.reg_set.release(var);
+        if !self.is_live_at(var, self.position) {
+            return None;
+        }
+        let stack = self.stack_slot(var);
         Some(Action::Spill { register, stack })
     }
 
@@ -359,6 +493,10 @@ impl RegAlloc {
         let mut actions = Vec::new();
         for hold in holds {
             if let Some(var) = hold.variable {
+                // 已死亡的值无需再写回栈槽：它的槽位可能已复用给别的活跃值。
+                if !self.is_live_at(var, self.position) {
+                    continue;
+                }
                 let stack = self.stack_slot(var);
                 actions.push(Action::Spill {
                     register: hold.register,
@@ -420,11 +558,13 @@ impl RegAlloc {
                 if let Some(holder) = self.reg_set.holder(reg)
                     && holder != var
                 {
-                    let holder_stack = self.stack_slot(holder);
-                    actions.push(Action::Spill {
-                        register: reg,
-                        stack: holder_stack,
-                    });
+                    if self.is_live_at(holder, self.position) {
+                        let holder_stack = self.stack_slot(holder);
+                        actions.push(Action::Spill {
+                            register: reg,
+                            stack: holder_stack,
+                        });
+                    }
                     self.reg_set.release(holder);
                 }
                 reg
@@ -439,11 +579,13 @@ impl RegAlloc {
                     match self.reg_set.evictable(locked) {
                         Some(victim) => {
                             if let Some(holder) = victim.variable {
-                                let holder_stack = self.stack_slot(holder);
-                                actions.push(Action::Spill {
-                                    register: victim.register,
-                                    stack: holder_stack,
-                                });
+                                if self.is_live_at(holder, self.position) {
+                                    let holder_stack = self.stack_slot(holder);
+                                    actions.push(Action::Spill {
+                                        register: victim.register,
+                                        stack: holder_stack,
+                                    });
+                                }
                                 self.reg_set.release(holder);
                             }
                             victim.register
@@ -470,10 +612,8 @@ impl RegAlloc {
     pub fn arrange(&mut self, function: &MirFunction, block_layout: &MirBlockLayout) {
         self.liveness = LiveIntervalAnalyzer::scan(function, block_layout);
 
-        // 1. 每个变量一个固定栈槽，按 MirValueId id 升序，确定性。
-        for var in self.liveness.vars() {
-            self.liveness.ensure_stack(var);
-        }
+        // 1. 按 live interval 复用栈槽（确定性 first-fit）。
+        self.liveness.assign_stack_slots();
 
         // 2. 精确区间分组着色。
         let registers: Vec<Register> = self
@@ -641,6 +781,12 @@ pub enum Action {
 mod tests {
     use super::*;
 
+    fn mark_live(ra: &mut RegAlloc, var: MirValueId, indices: &[usize]) {
+        ra.liveness
+            .interval_mut(var)
+            .rebuild(&indices.iter().copied().collect());
+    }
+
     #[test]
     fn rebuilt_intervals_have_no_holes() {
         let mut interval = LiveInterval::new(MirValueId::new(0));
@@ -665,6 +811,8 @@ mod tests {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
         let v0 = MirValueId::new(0);
         let v1 = MirValueId::new(1);
+        mark_live(&mut ra, v0, &[0]);
+        mark_live(&mut ra, v1, &[0]);
         ra.stack_slot(v0);
         ra.stack_slot(v1);
         ra.liveness.set_register(v0, Register::R0);
@@ -702,6 +850,7 @@ mod tests {
     fn spill_return_register_saves_the_live_value() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
         let v0 = MirValueId::new(0);
+        mark_live(&mut ra, v0, &[0]);
         ra.stack_slot(v0);
         ra.liveness.set_register(v0, RETURN_REGISTER);
 
@@ -739,14 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn stack_slots_are_stable_and_monotonic() {
+    fn stack_slots_are_stable_and_dead_values_share_scratch() {
+        // 未经过 arrange 的未知/死值只写不读，统一落在 scratch 槽；槽位分配稳定。
         let mut ra = RegAlloc::new(&Register::general()[..4]);
         let a = MirValueId::new(3);
         let b = MirValueId::new(7);
         assert_eq!(ra.stack_slot(a), 0);
-        assert_eq!(ra.stack_slot(b), 1);
+        assert_eq!(ra.stack_slot(b), 0);
         assert_eq!(ra.stack_slot(a), 0);
-        assert_eq!(ra.stack_size(), 2);
+        assert_eq!(ra.stack_size(), 1);
     }
 
     #[test]
