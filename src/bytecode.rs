@@ -238,6 +238,8 @@ pub enum Opcode {
     MakeFuncObj,
     /// load_capture dst, index
     LoadCapture,
+    /// load_current_closure dst
+    LoadCurrentClosure,
     /// await dst, promise
     Await,
 }
@@ -301,6 +303,7 @@ impl fmt::Display for Opcode {
             Opcode::CallMethod => write!(f, "call_method"),
             Opcode::MakeFuncObj => write!(f, "make_func_obj"),
             Opcode::LoadCapture => write!(f, "load_capture"),
+            Opcode::LoadCurrentClosure => write!(f, "load_current_closure"),
             Opcode::Await => write!(f, "await"),
         }
     }

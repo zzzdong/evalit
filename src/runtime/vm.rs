@@ -16,7 +16,7 @@ pub mod stdlib;
 pub mod task;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fmt,
     future::Future,
     sync::Arc,
@@ -65,6 +65,9 @@ pub struct VM {
     env: Environment,
     heap: Heap,
     global_object: Gc<Object>,
+    /// 静态函数值缓存：同一 FunctionId 的无捕获函数值必须是同一对象，
+    /// 以保证函数身份稳定（`f == f`）并避免每次取函数值都分配新对象。
+    function_cache: BTreeMap<FunctionId, Gc<Object>>,
     /// 任务表：挂起的宿主 future 与已完成的结果。
     tasks: TaskTable,
     /// 根栈：宿主异步函数用 `VM::root` 钉住的对象。
@@ -100,6 +103,7 @@ impl VM {
             env,
             heap,
             global_object: global_obj,
+            function_cache: BTreeMap::new(),
             tasks: TaskTable::new(),
             roots: root::new_root_stack(),
             step_limit: guard_env_usize("EVALIT_STEP_LIMIT").map(|v| v as u64),
@@ -802,6 +806,7 @@ impl VM {
             state,
             heap,
             global_object,
+            function_cache,
             env,
             tasks,
             roots,
@@ -811,6 +816,7 @@ impl VM {
         let mut roots_guard = VMRoots {
             state,
             global_object,
+            function_cache,
             env,
             tasks,
             roots,
@@ -1129,6 +1135,13 @@ impl VM {
                 self.set_value(operands[0], value)?;
             }
 
+            Opcode::LoadCurrentClosure => {
+                let closure = self.state.current_closure().ok_or_else(|| {
+                    RuntimeError::internal("load_current_closure outside a closure frame")
+                })?;
+                self.set_value(operands[0], Value::Object(closure))?;
+            }
+
             Opcode::MakeFuncObj => {
                 let func_id = FunctionId::new(operands[1].as_immd() as u32);
                 let count = operands[2].as_immd();
@@ -1441,9 +1454,17 @@ impl VM {
             Operand::Register(reg) => self.state.get_register(reg),
             Operand::Stack(offset) => self.state.get_value_from_stack(offset),
             Operand::Immd(immd) => Ok(Value::Int(immd as i64)),
-            Operand::Symbol(symbol) => Ok(Value::Object(self.heap.alloc(Object::Function(
-                super::object::FunctionObject::new(FunctionId::new(symbol)),
-            )))),
+            Operand::Symbol(symbol) => {
+                let func_id = FunctionId::new(symbol);
+                if let Some(cached) = self.function_cache.get(&func_id) {
+                    return Ok(Value::Object(*cached));
+                }
+                let gc = self
+                    .heap
+                    .alloc(Object::Function(super::object::FunctionObject::new(func_id)));
+                self.function_cache.insert(func_id, gc);
+                Ok(Value::Object(gc))
+            }
         }
     }
 
@@ -1638,6 +1659,7 @@ impl VM {
 struct VMRoots<'a> {
     state: &'a mut State,
     global_object: &'a mut Gc<Object>,
+    function_cache: &'a BTreeMap<FunctionId, Gc<Object>>,
     env: &'a Environment,
     tasks: &'a TaskTable,
     roots: &'a RootStack,
@@ -1653,6 +1675,9 @@ impl Trace for VMRoots<'_> {
         self.tasks.trace_suspended_states(worklist);
         // 全局对象
         self.global_object.trace(worklist);
+        for gc in self.function_cache.values() {
+            gc.trace(worklist);
+        }
         // 环境变量
         for var in self.env.symbols.values() {
             if let EnvVariable::Value(v) = var {

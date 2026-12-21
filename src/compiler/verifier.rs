@@ -548,6 +548,7 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::EnumField
         | Opcode::PropGet
         | Opcode::LoadCapture
+        | Opcode::LoadCurrentClosure
         | Opcode::MakeFuncObj
         | Opcode::Await => vec![operands[0]],
         // iter_next 同时写「下一项」与「还有下一项」两个位置。

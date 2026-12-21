@@ -567,6 +567,13 @@ impl<'a> ASTLower<'a> {
         body: BlockStatement,
     ) -> Value {
         let param_count = params.len();
+        // 具名函数在捕获发现前就声明，使函数体内的自递归引用在第一趟
+        // lowering 中也能解析到函数本身；匿名闭包仍在发现完成后声明。
+        let declared_id = name.as_ref().map(|name| {
+            self.builder
+                .module_mut()
+                .declare_function(Some(name.clone()), param_count)
+        });
 
         let mut outer = self.symbols.clone();
         if let Some(parent_outer) = &self.outer_symbols {
@@ -653,11 +660,12 @@ impl<'a> ASTLower<'a> {
         };
 
         // 第二趟：正式生成函数，入口处预加载所有捕获值。
-        let func_id = self
-            .builder
-            .module_mut()
-            .declare_function(name.clone(), param_count);
-        let mut func = MirFunction::new(func_id, name, param_count);
+        let func_id = declared_id.unwrap_or_else(|| {
+            self.builder
+                .module_mut()
+                .declare_function(None, param_count)
+        });
+        let mut func = MirFunction::new(func_id, name.clone(), param_count);
         let mut func_builder = MirBuilder::new(self.builder.module_mut(), &mut func);
         let mut func_lower = ASTLower::new(
             &mut func_builder,
@@ -669,6 +677,15 @@ impl<'a> ASTLower<'a> {
         let entry = func_lower.create_block("fn");
         func_lower.builder.set_entry(entry);
         func_lower.builder.switch_to_block(entry);
+
+        // 带捕获的具名函数以闭包对象调用；函数体内的自引用必须拿到
+        // 当前帧绑定的闭包，而不是重新分配一个无捕获的函数对象。
+        if let Some(fn_name) = name.as_deref()
+            && !captures.is_empty()
+        {
+            let self_closure = func_lower.builder.load_current_closure();
+            func_lower.symbols.insert(fn_name, Variable::new(self_closure));
+        }
 
         for (index, (capture_name, _)) in captures.iter().enumerate() {
             let capture = func_lower.builder.load_capture(index);
@@ -896,15 +913,22 @@ impl<'a> ASTLower<'a> {
 
         if let Expression::Identifier(ident) = &func.node {
             let name = ident.name().to_string();
+            // 名字解析必须与语义/类型检查一致：局部绑定优先，局部闭包
+            // 遮蔽同名顶层函数时不能错误地降成静态 Call。
+            if let Some(var) = self.symbols.lookup(&name) {
+                let callable = var.0;
+                let arg_vals = self.lower_args(args);
+                // 无捕获的具名函数仍可直接调用；带捕获函数/普通局部函数值
+                // 走间接调用，由运行期帧绑定对应闭包。
+                return match callable {
+                    Value::Function(func) => self.builder.call_function(func, arg_vals),
+                    other => self.builder.make_call(other, arg_vals),
+                };
+            }
             if let Some(function) = self.builder.module().find_function_by_name(&name) {
                 let func_id = function.id;
                 let arg_vals = self.lower_args(args);
                 return self.builder.call_function(func_id, arg_vals);
-            }
-            if let Some(var) = self.symbols.lookup(&name) {
-                let callable = var.0;
-                let arg_vals = self.lower_args(args);
-                return self.builder.make_call(callable, arg_vals);
             }
             // 环境变量既可能是 native 函数也可能是普通值：统一发 CallNative，
             // 由 VM 在运行时报 InvalidOperand，而不是在编译期 panic。

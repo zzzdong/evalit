@@ -140,6 +140,17 @@ pub trait InstBuilder {
         dst
     }
 
+    fn load_current_closure(&mut self) -> MirOperand {
+        let dst = self.alloc();
+        self.emit_inst(
+            MirInstKind::LoadCurrentClosure {
+                dst: operand_value(&dst),
+            },
+            Effects::THROW,
+        );
+        dst
+    }
+
     fn load_external_variable(&mut self, name: String) -> MirOperand {
         let dst = self.alloc();
         let name = self.name_constant(&name);

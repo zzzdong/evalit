@@ -857,6 +857,7 @@ fn check_inst_refs(
             constant_must_be_string(module, function_id, block, *name)?;
         }
         MirInstKind::LoadCapture { .. } => {}
+        MirInstKind::LoadCurrentClosure { .. } => {}
         MirInstKind::MakeClosure { func, captures, .. } => {
             check_function_in_range(module, function_id, block, *func)?;
             for capture in captures {

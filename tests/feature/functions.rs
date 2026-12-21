@@ -423,3 +423,75 @@ fn test_closure_with_two_parameters_in_map_callback() {
         .unwrap();
     assert_eq!(retval, 32);
 }
+
+#[test]
+fn test_local_binding_shadows_top_level_function() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        fn f(x) { return x; }
+        let f = |x| { return x * 10; };
+        return f(5);
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("shadowed function call failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 50);
+}
+
+#[test]
+fn test_named_function_can_capture_outer_variable() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let x = 10;
+        fn f() { return x; }
+        return f();
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("capturing named function failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 10);
+}
+
+#[test]
+fn test_capturing_named_function_can_recurse() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let x = 3;
+        fn f(n) {
+            if n == 0 { return x; }
+            return f(n - 1);
+        }
+        return f(5);
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("capturing recursive function failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 3);
+}
+
+#[test]
+fn test_static_function_value_identity_is_stable() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        fn f() { return 1; }
+        let a = f;
+        let b = f;
+        return a == b;
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("function identity failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, true);
+}

@@ -249,6 +249,8 @@ pub enum MirInstKind {
     },
     /// dst = load_capture index
     LoadCapture { dst: MirValueId, index: usize },
+    /// dst = load_current_closure（当前帧绑定的闭包对象）
+    LoadCurrentClosure { dst: MirValueId },
     /// dst = make_closure func captures...
     MakeClosure {
         dst: MirValueId,
@@ -408,6 +410,9 @@ impl fmt::Display for MirInstKind {
             MirInstKind::LoadEnv { dst, name } => write!(f, "{dst} = load_env c{name}"),
             MirInstKind::LoadCapture { dst, index } => {
                 write!(f, "{dst} = load_capture {index}")
+            }
+            MirInstKind::LoadCurrentClosure { dst } => {
+                write!(f, "{dst} = load_current_closure")
             }
             MirInstKind::MakeClosure {
                 dst,
@@ -640,6 +645,7 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::LoadConst { dst, .. }
         | MirInstKind::LoadEnv { dst, .. }
         | MirInstKind::LoadCapture { dst, .. }
+        | MirInstKind::LoadCurrentClosure { dst, .. }
         | MirInstKind::MakeClosure { dst, .. }
         | MirInstKind::Move { dst, .. }
         | MirInstKind::Unary { dst, .. }
@@ -683,6 +689,7 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::LoadConst { .. }
         | MirInstKind::LoadEnv { .. }
         | MirInstKind::LoadCapture { .. }
+        | MirInstKind::LoadCurrentClosure { .. }
         | MirInstKind::MakeArray { .. }
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
@@ -849,6 +856,7 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
         | MirInstKind::LoadConst { dst, .. }
         | MirInstKind::LoadEnv { dst, .. }
         | MirInstKind::LoadCapture { dst, .. }
+        | MirInstKind::LoadCurrentClosure { dst, .. }
         | MirInstKind::MakeClosure { dst, .. }
         | MirInstKind::Move { dst, .. }
         | MirInstKind::Unary { dst, .. }
@@ -894,6 +902,7 @@ pub fn mir_inst_operands_mut<F: FnMut(&mut MirOperand)>(inst: &mut MirInst, mut 
         | MirInstKind::LoadConst { .. }
         | MirInstKind::LoadEnv { .. }
         | MirInstKind::LoadCapture { .. }
+        | MirInstKind::LoadCurrentClosure { .. }
         | MirInstKind::MakeArray { .. }
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }

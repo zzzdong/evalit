@@ -332,6 +332,11 @@ impl MirCodegen {
                     Operand::new_immd(*index as isize),
                 ));
             }
+            MirInstKind::LoadCurrentClosure { dst } => {
+                let dst_op = self.gen_value_operand(*dst, ctx)?;
+                self.codes
+                    .push(Bytecode::single(Opcode::LoadCurrentClosure, dst_op));
+            }
             MirInstKind::MakeClosure {
                 dst,
                 func,
