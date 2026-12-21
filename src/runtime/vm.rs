@@ -366,8 +366,15 @@ impl VM {
         }
 
         let mut executed = 0usize;
+        // 热循环把护栏计数放在局部变量：每条指令只做寄存器自增/比较，而不是
+        // 对 self 做内存 RMW。只在检查点、可能重入宿主的调用点与返回路径同步
+        // 回 self（run_sync_until_depth 读取 self 上的全局计数）。
+        let mut guard_steps = self.guard_steps;
+        let mut next_guard_check = self.next_guard_check;
         loop {
             if executed >= budget.steps {
+                self.guard_steps = guard_steps;
+                self.next_guard_check = next_guard_check;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -376,18 +383,29 @@ impl VM {
                 self.gc_collect_inner();
             }
 
-            if let Err(err) = self.tick_guard() {
-                let pc = self.state.pc;
-                if let Err(err) = self.handle_error(err, pc) {
-                    self.completed = true;
-                    return Poll::Ready(Err(err));
+            guard_steps += 1;
+            if guard_steps >= next_guard_check {
+                self.guard_steps = guard_steps;
+                self.next_guard_check = next_guard_check;
+                if let Err(err) = self.guard_check_slow() {
+                    let pc = self.state.pc;
+                    if let Err(err) = self.handle_error(err, pc) {
+                        self.completed = true;
+                        return Poll::Ready(Err(err));
+                    }
+                    guard_steps = self.guard_steps;
+                    next_guard_check = self.next_guard_check;
+                    continue;
                 }
-                continue;
+                guard_steps = self.guard_steps;
+                next_guard_check = self.next_guard_check;
             }
 
             let inst_pc = self.state.pc;
             let Some(inst) = self.program.instructions.get(inst_pc).cloned() else {
                 self.completed = true;
+                self.guard_steps = guard_steps;
+                self.next_guard_check = next_guard_check;
                 return Poll::Ready(Ok(None));
             };
             executed += 1;
@@ -398,6 +416,8 @@ impl VM {
                     self.completed = true;
                     self.continuations.clear();
                     self.state.clear_after_completion();
+                    self.guard_steps = guard_steps;
+                    self.next_guard_check = next_guard_check;
                     return Poll::Ready(Ok(Some(Value::Null)));
                 }
                 Opcode::Ret => {
@@ -406,6 +426,8 @@ impl VM {
                         Err(err) => {
                             if let Err(err) = self.handle_error(err, inst_pc) {
                                 self.completed = true;
+                                self.guard_steps = guard_steps;
+                                self.next_guard_check = next_guard_check;
                                 return Poll::Ready(Err(err));
                             }
                             continue;
@@ -414,10 +436,15 @@ impl VM {
                     let was_callback = self.state.frames.last().is_some_and(|frame| frame.callback);
                     let closed = self.state.close_frame();
                     if was_callback {
+                        // 进入回调帧的一定是脚本函数：原生回调在 open_cont_callback
+                        // 里同步完成，不产生 frame/callback Ret；因此这里恢复续体只会
+                        // 打开下一个脚本帧或写回结果，不会重入宿主，无需同步护栏计数。
                         if let Err(err) = self.resume_continuation(ret)
                             && let Err(err) = self.handle_error(err, inst_pc)
                         {
                             self.completed = true;
+                            self.guard_steps = guard_steps;
+                            self.next_guard_check = next_guard_check;
                             return Poll::Ready(Err(err));
                         }
                         continue;
@@ -426,6 +453,8 @@ impl VM {
                         self.completed = true;
                         self.continuations.clear();
                         self.state.clear_after_completion();
+                        self.guard_steps = guard_steps;
+                        self.next_guard_check = next_guard_check;
                         return Poll::Ready(Ok(Some(ret)));
                     }
                 }
@@ -435,6 +464,8 @@ impl VM {
                         Err(err) => {
                             if let Err(err) = self.handle_error(err, inst_pc) {
                                 self.completed = true;
+                                self.guard_steps = guard_steps;
+                                self.next_guard_check = next_guard_check;
                                 return Poll::Ready(Err(err));
                             }
                             continue;
@@ -448,6 +479,8 @@ impl VM {
                                         if let Err(err) = self.set_value(operands[0], value) {
                                             if let Err(err) = self.handle_error(err, inst_pc) {
                                                 self.completed = true;
+                                                self.guard_steps = guard_steps;
+                                                self.next_guard_check = next_guard_check;
                                                 return Poll::Ready(Err(err));
                                             }
                                             continue;
@@ -457,6 +490,8 @@ impl VM {
                                     Err(err) => {
                                         if let Err(err) = self.handle_error(err, inst_pc) {
                                             self.completed = true;
+                                            self.guard_steps = guard_steps;
+                                            self.next_guard_check = next_guard_check;
                                             return Poll::Ready(Err(err));
                                         }
                                         continue;
@@ -465,12 +500,16 @@ impl VM {
                                 Poll::Ready(Err(err)) => {
                                     if let Err(err) = self.handle_error(err, inst_pc) {
                                         self.completed = true;
+                                        self.guard_steps = guard_steps;
+                                        self.next_guard_check = next_guard_check;
                                         return Poll::Ready(Err(err));
                                     }
                                     continue;
                                 }
                                 Poll::Pending => {
                                     if self.continuations.is_empty() {
+                                        self.guard_steps = guard_steps;
+                                        self.next_guard_check = next_guard_check;
                                         return Poll::Pending;
                                     }
                                     // 回调续体内不能挂起（与同步路径同一错误语义）。
@@ -479,6 +518,8 @@ impl VM {
                                     };
                                     if let Err(err) = self.handle_error(err, inst_pc) {
                                         self.completed = true;
+                                        self.guard_steps = guard_steps;
+                                        self.next_guard_check = next_guard_check;
                                         return Poll::Ready(Err(err));
                                     }
                                     continue;
@@ -491,6 +532,8 @@ impl VM {
                             };
                             if let Err(err) = self.handle_error(err, inst_pc) {
                                 self.completed = true;
+                                self.guard_steps = guard_steps;
+                                self.next_guard_check = next_guard_check;
                                 return Poll::Ready(Err(err));
                             }
                             continue;
@@ -498,10 +541,27 @@ impl VM {
                     }
                 }
                 _ => {
-                    if let Err(err) = self.exec_instruction(&inst)
+                    // 只有可能进入宿主/native 代码的调用指令才需要在执行前后同步：
+                    // 纯 VM 指令与脚本直接调用不会重入 run_sync_until_depth。
+                    let reentrant = matches!(
+                        inst.opcode,
+                        Opcode::CallNative | Opcode::CallMethod | Opcode::CallEx
+                    );
+                    if reentrant {
+                        self.guard_steps = guard_steps;
+                        self.next_guard_check = next_guard_check;
+                    }
+                    let result = self.exec_instruction(&inst);
+                    if reentrant {
+                        guard_steps = self.guard_steps;
+                        next_guard_check = self.next_guard_check;
+                    }
+                    if let Err(err) = result
                         && let Err(err) = self.handle_error(err, inst_pc)
                     {
                         self.completed = true;
+                        self.guard_steps = guard_steps;
+                        self.next_guard_check = next_guard_check;
                         return Poll::Ready(Err(err));
                     }
                 }
@@ -1013,11 +1073,22 @@ impl VM {
     ///
     /// 主循环与 `run_sync_until_depth`（`pcall` / native 回调重入）共用它，因此
     /// 重入路径不会重置步数或超时预算。
+    #[inline]
     fn tick_guard(&mut self) -> Result<(), RuntimeError> {
         self.guard_steps += 1;
         if self.guard_steps < self.next_guard_check {
             return Ok(());
         }
+        self.guard_check_slow()
+    }
+
+    /// 到达检查点后执行三档护栏；由 `tick_guard` 与主循环的局部计数路径共用。
+    ///
+    /// 失败时不推进 `next_guard_check`：若 `pcall` 捕获了限流错误，下一条指令
+    /// 的检查会立即再次触发，脚本不能靠捕获继续执行。
+    #[cold]
+    #[inline(never)]
+    fn guard_check_slow(&mut self) -> Result<(), RuntimeError> {
         if let Some(limit) = self.step_limit
             && self.guard_steps > limit
         {
