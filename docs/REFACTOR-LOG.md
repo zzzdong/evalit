@@ -61,3 +61,14 @@
   - 偏差：`pad_*` 从按字节改为按字符计数（与 JS `padStart`/`padEnd` 语义一致，
     现有测试均为 ASCII 未受影响）；精度参数上限 100 为行为收紧；`to_json` 的 visited
     集合在错误路径提前返回时不做回滚（每次调用新建集合，顶层返回即丢弃，无状态泄漏）。
+
+- P0-G（部分）：`Script::run_blocking` / `Script::run` 保留 `RuntimeError` 变体。
+  - 两个入口原先都用 `RuntimeError::internal(format!("{err:?}"))` 重新包装运行时
+    错误，宿主拿到的永远是 `Internal`，无法匹配 `Overflow` / `RangeError` /
+    `StackOverflow` 等具体错误；`run_blocking_as` / `run_as` 却直接透传，行为不一致。
+  - 改为 `map_err(Error::from)` 原样透传；`run_blocking` 的 `'static` 生命周期不变。
+  - 新增 `script_blocking_entry_point_preserves_runtime_error_variants` 与
+    `script_async_entry_point_preserves_runtime_error_variants`。
+  - 验证：`cargo test --test system error_boundary` 全绿。
+  - 偏差：无；属于 P0-G 的先行修复，错误边界其余项（`Error` 的 `Display` /
+    `std::error::Error`、`CompileError` 访问器、`Thrown(OwnedValue)`）仍待办。

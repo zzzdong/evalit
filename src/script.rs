@@ -76,7 +76,7 @@ use std::time::Duration;
 
 use crate::compiler::Compiler;
 use crate::runtime::{Environment, VM};
-use crate::{Error, RuntimeError, Value};
+use crate::{Error, Value};
 
 /// 一个已编译的脚本。
 ///
@@ -169,10 +169,9 @@ impl Script {
     /// 否则会占住工作线程。
     pub fn run_blocking(self) -> Result<Option<Value>, Error<'static>> {
         let mut vm = self.build_vm();
-        vm.run().map_err(|err| {
-            // 运行时错误不借用脚本源码，因此可以给一个 'static 的生命周期。
-            RuntimeError::internal(format!("{err:?}")).into()
-        })
+        // 运行时错误不借用脚本源码，因此可以给一个 'static 的生命周期；
+        // 必须原样保留错误变体，宿主才能按 `RuntimeError` 分支处理。
+        vm.run().map_err(Error::from)
     }
 
     /// **异步**执行。
@@ -182,9 +181,7 @@ impl Script {
     /// 交给 `tokio::spawn`。
     pub async fn run(self) -> Result<Option<Value>, Error<'static>> {
         let mut vm = self.build_vm();
-        vm.run_async()
-            .await
-            .map_err(|err| RuntimeError::internal(format!("{err:?}")).into())
+        vm.run_async().await.map_err(Error::from)
     }
 
     /// 同步执行并把结果转换成目标类型。

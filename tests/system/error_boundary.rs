@@ -7,7 +7,7 @@
 //! - 错误文本要带足够的定位信息，便于宿主展示。
 use std::sync::Arc;
 
-use evalit::{Environment, Error, Module, RuntimeError, Value, compile};
+use evalit::{Environment, Error, Module, RuntimeError, Script, Value, compile};
 
 use crate::support::{expect_compile_error, run_module};
 
@@ -136,5 +136,38 @@ fn type_mismatches_are_reported_at_the_right_layer() {
     assert!(
         compile("let x = 1 + true; return x;", &Environment::new()).is_err(),
         "type errors must be rejected at compile time"
+    );
+}
+
+/// `Script` 的执行入口必须原样保留 `RuntimeError` 变体。
+///
+/// 过去 `run_blocking` / `run` 会把任何运行时错误包成
+/// `Internal { message: "{err:?}" }`，宿主无法匹配 `Overflow` /
+/// `RangeError` 等具体错误，也丢失了可读的错误文本。
+#[test]
+fn script_blocking_entry_point_preserves_runtime_error_variants() {
+    let script = Script::compile("return 1 / 0;", Environment::new()).expect("compiles");
+    let err = script.run_blocking().unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(RuntimeError::Overflow)),
+        "unexpected error: {err:?}"
+    );
+
+    let script = Script::compile("loop { }", Environment::new()).expect("compiles");
+    let err = script.with_step_limit(100).run_blocking().unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(RuntimeError::RangeError(ref msg)) if msg.contains("step limit")),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// 异步入口同理：`Script::run` 返回的 future 也要保留具体错误变体。
+#[tokio::test]
+async fn script_async_entry_point_preserves_runtime_error_variants() {
+    let script = Script::compile("return 1 / 0;", Environment::new()).expect("compiles");
+    let err = script.run().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(RuntimeError::Overflow)),
+        "unexpected error: {err:?}"
     );
 }
