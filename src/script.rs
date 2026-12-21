@@ -42,9 +42,10 @@
 //! # use evalit::{Environment, Script};
 //! # let env = Environment::new();
 //! let script = Script::compile("loop { }", env.clone())?
-//!     .with_step_limit(10_000)   // 最多执行 10 万步
+//!     .with_step_limit(10_000)   // 最多执行 1 万步
 //!     .with_timeout(std::time::Duration::from_secs(1)); // 最多运行 1 秒
 //! # let _ = script;
+//! # Ok::<_, evalit::Error<'static>>(())
 //! ```
 //!
 //! # 构造方式
