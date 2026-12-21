@@ -82,7 +82,7 @@
 | `stdlib.rs` | 标准库端到端：编译 → Module → VM → 结果，含护栏 |
 | `host_interop.rs` | 宿主对象：字段双向同步与方法调用 |
 | `serde_interop.rs` | serde 数据桥接（默认开启的 `serde` feature） |
-| `gateway_flow.rs` | HTTP 网关示例的端到端流程 |
+| `gateway_flow.rs` | HTTP 网关端到端：inbound headers/token → 脚本 → host async HTTP 客户端（带 Authorization 访问本地外部 HTTP 服务）→ 脚本解析 JSON 并返回；另覆盖错误 token、缺失 token、host reject 传播、`pcall` 不能挂起 pending await 的现状与 `Module`/`Session` 跨请求复用 |
 | `gc_roots.rs` | 每条指令边界强制 GC 的 rooting 回归（回调清空接收者、宿主边界等） |
 | `gc_observability.rs` | GC 统计/阈值、命名根、死亡局部槽不保活、跨线程 drop 根 |
 | `host_driven.rs` | 宿主驱动 `Session`：跨 poll、`call_function`、全局读写、tokio/手动 Resolver、取消 trace |
