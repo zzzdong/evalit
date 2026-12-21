@@ -97,6 +97,48 @@ pub enum MirVerifyError {
         block: u32,
         inst_index: usize,
     },
+    /// 指令声明的 effects 没有覆盖该指令语义要求的下界（例如 call 必须 may_throw/may_gc）。
+    InsufficientEffects {
+        function: u32,
+        block: u32,
+        inst_index: usize,
+        missing: &'static str,
+    },
+    /// `LoadArg` 只能出现在入口块。
+    LoadArgOutsideEntry {
+        function: u32,
+        block: u32,
+        inst_index: usize,
+    },
+    /// `LoadArg` 的 index 超出函数参数个数。
+    LoadArgIndexOutOfRange {
+        function: u32,
+        block: u32,
+        inst_index: usize,
+        index: usize,
+        param_count: usize,
+    },
+    /// 入口块有前驱（例如循环跳回入口）。
+    EntryBlockHasPredecessors {
+        function: u32,
+        block: u32,
+        from: u32,
+    },
+    /// 入口块不应带块参数（函数参数通过 `LoadArg` 获取）。
+    EntryBlockHasParams {
+        function: u32,
+        block: u32,
+        params: usize,
+    },
+    /// 边实参在顺序写目标块参数槽时会发生覆盖冲突（需要并行复制但后端不支持）。
+    EdgeParallelCopyConflict {
+        function: u32,
+        from: u32,
+        target: u32,
+        position: usize,
+        source_position: usize,
+        value: u32,
+    },
     CallArgCountMismatch {
         function: u32,
         block: u32,
@@ -222,6 +264,60 @@ impl fmt::Display for MirVerifyError {
                 f,
                 "MIR verify: function {function} block {block}: invalid effects on instruction {inst_index}"
             ),
+            MirVerifyError::InsufficientEffects {
+                function,
+                block,
+                inst_index,
+                missing,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: instruction {inst_index} must declare `{missing}`"
+            ),
+            MirVerifyError::LoadArgOutsideEntry {
+                function,
+                block,
+                inst_index,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: load_arg at instruction {inst_index} outside entry block"
+            ),
+            MirVerifyError::LoadArgIndexOutOfRange {
+                function,
+                block,
+                inst_index,
+                index,
+                param_count,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: load_arg at instruction {inst_index} uses index {index}, but function has {param_count} params"
+            ),
+            MirVerifyError::EntryBlockHasPredecessors {
+                function,
+                block,
+                from,
+            } => write!(
+                f,
+                "MIR verify: function {function}: entry block {block} has predecessor block {from}"
+            ),
+            MirVerifyError::EntryBlockHasParams {
+                function,
+                block,
+                params,
+            } => write!(
+                f,
+                "MIR verify: function {function}: entry block {block} must not have block params (got {params})"
+            ),
+            MirVerifyError::EdgeParallelCopyConflict {
+                function,
+                from,
+                target,
+                position,
+                source_position,
+                value,
+            } => write!(
+                f,
+                "MIR verify: function {function}: edge {from} -> {target} writes value {value} at position {position}, but that value is target block param {source_position} which is overwritten earlier (parallel-copy conflict)"
+            ),
             MirVerifyError::CallArgCountMismatch {
                 function,
                 block,
@@ -324,6 +420,34 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
             expected: function.signature.param_count,
             got: function.params.len(),
         });
+    }
+
+    // 入口块不变量：不允许有块参数，也不允许任何块跳回/跳入入口块。
+    let entry_block = &function.blocks[function.entry.as_usize()];
+    if !entry_block.params.is_empty() {
+        return Err(MirVerifyError::EntryBlockHasParams {
+            function: function_id,
+            block: entry_block.id.as_u32(),
+            params: entry_block.params.len(),
+        });
+    }
+    for block in &function.blocks {
+        let targets_entry = match &block.terminator {
+            MirTerminator::Jump { target, .. } => *target == function.entry,
+            MirTerminator::BrIf {
+                true_block,
+                false_block,
+                ..
+            } => *true_block == function.entry || *false_block == function.entry,
+            _ => false,
+        };
+        if targets_entry {
+            return Err(MirVerifyError::EntryBlockHasPredecessors {
+                function: function_id,
+                block: function.entry.as_u32(),
+                from: block.id.as_u32(),
+            });
+        }
     }
 
     // 2. 收集所有值定义并检查唯一性。
@@ -433,6 +557,29 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
                     block: block.id.as_u32(),
                     inst_index,
                 });
+            }
+
+            // Effects 下界：声明不能比指令语义更乐观。
+            check_effects_lower_bound(function_id, block, inst_index, inst)?;
+
+            // LoadArg 只允许在入口块，且 index 必须在参数范围内。
+            if let MirInstKind::LoadArg { index, .. } = &inst.kind {
+                if block.id != function.entry {
+                    return Err(MirVerifyError::LoadArgOutsideEntry {
+                        function: function_id,
+                        block: block.id.as_u32(),
+                        inst_index,
+                    });
+                }
+                if *index >= function.signature.param_count {
+                    return Err(MirVerifyError::LoadArgIndexOutOfRange {
+                        function: function_id,
+                        block: block.id.as_u32(),
+                        inst_index,
+                        index: *index,
+                        param_count: function.signature.param_count,
+                    });
+                }
             }
         }
     }
@@ -612,6 +759,112 @@ fn compute_dominators(
     dominators
 }
 
+/// 指令语义要求的最小 effects 下界。
+///
+/// 优化 pass 依赖 effects 判断能否移动/删除/重排指令，因此声明必须覆盖真实副作用；
+/// 下界取语义上的最小集合（例如 `PropertyGet` 可能触发宿主 getter 分配/报错，因此要求
+/// `may_throw + may_gc`；纯算术/访问要求 `may_throw`；分配要求 `may_gc`；调用要求
+/// `may_throw + may_gc`；`Await` 要求完整 `SUSPEND`）。
+fn required_effects(kind: &MirInstKind) -> crate::compiler::mir::inst::Effects {
+    use crate::compiler::mir::inst::Effects;
+    match kind {
+        MirInstKind::LoadArg { .. }
+        | MirInstKind::LoadConst { .. }
+        | MirInstKind::LoadCapture { .. }
+        | MirInstKind::Move { .. }
+        | MirInstKind::TypeTag { .. } => Effects::PURE,
+        MirInstKind::LoadEnv { .. } | MirInstKind::LoadCurrentClosure { .. } => Effects::THROW,
+        MirInstKind::MakeClosure { .. }
+        | MirInstKind::MakeArray { .. }
+        | MirInstKind::MakeMap { .. }
+        | MirInstKind::MakeTable { .. }
+        | MirInstKind::MakeStruct { .. }
+        | MirInstKind::MakeEnum { .. } => Effects::GC,
+        MirInstKind::Unary { .. }
+        | MirInstKind::Binary { .. }
+        | MirInstKind::ArrayPush { .. }
+        | MirInstKind::MakeStructField { .. }
+        | MirInstKind::EnumField { .. } => Effects::THROW,
+        MirInstKind::CallDirect { .. }
+        | MirInstKind::CallIndirect { .. }
+        | MirInstKind::CallNative { .. }
+        | MirInstKind::CallMethod { .. } => Effects::MAY_THROW_AND_GC,
+        MirInstKind::PropertyGet { .. }
+        | MirInstKind::PropertySet { .. }
+        | MirInstKind::IndexGet { .. }
+        | MirInstKind::IndexSet { .. }
+        | MirInstKind::MakeSlice { .. }
+        | MirInstKind::MakeRange { .. }
+        | MirInstKind::MakeIterator { .. }
+        | MirInstKind::IterateNext { .. } => Effects::MAY_THROW_AND_GC,
+        MirInstKind::Await { .. } => Effects::SUSPEND,
+    }
+}
+
+fn check_effects_lower_bound(
+    function_id: u32,
+    block: &MirBlock,
+    inst_index: usize,
+    inst: &MirInst,
+) -> MirVerifyResult {
+    let required = required_effects(&inst.kind);
+    let missing = if required.may_throw && !inst.effects.may_throw {
+        Some("may_throw")
+    } else if required.may_gc && !inst.effects.may_gc {
+        Some("may_gc")
+    } else if required.may_suspend && !inst.effects.may_suspend {
+        Some("may_suspend")
+    } else {
+        None
+    };
+    if let Some(missing) = missing {
+        return Err(MirVerifyError::InsufficientEffects {
+            function: function_id,
+            block: block.id.as_u32(),
+            inst_index,
+            missing,
+        });
+    }
+    Ok(())
+}
+
+/// 检查一条边上的 phi 实参在「按位置顺序写目标块参数槽」时是否安全。
+///
+/// 后端 `store_jump_args` 逐个把 arg_i 写入 param_i 的固定栈槽，不做临时寄存器
+/// 轮换；若 `arg_i` 正好是目标块的 param_j 且 `j < i`，写 param_i 之前的步骤已经
+/// 覆盖了 param_j 的槽位，会读到新值。要求 `j >= i`（自引用/前向引用安全）。
+fn check_edge_parallel_copy(
+    function_id: u32,
+    from: &MirBlock,
+    target: &MirBlock,
+    args: &[MirOperand],
+) -> MirVerifyResult {
+    let param_positions: BTreeMap<MirValueId, usize> = target
+        .params
+        .iter()
+        .enumerate()
+        .map(|(position, value)| (*value, position))
+        .collect();
+    for (position, arg) in args.iter().enumerate() {
+        let MirOperand::Value(value) = arg else {
+            continue;
+        };
+        if let Some(&source_position) = param_positions.get(value)
+            && source_position < position
+        {
+            return Err(MirVerifyError::EdgeParallelCopyConflict {
+                function: function_id,
+                from: from.id.as_u32(),
+                target: target.id.as_u32(),
+                position,
+                source_position,
+                value: value.as_u32(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn verify_terminator_targets(
     function_id: u32,
     function: &MirFunction,
@@ -631,6 +884,7 @@ fn verify_terminator_targets(
                     from: block.id.as_u32(),
                 });
             }
+            check_edge_parallel_copy(function_id, block, target_block, args)?;
         }
         MirTerminator::BrIf {
             true_block,
@@ -661,6 +915,8 @@ fn verify_terminator_targets(
                     from: block.id.as_u32(),
                 });
             }
+            check_edge_parallel_copy(function_id, block, true_target, true_args)?;
+            check_edge_parallel_copy(function_id, block, false_target, false_args)?;
         }
         MirTerminator::Return { .. }
         | MirTerminator::Halt
@@ -1239,6 +1495,243 @@ mod tests {
         match verify_mir(&module).unwrap_err() {
             MirVerifyError::UndefinedValue { value, .. } => assert_eq!(value, 0),
             other => panic!("expected UndefinedValue, got {other:?}"),
+        }
+    }
+
+    fn single_block_function(insts: Vec<MirInst>, param_count: usize) -> MirFunction {
+        MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count,
+            },
+            params: Vec::new(),
+            blocks: vec![MirBlock {
+                id: block(0),
+                params: vec![],
+                insts,
+                terminator: MirTerminator::Return { value: None },
+            }],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }
+    }
+
+    #[test]
+    fn insufficient_effects_are_rejected() {
+        // MakeArray 会分配堆对象，声明成 PURE 必须被下界检查拒绝。
+        let module = make_module(vec![single_block_function(
+            vec![MirInst {
+                kind: MirInstKind::MakeArray { dst: value(0) },
+                effects: Effects::PURE,
+                span: None,
+            }],
+            0,
+        )]);
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::InsufficientEffects {
+                inst_index,
+                missing,
+                ..
+            } => {
+                assert_eq!(inst_index, 0);
+                assert_eq!(missing, "may_gc");
+            }
+            other => panic!("expected InsufficientEffects, got {other:?}"),
+        }
+
+        // 调用既要 may_throw 也要 may_gc；只标 THROW 不够。
+        let module = make_module(vec![single_block_function(
+            vec![MirInst {
+                kind: MirInstKind::CallNative {
+                    dst: value(0),
+                    func: MirOperand::Constant(MirConstantId::new(0)),
+                    args: vec![],
+                },
+                effects: Effects::THROW,
+                span: None,
+            }],
+            0,
+        )]);
+        let mut module = module;
+        module.constants.push(MirConstant::Int(1));
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::InsufficientEffects { missing, .. } => {
+                assert_eq!(missing, "may_gc");
+            }
+            other => panic!("expected InsufficientEffects for call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_arg_invariants_are_enforced() {
+        // 非入口块里的 LoadArg。
+        let module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: Vec::new(),
+            blocks: vec![
+                MirBlock {
+                    id: block(0),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Return { value: None },
+                },
+                MirBlock {
+                    id: block(1),
+                    params: vec![],
+                    insts: vec![MirInst {
+                        kind: MirInstKind::LoadArg {
+                            dst: value(0),
+                            index: 0,
+                        },
+                        effects: Effects::PURE,
+                        span: None,
+                    }],
+                    terminator: MirTerminator::Return { value: None },
+                },
+            ],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        assert!(matches!(
+            verify_mir(&module).unwrap_err(),
+            MirVerifyError::LoadArgOutsideEntry { block: 1, .. }
+        ));
+
+        // 入口块的 LoadArg index 越界。
+        let module = make_module(vec![single_block_function(
+            vec![MirInst {
+                kind: MirInstKind::LoadArg {
+                    dst: value(0),
+                    index: 3,
+                },
+                effects: Effects::PURE,
+                span: None,
+            }],
+            0,
+        )]);
+        assert!(matches!(
+            verify_mir(&module).unwrap_err(),
+            MirVerifyError::LoadArgIndexOutOfRange {
+                index: 3,
+                param_count: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn entry_block_must_not_have_predecessors_or_params() {
+        // 入口块带块参数。
+        let module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: Vec::new(),
+            blocks: vec![MirBlock {
+                id: block(0),
+                params: vec![value(0)],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: None },
+            }],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        assert!(matches!(
+            verify_mir(&module).unwrap_err(),
+            MirVerifyError::EntryBlockHasParams { .. }
+        ));
+
+        // 另一个块跳回入口。
+        let module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: Vec::new(),
+            blocks: vec![
+                MirBlock {
+                    id: block(0),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Return { value: None },
+                },
+                MirBlock {
+                    id: block(1),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Jump {
+                        target: block(0),
+                        args: vec![],
+                    },
+                },
+            ],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::EntryBlockHasPredecessors { from, .. } => assert_eq!(from, 1),
+            other => panic!("expected EntryBlockHasPredecessors, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parallel_copy_conflict_on_edge_is_rejected() {
+        // block1 有两个块参数 p0,p1；入口块把 [p1,p0] 传给它：
+        // 顺序写槽时 position 1 会读到已被覆盖的 p0，属于并行复制冲突。
+        let p0 = value(0);
+        let p1 = value(1);
+        let module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: Vec::new(),
+            blocks: vec![
+                MirBlock {
+                    id: block(0),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Jump {
+                        target: block(1),
+                        args: vec![MirOperand::Value(p1), MirOperand::Value(p0)],
+                    },
+                },
+                MirBlock {
+                    id: block(1),
+                    params: vec![p0, p1],
+                    insts: vec![],
+                    terminator: MirTerminator::Return { value: None },
+                },
+            ],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::EdgeParallelCopyConflict {
+                position,
+                source_position,
+                value: conflict_value,
+                ..
+            } => {
+                assert_eq!(position, 1);
+                assert_eq!(source_position, 0);
+                assert_eq!(conflict_value, 0);
+            }
+            other => panic!("expected EdgeParallelCopyConflict, got {other:?}"),
         }
     }
 }

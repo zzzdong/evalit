@@ -155,6 +155,17 @@ pub struct VM {
 }
 
 impl VM {
+    /// 先验证字节码再构造 VM（宿主自行构造/反序列化 `Module` 时使用）。
+    ///
+    /// 编译入口（`compile` / `Script::compile`）产出的模块已经验证过；
+    /// [`VM::new`] 保留为低层 unchecked 构造器，调用方需自行保证模块已通过
+    /// [`Module::verify`]（否则 VM 可能执行畸形字节码）。
+    pub fn try_new(program: Arc<Module>, env: Environment) -> Result<Self, crate::VerifyError> {
+        program.verify()?;
+        Ok(Self::new(program, env))
+    }
+
+    /// 低层构造器（不重新验证 `Module`）；安全入口用 [`VM::try_new`]。
     pub fn new(program: Arc<Module>, env: Environment) -> Self {
         let mut heap = Heap::new();
         let global_obj = heap.alloc(Object::Ordinary(super::object::OrdinaryObject::new()));

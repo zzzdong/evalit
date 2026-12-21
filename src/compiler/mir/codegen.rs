@@ -784,13 +784,15 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
+        // 先装填 callable：如果它绑定在某个活跃寄存器上，随后会被计入 backup；
+        // 若在 backup 之后才装载，调用会破坏该寄存器而 backup 无法恢复它。
+        let callable_op = self.gen_operand(callable, ctx)?;
         let in_use_registers = self.reg_alloc.in_use_registers();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
 
         self.push_args(args, ctx)?;
-        let callable_op = self.gen_operand(callable, ctx)?;
 
         self.spill_return_register();
 
@@ -824,8 +826,16 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        self.push_args(args, ctx)?;
+        // 原生函数（含宿主函数与内建回调）同样可能改写任意通用寄存器；
+        // 先装填 callable（绑定到活跃寄存器的值要进入 backup），再备份、压参、
+        // 调用、恢复（与 gen_call / gen_call_ex 一致）。
         let callable_op = self.gen_operand(func, ctx)?;
+        let in_use_registers = self.reg_alloc.in_use_registers();
+        for reg in in_use_registers.iter().copied() {
+            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
+        }
+
+        self.push_args(args, ctx)?;
 
         self.spill_return_register();
 
@@ -841,6 +851,10 @@ impl MirCodegen {
             Operand::Register(Register::Rsp),
             Operand::new_immd(args.len() as isize),
         ));
+
+        for reg in in_use_registers.iter().rev().copied() {
+            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
+        }
 
         let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(
@@ -859,8 +873,16 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        self.push_args(args, ctx)?;
+        // 方法体可能回调脚本（map/filter/reduce 等）或进入宿主代码，
+        // 活跃寄存器必须在调用前备份、调用后恢复。先装填 receiver，确保
+        // 它若绑定在活跃寄存器上也会进入 backup（receiver 常跨调用存活，如循环里的数组）。
         let callable_op = self.gen_operand(object, ctx)?;
+        let in_use_registers = self.reg_alloc.in_use_registers();
+        for reg in in_use_registers.iter().copied() {
+            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
+        }
+
+        self.push_args(args, ctx)?;
 
         self.spill_return_register();
 
@@ -886,6 +908,10 @@ impl MirCodegen {
             Operand::Register(Register::Rsp),
             Operand::new_immd(args.len() as isize),
         ));
+
+        for reg in in_use_registers.iter().rev().copied() {
+            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
+        }
 
         let result_reg = self.gen_operand_def(result)?;
         self.codes.push(Bytecode::double(

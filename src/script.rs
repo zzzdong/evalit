@@ -51,8 +51,8 @@
 //! # 构造方式
 //!
 //! - [`Script::compile`]：从源码字符串编译，推荐方式；
-//! - [`Script::from_module`]：从已有的编译产物 `Arc<Module>` 构造，
-//!   适合跨线程共享同一份编译产物；
+//! - [`Script::from_module`]：从已有的编译产物 `Arc<Module>` 构造（会重新做字节码
+//!   验证，坏模块返回 `VerifyError`），适合跨线程共享同一份编译产物；
 //!
 //! # 执行方式
 //!
@@ -106,17 +106,22 @@ impl Script {
         })
     }
 
-    /// 从已有的编译产物 [`Module`] 构造 `Script`。
+    /// 从已有的编译产物 [`Module`] 构造 `Script`（先做字节码静态验证）。
     ///
     /// 适合跨线程共享同一份编译产物，或在编译与执行分离的场景中
     /// 使用（例如先在编译期把脚本编译成 `Module`，运行期再
-    /// 用不同的 `Environment` 执行）。
-    pub fn from_module(module: Arc<crate::bytecode::Module>, env: Environment) -> Self {
-        Script {
+    /// 用不同的 `Environment` 执行）。宿主自行构造的 `Module` 不会被信任：
+    /// 验证失败返回 [`crate::VerifyError`]。
+    pub fn from_module(
+        module: Arc<crate::bytecode::Module>,
+        env: Environment,
+    ) -> Result<Self, crate::VerifyError> {
+        module.verify()?;
+        Ok(Script {
             module,
             env,
             limits: Limits::default(),
-        }
+        })
     }
 
     /// 限制执行步数（防止死循环）。

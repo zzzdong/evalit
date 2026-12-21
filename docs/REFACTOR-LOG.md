@@ -308,3 +308,35 @@
   - 偏差：旧 `src/compiler/ast/interpreter.rs` 删除后 `AGENTS.md` 不再声称存在该模块测试；
     `Error::source()`/runtime 源码位置/调用栈仍归 P1-C；Miri/fuzz/ASan/MSRV/benchmark 拆分归 P1-H；
     `Value` 的 `is_empty` 以 allow 注释说明（len 返回 `Result`，不提供 bool 判空）。
+
+- P1-A：验证器完整覆盖（字节码全函数体 / 数据流取交 / Call clobber + MIR effects 下界 / 入口与边不变量 + 公共 Module 入口校验）。
+  - **字节码 verifier**：`traverse` 从主程序入口 + 所有 `symtab` 函数入口同时出发（旧实现只从 pc=0，
+    函数体内坏字节码不会被检查）；入边寄存器状态用不动点**交集**（块入口/函数入口仍为空），
+    高度不一致继续报 `StackUnderflow`；`Call`/`CallEx`/`CallNative`/`CallMethod` 视为破坏
+    **全部通用寄存器**（`next_written.clear()` 后只保留 R0），调用方必须 `Push`/`Pop` 恢复。
+  - **修复 native/method 调用未保存活跃寄存器**：验证器收紧后暴露 `gen_call_native` / `gen_method_call`
+    只 `SubC` 而没有 backup/restore；同时发现备份必须发生在**装填 callable/receiver 之后**才
+    覆盖「操作数本身跨调用存活」的情况（如循环里 `keys.push(k)` 的 `keys`、`m.len()` 后的 `m`）。
+    统一四类调用序列：先 `gen_operand(callable/receiver)` → `Push` 备份 `in_use_registers()` →
+    `push_args` → `spill_return_register` → `Call*` → `SubC` → 逆序 `Pop` → `gen_operand_def`。
+    `tests/regression/abi.rs` 新增 3 条 live-register 回归（嵌套 map 回调、pcall 脚本回调、普通方法调用）；
+    `tests/feature` 147 条全部恢复通过。
+  - **MIR verifier 下界与不变量**：
+    - `required_effects` + `check_effects_lower_bound`：`InsufficientEffects` 错误；分配需 `may_gc`、
+      调用需 `may_throw+may_gc`、属性/索引/迭代/切片需 `may_throw+may_gc`、`Await` 需 `SUSPEND`、
+      `LoadEnv`/`LoadCurrentClosure` 需 `may_throw`。
+    - `LoadArg` 仅在入口块且 `index < param_count`；入口块必须有空参数列表且无任何前驱
+      （`EntryBlockHasParams` / `EntryBlockHasPredecessors` / `LoadArgOutsideEntry` /
+      `LoadArgIndexOutOfRange`）。
+    - 边实参顺序写槽安全：若 `arg_i` 是目标块 `param_j` 且 `j < i`，顺序写会覆盖未读槽位，报
+      `EdgeParallelCopyConflict`（要求 `j >= i`，自引用/前向引用安全）。
+    - 新增 lib 单测 4 条（effects 下界、LoadArg、入口、并行复制冲突）。
+  - **公共入口校验**：`Module::verify()`；`Script::from_module` 改为
+    `Result<Self, VerifyError>` 并先验证；新增 `VM::try_new`（先验证；`VM::new` 保留为低层
+    unchecked 构造器并加文档）；`tests/correctness/verifier.rs` 新增函数体坏指令、Call clobber、
+    块入口不继承寄存器、公共入口校验 4 条。
+  - 验证：`cargo test --all-targets --no-fail-fast`（lib 166 / correctness 36 / feature 147 /
+    system 103 / performance 24+2 ignored / regression 27 / smoke 13）全绿。
+  - 偏差：MIR 边并行复制只做静态合法性约束（`j >= i`），未给后端实现带临时槽的通用并行复制；
+    如未来 SSA 产出冲突边，需要改 SSA 消除或 codegen 增加临时寄存器轮换。`VM::new` 仍是
+    unchecked 低层入口（所有安全入口与 `Script::from_module`/`VM::try_new` 已校验）。

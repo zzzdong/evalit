@@ -197,9 +197,11 @@ fn compiled_module_can_be_run_with_owned_environment_twice() {
     let env = Environment::new().with_variable("factor", 3i64);
     let module = compile("return factor * factor;", &env).expect("compile");
     let first = Script::from_module(module.clone(), env.clone())
+        .expect("valid module")
         .run_blocking()
         .expect("run");
     let second = Script::from_module(module, env)
+        .expect("valid module")
         .run_blocking()
         .expect("run");
     assert_eq!(first, Some(OwnedValue::Int(9)));

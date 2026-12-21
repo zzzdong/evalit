@@ -19,6 +19,14 @@ pub struct Module {
 }
 
 impl Module {
+    /// 对模块做字节码静态验证（栈高度、寄存器活跃、跳转目标、函数边界、立即数范围等）。
+    ///
+    /// `compile` / `Script::compile` 已经自动验证；宿主自行用 [`Module::new`] 构造或
+    /// 反序列化 `Module` 时，应先调用本方法（或使用 `Script::from_module` / `VM::try_new`）。
+    pub fn verify(&self) -> Result<(), crate::VerifyError> {
+        crate::compiler::verify(self)
+    }
+
     pub fn new(
         name: impl Into<Option<String>>,
         constants: Vec<Constant>,

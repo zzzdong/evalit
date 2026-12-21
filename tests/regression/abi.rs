@@ -58,3 +58,48 @@ fn script_without_return_yields_null() {
     "#;
     assert_eq!(run(script), Null);
 }
+
+/// `CallMethod` 可能回调脚本（map/filter/reduce 等）；活跃寄存器在调用前必须备份。
+#[test]
+fn live_register_survives_method_call_with_nested_callback() {
+    let script = r#"
+    let keys = [1, 2];
+    let before = keys.len();
+    let mapped = [3, 4].map(|v| {
+        keys.push(v);
+        return v * 10;
+    });
+    return before * 100 + keys.len() * 10 + mapped[1];
+    "#;
+    // before=2, keys.len()=4, mapped[1]=40 → 200 + 40 + 40 = 280。
+    assert_eq!(run(script), 280i64);
+}
+
+/// `CallNative`（pcall 回调脚本）同样会改写寄存器；调用前必须备份活跃寄存器。
+#[test]
+fn live_register_survives_native_call_with_script_callback() {
+    let script = r#"
+    let x = 5;
+    let r = pcall(|| {
+        let a = 1;
+        let b = 2;
+        let c = 3;
+        return a + b + c;
+    });
+    return x * 10 + r[1];
+    "#;
+    assert_eq!(run(script), 56i64);
+}
+
+/// 普通方法调用（内建方法）期间，跨调用的活跃寄存器同样不能丢。
+#[test]
+fn live_register_survives_simple_method_call() {
+    let script = r#"
+    let m = {};
+    m.insert("a", 1);
+    let first = m.len();
+    let second = m.len();
+    return first * 10 + second;
+    "#;
+    assert_eq!(run(script), 11i64);
+}

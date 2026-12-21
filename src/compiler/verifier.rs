@@ -302,17 +302,26 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    /// 沿控制流遍历指令流，模拟栈高度与寄存器活跃状态。
+    /// 沿控制流遍历所有函数入口，模拟栈高度与寄存器活跃状态。
+    ///
+    /// - 每个 pc 的入边高度必须一致；
+    /// - 寄存器状态按边取**交集**（数据流不动点）：块入口/函数入口不继承寄存器；
+    /// - 调用指令破坏全部通用寄存器（callee 可自由写 R0..R15）；调用方必须用
+    ///   `Push`/`Pop` 备份恢复，返回值由 R0 带回，因此调用后只有 R0 是已定义寄存器。
     fn traverse(&self) -> VerifyResult {
         let len = self.module.instructions.len();
         if len == 0 {
             return Ok(());
         }
 
-        // 每个 pc 的入边高度必须一致；块入口的寄存器状态为空。
+        // 主程序入口与所有函数入口都从「栈高 0、寄存器全空」开始。
         let mut heights: BTreeMap<usize, isize> = BTreeMap::new();
-        let mut visited: BTreeSet<usize> = BTreeSet::new();
-        let mut worklist: Vec<(usize, isize, BTreeSet<Register>)> = vec![(0, 0, BTreeSet::new())];
+        let mut in_regs: BTreeMap<usize, BTreeSet<Register>> = BTreeMap::new();
+        let mut worklist: Vec<(usize, isize, BTreeSet<Register>)> = self
+            .entries
+            .iter()
+            .map(|&entry| (entry, 0isize, BTreeSet::new()))
+            .collect();
 
         while let Some((pc, height, written)) = worklist.pop() {
             if pc >= len {
@@ -324,13 +333,21 @@ impl<'a> Verifier<'a> {
                     return Err(VerifyError::StackUnderflow { pc, height });
                 }
                 Some(_) => {
-                    // 已经处理过这个 pc。
-                    continue;
+                    // 已访问过的 pc：把新的入边寄存器状态取交；不变则无需重跑。
+                    let existing = in_regs.get_mut(&pc).expect("heights 与 in_regs 同步维护");
+                    let intersection: BTreeSet<Register> =
+                        existing.intersection(&written).cloned().collect();
+                    if intersection == *existing {
+                        continue;
+                    }
+                    *existing = intersection;
                 }
-                None => {}
+                None => {
+                    heights.insert(pc, height);
+                    in_regs.insert(pc, written);
+                }
             }
-            heights.insert(pc, height);
-            visited.insert(pc);
+            let written = in_regs.get(&pc).cloned().unwrap_or_default();
 
             let inst = self.module.instructions[pc];
             let opcode = inst.opcode;
@@ -353,11 +370,13 @@ impl<'a> Verifier<'a> {
                     next_written.insert(reg);
                 }
             }
-            // 调用约定：被调函数把返回值写进 R0。
+            // 调用约定：callee 可以改写任意通用寄存器；调用方必须自行备份/恢复
+            // 活跃寄存器，返回值由 callee 写进 R0。
             if matches!(
                 opcode,
                 Opcode::Call | Opcode::CallEx | Opcode::CallNative | Opcode::CallMethod
             ) {
+                next_written.clear();
                 next_written.insert(RETURN_REGISTER);
             }
 

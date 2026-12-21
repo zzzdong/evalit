@@ -123,7 +123,12 @@ phi 由 `store_jump_args` 每条边写槽并 `invalidate` 旧副本——单趟�
 `Primitive::Null`），顶层 `Ret` 从 R0 取结果，`Halt` 返回 null。R0 是 caller-clobbered：
 调用点 `spill_return_register()` 把活跃值落槽，`in_use_registers()` 排除 R0 以免 `Pop`
 备份时覆盖返回值，result 目标走 `alloc_def()` 避免 Restore 抢先覆写 R0。四类调用序列
-（`gen_call`/`gen_call_ex`/`gen_call_native`/`gen_prop_call`）共享这套约定。
+（`gen_call`/`gen_call_ex`/`gen_call_native`/`gen_method_call`）共享同一约定：**先**装填
+callable/receiver（它若绑定在活跃寄存器上必须进入备份集），再 `Push` 备份
+`in_use_registers()`（不含 R0），按逆序压入实参（每个实参生成后立即 `Push` 并
+`release_operand_register`），`spill_return_register()`，发 `Call*`，`SubC` 清实参，逆序
+`Pop` 恢复备份，最后 `gen_operand_def` 把 R0 写到结果寄存器。`Call*` 会破坏全部通用寄存器；
+native/method 调用可能回调脚本（`pcall`、`map` 等），备份绝不能省略。
 
 预留但**不要实现**：AOT 阶段把寄存器 / 栈槽抽象成 `Location`；异常边引入后 handler 入口复用
 「清空 reg_set + 从栈槽 Restore」。Cranelift 路线只预留 `src/compiler/mir/aot.rs`
@@ -179,10 +184,14 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 `&mut self` 已改为 `&self`，以便用 `Rc` 共享。
 
 **MIR / 字节码验证器**：`mir::verify_mir` 在 MIR 层检查支配性、终结符使用、phi / 调用参数、
-函数 / 常量引用、Effects、flags；`src/compiler/verifier.rs` 的 `verify(&Module)` 做字节码层
-检查（栈模拟、寄存器活跃、跳转目标、函数边界）。两者都在 `compile_inner` 里接上了，CLI 是
-`examples/verify.rs`。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、边实参缺失时明确报错。
-**改动 codegen / SSA 时要保证验证器不报新的错**。
+函数 / 常量引用、Effects（含**下界**：分配必须 `may_gc`、调用必须 `may_throw+may_gc`、`Await`
+必须完整 `SUSPEND` 等，见 `required_effects`）、flags、`LoadArg` 只能在入口块且 index 合法、
+入口块无前驱/无块参数、边实参满足顺序写槽安全（`j >= i` 防并行复制覆盖）；`src/compiler/verifier.rs`
+的 `verify(&Module)` 从**主程序与所有函数入口**做数据流遍历：栈高一致、寄存器活跃按入边取交、
+跳转不跨函数、函数体内部坏指令同样被拦截、`Call*` 视为破坏全部通用寄存器（只重新定义 R0）。
+两者都在 `compile_inner` 里接上了，CLI 是 `examples/verify.rs`；公共入口 `Module::verify()`、
+`Script::from_module`、`VM::try_new` 都会先验证。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、
+边实参缺失时明确报错。**改动 codegen / SSA 时要保证验证器不报新的错**。
 
 ### 异步模型（HostAwaitable + Resolver，无 feature 分叉）
 
@@ -275,6 +284,9 @@ AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注�
 `CompileError` 对外暴露 `kind()`（`CompileErrorKind`：parse / type / semantic / verify / limit）、
 `line()`、`col()`、`span_text()`、`detail()`；`Error` 实现 `Display + std::error::Error`，
 `Script::run_blocking` / `Script::run` 原样透传 `RuntimeError`（不包成 `Internal`）。
+`Module::verify()` 校验字节码（主程序 + 所有函数体、寄存器数据流取交、调用破坏通用寄存器、
+栈高度）；宿主自行构造 `Module` 时用 `Script::from_module` / `VM::try_new`（二者都会先校验），
+低层 `VM::new` 不重复校验。
 
 **编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
 词法括号嵌套深度（`(` `[` `{`，跳过字符串/字符/注释）≤ 128、解析后 AST 深度 ≤ 256。

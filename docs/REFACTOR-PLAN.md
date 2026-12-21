@@ -1,6 +1,6 @@
 # evalit P0/P1 改造计划
 
-> 状态：**P0 完成**（P0-A/B/C/F/H 已完成；P0-D/E/G 的剩余项分别并入 P1-C/P1-H）。P1 待办。逐项记录见 `docs/REFACTOR-LOG.md`。
+> 状态：**P0 完成；P1 进行中**（P1-A 已完成，P1-B~H 待办；P0-D/E/G 的剩余项分别并入 P1-C/P1-H）。逐项记录见 `docs/REFACTOR-LOG.md`。
 >
 > 关联：`AGENTS.md`（架构事实）、`docs/ASYNC-DESIGN.md`（async 目标设计）、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/TODO.md`。
 

@@ -5,9 +5,11 @@
 //! 因为真正的编译器不会产出这些畸形字节码。
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+
 use evalit::{
-    Bytecode, Environment, Module, Opcode, Operand, Primitive, Register, VerifyError, compile,
-    verify,
+    Bytecode, Environment, FunctionId, Module, Opcode, Operand, Primitive, Register, Script, VM,
+    VerifyError, compile, verify,
 };
 
 /// 构造一个只有主程序的模块。
@@ -16,6 +18,21 @@ fn module(instructions: Vec<Bytecode>) -> Module {
         name: None,
         constants: vec![],
         symtab: BTreeMap::new(),
+        instructions,
+        debug_instructions: Default::default(),
+    }
+}
+
+/// 构造带函数入口表的模块。
+fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) -> Module {
+    let mut symtab = BTreeMap::new();
+    for (id, entry) in entries {
+        symtab.insert(FunctionId::new(*id), *entry);
+    }
+    Module {
+        name: None,
+        constants: vec![],
+        symtab,
         instructions,
         debug_instructions: Default::default(),
     }
@@ -190,4 +207,161 @@ fn phi_argument_mismatch_is_rejected() {
     let compiled = compile(script, &Environment::new())
         .expect("the phi arity must be consistent after the SSA fix");
     assert_eq!(verify(&compiled), Ok(()));
+}
+
+/// 函数体内的坏字节码必须被验证器遍历到（旧实现只从 pc=0 遍历主程序）。
+#[test]
+fn bad_instruction_inside_function_body_is_rejected() {
+    // 主程序：加载 R1、调用函数 0、Halt；函数体在 pc=3：直接 Ret，未写 R0。
+    let bad = module_with_functions(
+        vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R1),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::single(Opcode::Call, Operand::Immd(0)),
+            Bytecode::empty(Opcode::Halt),
+            Bytecode::empty(Opcode::Ret),
+        ],
+        &[(0, 3)],
+    );
+    match verify(&bad).unwrap_err() {
+        VerifyError::UninitializedRegister { pc, register } => {
+            assert_eq!(pc, 3, "error must point into the function body");
+            assert_eq!(register, Register::R0);
+        }
+        other => panic!("expected UninitializedRegister in function body, got {other:?}"),
+    }
+
+    // 函数体内的栈下溢同样要被拦下。
+    let bad = module_with_functions(
+        vec![
+            Bytecode::empty(Opcode::Halt),
+            Bytecode::single(Opcode::Pop, reg(Register::R0)),
+            Bytecode::empty(Opcode::Ret),
+        ],
+        &[(0, 1)],
+    );
+    assert!(
+        matches!(
+            verify(&bad).unwrap_err(),
+            VerifyError::StackUnderflow { pc: 1, .. }
+        ),
+        "expected StackUnderflow in function body"
+    );
+}
+
+/// 调用指令破坏 caller-saved 通用寄存器：调用后未恢复就读 R1 必须被拦下。
+#[test]
+fn call_clobbers_caller_saved_registers() {
+    let callee = || {
+        vec![
+            Bytecode::double(
+                Opcode::Mov,
+                reg(Register::R0),
+                Operand::Primitive(Primitive::Null),
+            ),
+            Bytecode::empty(Opcode::Ret),
+        ]
+    };
+
+    // 坏序列：写 R1 -> Call -> 直接读 R1（没有备份/恢复）。
+    let mut instructions = vec![
+        Bytecode::double(
+            Opcode::Mov,
+            reg(Register::R1),
+            Operand::Primitive(Primitive::Null),
+        ),
+        Bytecode::single(Opcode::Call, Operand::Immd(0)),
+        Bytecode::double(Opcode::Mov, reg(Register::R2), reg(Register::R1)),
+        Bytecode::empty(Opcode::Halt),
+    ];
+    let callee_entry = instructions.len();
+    instructions.extend(callee());
+    let bad = module_with_functions(instructions, &[(0, callee_entry)]);
+    match verify(&bad).unwrap_err() {
+        VerifyError::UninitializedRegister { pc, register } => {
+            assert_eq!(pc, 2);
+            assert_eq!(register, Register::R1);
+        }
+        other => panic!("expected R1 to be clobbered by Call, got {other:?}"),
+    }
+
+    // 正确序列：调用前 Push R1，调用后 Pop R1，再读 R1。
+    let mut instructions = vec![
+        Bytecode::double(
+            Opcode::Mov,
+            reg(Register::R1),
+            Operand::Primitive(Primitive::Null),
+        ),
+        Bytecode::single(Opcode::Push, reg(Register::R1)),
+        Bytecode::single(Opcode::Call, Operand::Immd(0)),
+        Bytecode::single(Opcode::Pop, reg(Register::R1)),
+        Bytecode::double(Opcode::Mov, reg(Register::R2), reg(Register::R1)),
+        Bytecode::empty(Opcode::Halt),
+    ];
+    let callee_entry = instructions.len();
+    instructions.extend(callee());
+    let good = module_with_functions(instructions, &[(0, callee_entry)]);
+    assert_eq!(
+        verify(&good),
+        Ok(()),
+        "save/restore around Call must verify"
+    );
+}
+
+/// 跳转目标（块入口）不继承寄存器状态；在块入口直接读前一块写过的寄存器要被拦下。
+#[test]
+fn block_entry_does_not_inherit_registers() {
+    let bad = module(vec![
+        Bytecode::double(
+            Opcode::Mov,
+            reg(Register::R1),
+            Operand::Primitive(Primitive::Null),
+        ),
+        // 两条分支都跳到 pc=3（相对偏移 +2），让 pc=3 成为块入口。
+        Bytecode::triple(
+            Opcode::BrIf,
+            reg(Register::R1),
+            Operand::Immd(2),
+            Operand::Immd(2),
+        ),
+        Bytecode::empty(Opcode::Halt),
+        Bytecode::double(Opcode::Mov, reg(Register::R2), reg(Register::R1)),
+        Bytecode::empty(Opcode::Halt),
+    ]);
+    match verify(&bad).unwrap_err() {
+        VerifyError::UninitializedRegister { pc, register } => {
+            assert_eq!(pc, 3);
+            assert_eq!(register, Register::R1);
+        }
+        other => panic!("expected UninitializedRegister at block entry, got {other:?}"),
+    }
+}
+
+/// `Module::verify` / `Script::from_module` / `VM::try_new` 等公共入口都要校验坏函数体。
+#[test]
+fn public_module_entrypoints_verify_function_bodies() {
+    let bad = Arc::new(module_with_functions(
+        vec![
+            Bytecode::single(Opcode::Call, Operand::Immd(0)),
+            Bytecode::empty(Opcode::Halt),
+            Bytecode::empty(Opcode::Ret), // 未写 R0
+        ],
+        &[(0, 2)],
+    ));
+
+    assert!(matches!(
+        bad.verify().unwrap_err(),
+        VerifyError::UninitializedRegister { pc: 2, .. }
+    ));
+    assert!(matches!(
+        Script::from_module(bad.clone(), Environment::new()).unwrap_err(),
+        VerifyError::UninitializedRegister { pc: 2, .. }
+    ));
+    assert!(matches!(
+        VM::try_new(bad, Environment::new()).unwrap_err(),
+        VerifyError::UninitializedRegister { pc: 2, .. }
+    ));
 }
