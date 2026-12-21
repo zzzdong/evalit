@@ -1938,10 +1938,13 @@ fn call_reduce(
         start_idx = 1;
     }
 
-    // 将 receiver 钉为 GC 根
+    // 将 receiver 钉为 GC 根；累加器也可能来自回调返回的对象，
+    // 在下一次回调触发 GC 前必须一直钉住。
     let _receiver_root = vm.root(&receiver);
+    let mut acc_root = vm.root(&acc);
     for (i, elem) in elements.iter().enumerate().skip(start_idx) {
         acc = vm.call_value(predicate.clone(), &[acc, elem.clone(), Value::Int(i as i64)])?;
+        acc_root = vm.root(&acc);
     }
     Ok(acc)
 }
@@ -2154,7 +2157,7 @@ fn call_is_nan(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module)
 
 fn call_is_safe_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
     match receiver {
-        Value::Int(i) => Ok(Value::Bool(i >= i64::MIN && i <= i64::MAX)),
+        Value::Int(_) => Ok(Value::Bool(true)),
         Value::Float(f) => Ok(Value::Bool(f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)),
         _ => Ok(Value::Bool(false)),
     }
