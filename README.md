@@ -233,10 +233,17 @@ fn fib(n) {
 }
 ```
 
-<!-- doc-numbers -->
-**100.00%**（passed / 执行 539；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
-<!-- /doc-numbers -->
+## 开发与验证
+
+- **MSRV**：Rust 1.88（edition 2024 基线 1.85 + 代码库使用的 let-chains；`Cargo.toml` 的
+  `rust-version` 固定，CI 的 `msrv` 作业在 1.88 上验证）。
+- **测试**：`cargo test --all-targets --no-fail-fast` 全量回归；组件划分、护栏与扩展验证
+  （Miri / ASan / cargo-fuzz）见 [docs/TESTING.md](docs/TESTING.md)。
+- **基准**：`cargo bench --bench vm_benchmark` 按 `compile` / `startup` / `steady` / `gc` /
+  `host` 分组；`cargo bench --bench vm_benchmark -- --test` 只做断言冒烟。
+- **架构与不变量**：见 [AGENTS.md](AGENTS.md)；异步模型见 [docs/ASYNC-DESIGN.md](docs/ASYNC-DESIGN.md)，
+  GC 契约见 [docs/GC-DESIGN.md](docs/GC-DESIGN.md)。
 
 <!-- doc-numbers -->
-**100.00%**（passed / 执行 539；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
+**100.00%**（passed / 执行 546；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
 <!-- /doc-numbers -->

@@ -64,6 +64,7 @@
 | `operators.rs` | 算术 / 一元 / 比较 / 逻辑 / 赋值 / 区间 / 切片 |
 | `structs.rs` | 声明、字段访问、嵌套结构体、结构体数组 |
 | `type_system.rs` | 类型标注、类型检查、any/null 行为、严格性规则 |
+| `consistency.rs` | P1-G 一致性：复合赋值单次求值/写回、数组切片、类型检查盲区、整数溢出/浮点/Char 比较 |
 | `match_and_enums.rs` | match 模式、枚举变体、嵌套构造器 |
 | `native.rs` | 标准库全局函数与内建方法（`json_parse` / `json_stringify` 等） |
 | `embedded.rs` | 嵌入场景下的脚本行为 |
@@ -82,6 +83,12 @@
 | `host_interop.rs` | 宿主对象：字段双向同步与方法调用 |
 | `serde_interop.rs` | serde 数据桥接（默认开启的 `serde` feature） |
 | `gateway_flow.rs` | HTTP 网关示例的端到端流程 |
+| `gc_roots.rs` | 每条指令边界强制 GC 的 rooting 回归（回调清空接收者、宿主边界等） |
+| `gc_observability.rs` | GC 统计/阈值、命名根、死亡局部槽不保活、跨线程 drop 根 |
+| `host_driven.rs` | 宿主驱动 `Session`：跨 poll、`call_function`、全局读写、tokio/手动 Resolver、取消 trace |
+| `call_frames.rs` | P1-E：回调/`pcall` 走 VM 帧+续体；小栈深回调、错误 trace、续体 GC roots、护栏覆盖回调 |
+| `sandbox.rs` | 资源沙箱：内存计费、全局护栏、惰性 range、内建白名单、`Limits` |
+| `owned_value.rs` | `OwnedValue` 跨 VM/host 边界所有权与快照 |
 | `stack_usage.rs` | 128KB 栈预算（tokio 2MB 工作线程） |
 
 这些用例直接操作 `compile` / `Module` / `VM` / `Environment` 等公开出口，
@@ -98,6 +105,7 @@
 | `reference.rs` | 与宿主独立实现的参考结果对照（闭式解、迭代斐波那契、双重求和等） |
 | `semantics.rs` | 错误分层，以及历史缺陷的语义回归钉子（短路求值、`continue`、闭包、多参数调用……） |
 | `verifier.rs` | 字节码验证器拦截坏字节码（栈不平衡、跳转越界、phi 参数错位等） |
+| `robustness.rs` | 确定性 fuzz-lite：固定种子随机 token 流与变异源码不得 panic（走步数预算） |
 
 > `determinism` 不是可有可无的：SSA 阶段一旦把有序容器换回 `HashSet`，
 > 迭代顺序就会让同一份源码跨进程生成不同字节码，golden 快照会假失败。
@@ -163,8 +171,20 @@ cargo test --all-targets --no-fail-fast   # 本地全量回归
 
 ### 性能剖析
 
+`cargo bench --bench vm_benchmark` 按成本域分成 5 组，避免把编译成本混进执行成本：
+
+| 组 | 测什么 |
+|---|---|
+| `compile` | 只编译（`compile(script, &env)`），不含执行 |
+| `startup` | 预编译 `Module` 后新建 VM 并跑最小脚本 |
+| `steady` | 预编译并复用 `Module`/`Environment`，只测 VM 持续执行（循环/函数/数组/回调） |
+| `gc` | 分配密集负载：默认阈值、低阈值强制回收、显式 `gc_collect` |
+| `host` | 宿主 native 函数与宿主对象方法调用的跨边界开销 |
+
+只校验基准能编译/通过断言、不跑完整采样：
+
 ```bash
-cargo bench --bench vm_benchmark
+cargo bench --bench vm_benchmark -- --test
 ```
 
 ### 字节码快照
@@ -176,6 +196,27 @@ cargo test --test regression bytecode_golden
 # 重新生成快照（改动编译产物后显式执行，并把新快照一起提交）
 EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden
 ```
+
+## 扩展验证（可选，非合并门槛）
+
+确定性回归（`robustness.rs` + GC stress + `call_frames` + `stack_usage`）已在 CI 中强制；下面是更重的
+可选检查与配置说明：
+
+- **MSRV**：`rust-version = "1.88"`（edition 2024 基线 1.85 + let-chains 1.88）。CI 的 `msrv` 作业用
+  1.88 跑 `cargo build`、`cargo test --lib`、`cargo test --test smoke`。
+- **Miri**（UB/指针/借用，需 nightly + `rustup component add miri`）：
+  `cargo +nightly miri test --lib`。CI 的 `nightly-advisory` 作业以 `continue-on-error` 运行，作
+  advisory 而非合并门槛。
+- **ASan**（GC stress 下的内存错误，需 nightly + `rust-src`）：
+  `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --test system gc_roots`。
+  同样在 `nightly-advisory` 作业中 advisory 运行。
+- **cargo-fuzz**（覆盖驱动 fuzz，需 nightly + `cargo install cargo-fuzz`）：
+  `cargo +nightly fuzz run compile_and_run`（目标见 `fuzz/fuzz_targets/compile_and_run.rs`：随机字节
+  转源码编译，能编译的脚本带步数预算运行，不得 panic）。无 cargo-fuzz 环境时，
+  `tests/correctness/robustness.rs` 的固定种子 fuzz-lite 回归作为 CI 门槛。
+- 说明：当前开发环境未预装 Miri/cargo-fuzz，Miri/ASan 作业以 advisory 形式加入 CI；本地验证以
+  全量测试 + GC stress + `--test` 基准为准。`cargo bench --bench vm_benchmark -- --test` 已验证
+  5 组基准均可编译并通过精确断言。
 
 ## 推荐的工作顺序
 
@@ -206,8 +247,8 @@ EVALIT_ARTIFACT=1 ./tools/run-tests.sh
 ```
 
 脚本在发现回退（基线通过 → 当前失败/跳过）时返回非零退出码；新增用例
-（基线中不存在）不视为回退。`docs/test-baseline.jsonl` 是 2026-12-15 的
-快照，会随用例扩充逐步刷新。
+（基线中不存在）不视为回退。`docs/test-baseline.jsonl` 会随用例扩充刷新（当前为
+2026-12-21 P1-H 收尾快照）。
 
 ## 共享支撑代码
 

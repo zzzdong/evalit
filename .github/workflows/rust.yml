@@ -8,9 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # 护栏由测试里的显式 `Limits` / `with_*` 配置；VM 不再读取环境变量。
-  # 让 cargo test 输出逐用例结果，便于 tools/run-tests.sh 解析。
-  # （cargo 默认就是这个格式，这里显式声明避免未来版本变更）
 
 jobs:
   build:
@@ -58,6 +55,43 @@ jobs:
       run: cargo test --release --test system gc_roots
 
     # 异步入口要能在 tokio 工作线程（2MB 栈）上跑：
-    # 脚本引擎的栈占用不能超过这个预算。
+    # 脚本引擎的栈占用不能超过这个预算；回调递归走续体循环，小栈深回调见 call_frames。
     - name: Tokio worker stack budget
       run: cargo test --test system stack_usage
+
+  # MSRV = Rust 1.88（edition 2024 + let-chains，见 Cargo.toml `rust-version`）。
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: dtolnay/rust-toolchain@1.88.0
+
+    - name: MSRV build
+      run: cargo build
+
+    - name: MSRV lib + smoke tests
+      run: |
+        cargo test --lib
+        cargo test --test smoke
+
+  # 可选/告警性健全性检查：Miri 覆盖 unsafe/GC 指针/借用；ASan 覆盖 GC stress。
+  # 这些工具在本地环境未预装，标记 continue-on-error 作 advisory（不作为合并门槛）；
+  # 确定性、无外部依赖的替代回归见 tests/correctness/robustness.rs 与 GC stress 作业。
+  nightly-advisory:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: miri, rust-src
+
+    - name: Miri (lib tests, advisory)
+      run: cargo miri test --lib
+
+    - name: ASan GC stress (advisory)
+      run: RUSTFLAGS="-Zsanitizer=address" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test system gc_roots

@@ -28,7 +28,7 @@
 | `./tools/run-tests.sh`（或 `tools/run-tests.ps1`） | 按「先快后慢」跑全部组件，任一失败立即停下；`--list` 只列组件。 |
 | `cargo fmt` / `cargo fmt -- --check` | 格式化 / 校验格式。 |
 | `cargo clippy --all-targets -- -D warnings` | 静态检查（含 examples/benches），CI 步骤之一。 |
-| `cargo bench --bench vm_benchmark` | criterion 基准（`harness = false`，criterion 0.8）。 |
+| `cargo bench --bench vm_benchmark` | criterion 基准（`harness = false`，criterion 0.8）；按 `compile` / `startup` / `steady` / `gc` / `host` 分组，`-- --test` 只做断言冒烟。 |
 | `cargo run --example verify -- <脚本> [--dump]` | 字节码验证 CLI：编译并静态验证，失败时退出码非零。 |
 
 护栏通过显式 [`Limits`] 配置（`VM::with_limits` / `Script::with_limits` 或
@@ -48,8 +48,9 @@
 
 ### 入口与编译产物
 
-`evalit` 是自有脚本语法的 toy 解释器（edition 2024，默认开启 `serde` feature，可用
-`--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
+`evalit` 是自有脚本语法的 toy 解释器（edition 2024，MSRV 1.88——edition 2024 基线 1.85 +
+代码库使用的 let-chains 1.88；`Cargo.toml` 的 `rust-version` 固定，CI `msrv` 作业验证；默认开启
+`serde` feature，可用 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
 `Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、
 `VM`/`Session`/`Environment`/`Value`/`OwnedValue`/`Object`/`Null`/`HostObject`、
 `ToValue`/`FromValue`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成
@@ -134,8 +135,9 @@ native/method 调用可能回调脚本（`pcall`、`map` 等），备份绝不�
 `CallEx` 的 `operands[1]` 编码实参个数；脚本函数对象携带 `param_count`（`Module.param_counts`
 供静态函数值/符号调用使用），间接调用与 `call_value` 缺参/多参统一返回
 `InvalidArgumentCount`；`CallEx` 也支持原生函数值（此前只接受脚本函数）。内建高阶方法经
-`VM::call_callback` 按脚本回调声明的参数个数截断多余实参（`|x|` 不接收索引、`|x,i|` 接收），
-缺参仍报错；`pcall`/宿主显式调用不走适配。
+`VM::callback_args` 按脚本回调声明的参数个数截断多余实参（`|x|` 不接收索引、`|x,i|` 接收），
+缺参仍报错；`pcall`/宿主显式调用不走适配。回调的调用/恢复现在由 `resume_continuation` 驱动
+（见异步章节「调用帧/续体」），不再有 `call_callback`。
 
 预留但**不要实现**：AOT 阶段把寄存器 / 栈槽抽象成 `Location`；异常边引入后 handler 入口复用
 「清空 reg_set + 从栈槽 Restore」。Cranelift 路线只预留 `src/compiler/mir/aot.rs`
@@ -159,7 +161,7 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 `Mov result, R0`。
 
 `VM::run` 循环开头包含 **GC 安全点** 与 **三档护栏** 检查（step/timeout/memory，间隔
-`GUARD_CHECK_INTERVAL=1024`）。主循环与 `run_sync_until_depth`（`pcall` / native 回调重入）
+`GUARD_CHECK_INTERVAL=1024`）。主循环与 `run_sync_until_depth`（宿主 `call_value` 同步重入）
 共享同一份全局 `guard_steps` 与检查阈值，重入不能重置步数/超时预算；内存护栏统计从 VM 根
 可达对象的真实字节（`Slot` + `Object::payload_bytes()`：容器容量、键、字符串、`Enumerator`
 快照、闭包捕获等），而不是只数对象个数。`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
@@ -170,8 +172,8 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 - 分配显式接收 `&mut Heap`（`vm.heap.alloc()` 或 `vm.new_xxx()`）
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
 - `Trace` 精确根协议：`VMRoots` 枚举 `data_stack[0..rsp]` / `registers` / 全局对象 /
-  函数缓存 / env 物化值 / `Root` 守卫；VM 只有单一 `State`，没有任务表或挂起帧
-  （`HostAwaitable` 不是 GC 对象，不参与 Trace）
+  函数缓存 / env 物化值 / `Root` 守卫 / `continuations` 续体值；VM 只有单一 `State` + 一个
+  续体栈（`Continuation::Pcall`/`Array`），没有任务表（`HostAwaitable` 不是 GC 对象，不参与 Trace）
 - 迭代器快照（`for x in arr { arr.clear(); ... }`）由 `Enumerator` 自身 Trace；数组高阶
   回调的快照元素、谓词、累加器与中间结果保存在 `VM.continuations` 续体里，由 `VMRoots`/
   `heap_live_bytes` 作为 GC 根追踪直到操作完成（`Frame.callback` 标记回调帧）
@@ -375,9 +377,9 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 | 组件 | target | 目录 | 职责 |
 |---|---|---|---|
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在，秒级 |
-| 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 |
-| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `call_frames` / `sandbox` / `stack_usage` |
-| 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier` |
+| 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 / 一致性（`consistency`） |
+| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `call_frames` / `sandbox` / `owned_value` / `stack_usage` |
+| 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier`、`robustness`（确定性 fuzz-lite） |
 | 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |
 
@@ -399,6 +401,10 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
   `cargo clippy --all-targets -- -D warnings`、分层 `cargo test --test <组件>`、`cargo test --lib`、
   `cargo test --features serde --all-targets`、`cargo test --no-default-features`、
   `tests/system/gc_roots.rs` 的 debug + release GC stress、基线比较、golden 与栈预算检查；
-  没有 bench 步骤（benchmark 手动运行）。
+  `msrv` 作业在 Rust 1.88 上跑 build/lib/smoke；`nightly-advisory` 作业以 `continue-on-error`
+  跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛）；fuzz 目标见
+  `fuzz/fuzz_targets/compile_and_run.rs`（cargo-fuzz，需 nightly），无外部依赖的确定性 fuzz-lite
+  回归是 `tests/correctness/robustness.rs`；没有 bench 步骤（benchmark 手动运行，见
+  `docs/TESTING.md` 的 5 组基准）。
 - `Cargo.lock` 已纳入版本控制，依赖变更需一并提交。
 - 用户偏好「修复好一处，提交一次代码」；提交无需 push。

@@ -18,14 +18,18 @@
 | 工程配置 | 2026-12-21 | `serde` 默认开启、`Cargo.lock` 纳入版本控制、`criterion 0.8` |
 | P0-A/B 值所有权 + async 重构 | 2026-12-21 | `OwnedValue` host 边界、`Thrown(OwnedValue)`、HostAwaitable + Resolver、单状态 `poll_run`、删除 Promise/TaskTable/`spawn` |
 | P0-D/E/G 部分修复 | 2026-12-21 | 编译/运行 panic 加固、编译输入上限、`Script` 错误透传、`CompileError` 访问器、回调重入深度上限 |
+| P0 + P1 收尾（P1-A~G） | 2026-12-21 | GC 精确活跃槽 + 观测/阈值、源码位置与调用栈、`Session`、寄存器调用约定修复、复合赋值/切片/类型检查一致性、`pcall`/数组回调改为 VM 帧+续体 |
+| P1-H 工程收尾 | 2026-12-21 | MSRV 1.88 + CI `msrv`/`nightly-advisory`（Miri/ASan）、cargo-fuzz 目标、确定性 fuzz-lite、基准拆 `compile/startup/steady/gc/host`、文档与基线刷新 |
 
 ## 开放项
 
 ### 当前主线
 
-- [ ] 按 `docs/REFACTOR-PLAN.md` 继续执行剩余 P0/P1：Wave 3（P0-C GC root、P0-F 资源沙箱）、
-      P0-H 回归/CI gate，以及 P1-A~P1-H。P0-A/B 已完成（见 `docs/REFACTOR-LOG.md`），
-      async 现行契约见 `docs/ASYNC-DESIGN.md`。
+- [x] `docs/REFACTOR-PLAN.md` 的 P0/P1 已全部收尾（P0 全量、P1-A~P1-H）；逐项记录与偏差见
+      `docs/REFACTOR-LOG.md`，async 现行契约见 `docs/ASYNC-DESIGN.md`。
+- [ ] 后续可选方向（未开工，需用户裁决）：可 poll 的 host→script 异步调用（`Session` 目前
+      `call_function` 同步）、回调内真正可挂起（内建回调目前同步完成，pending await 报
+      `CannotSuspend`）、`try/catch/finally`、AOT/Cranelift。
 
 ### 暂不开工（用户已裁决）
 
@@ -52,8 +56,11 @@
 - [x] 单测 / 集成测护栏改为显式 `Limits` / `with_*` 配置（`VM::new` 不再读取
       `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
       `tests/system/gc_roots.rs`。
-- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-21 生成，505 条用例（全部通过）；
+- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-21 P1-H 收尾生成（全部通过，条数以文件为准）；
       比较器把「基线通过但当前被删除」的测试视为回退。
+- [x] MSRV 固定 1.88（`Cargo.toml` `rust-version` + CI `msrv` 作业）；Miri/ASan 以 CI advisory
+      作业 + `docs/TESTING.md` 命令说明；fuzz 目标在 `fuzz/`，确定性 fuzz-lite 回归在
+      `tests/correctness/robustness.rs`。
 
 ## 约定
 

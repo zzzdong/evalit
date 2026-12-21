@@ -1,0 +1,21 @@
+[package]
+name = "evalit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.evalit]
+path = ".."
+
+[[bin]]
+name = "compile_and_run"
+path = "fuzz_targets/compile_and_run.rs"
+test = false
+doc = false
+bench = false

@@ -2,6 +2,9 @@
 name = "evalit"
 version = "0.2.0-beta.0"
 edition = "2024"
+# let-chains（`if let ... && let ...`）在 Rust 1.88 稳定；代码库广泛使用该语法。
+# edition 2024 的基线是 1.85，因此 MSRV 取 1.88，CI 的 msrv 作业固定用 1.88 验证。
+rust-version = "1.88"
 authors = ["zzzdong <kuwater@163.com>"]
 license = "MIT"
 readme = "README.md"
