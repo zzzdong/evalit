@@ -403,7 +403,7 @@ mod stdlib {
     #[test]
     fn global_sqrt() {
         assert!((eval("return sqrt(16);").as_float().unwrap() - 4.0).abs() < f64::EPSILON);
-        assert!((eval("return sqrt(2);").as_float().unwrap() - 1.41421356).abs() < 1e-4);
+        assert!((eval("return sqrt(2);").as_float().unwrap() - std::f64::consts::SQRT_2).abs() < 1e-4);
     }
 
     #[test]
@@ -481,9 +481,10 @@ mod stdlib {
             eval(r#"return [1, 2, 3].join("-");"#).as_string().unwrap().as_ref(),
             "1-2-3"
         );
-        // concat 返回合并后的新数组（长度检查）
+        // concat 返回合并后的新数组（长度检查）。
+        // 数组是 GC 对象，不能跨 VM 析构边界返回，因此在脚本内完成检查。
         assert_eq!(
-            eval(r#"return [1, 2].concat([3, 4]);"#).as_array().unwrap().len(),
+            eval_int(r#"return [1, 2].concat([3, 4]).len();"#),
             4
         );
     }

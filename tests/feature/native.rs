@@ -260,7 +260,7 @@ fn global_sqrt() {
     let v = eval("return sqrt(16);");
     assert_eq!(v.as_float().unwrap(), 4.0);
     let v = eval("return sqrt(2);");
-    assert!((v.as_float().unwrap() - 1.41421356).abs() < 1e-4);
+    assert!((v.as_float().unwrap() - std::f64::consts::SQRT_2).abs() < 1e-4);
     // 负数报错
     let err = Interpreter::eval("return sqrt(-1);", Environment::new()).unwrap_err();
     assert!(matches!(err, evalit::Error::Runtime(_)));
@@ -416,16 +416,23 @@ fn array_find_and_find_index() {
 
 #[test]
 fn array_filter_and_map() {
+    // 数组是 VM 堆上的 GC 对象，不能跨 VM 析构边界返回后再解引用；
+    // 在脚本内完成长度与类型检查，只让标量值跨边界。
     let script = r#"
         fn even(x) { return x % 2 == 0; }
-        return [1, 2, 3, 4].filter(even);
+        return type_of([1, 2, 3, 4].filter(even));
     "#;
-    assert_eq!(eval(&script).as_array().unwrap().len(), 2);
+    assert_eq!(eval(&script).as_string().unwrap().as_ref(), "array");
+    let script = r#"
+        fn even(x) { return x % 2 == 0; }
+        return [1, 2, 3, 4].filter(even).len();
+    "#;
+    assert_eq!(eval_int(&script), 2);
     let script = r#"
         fn double(x) { return x * 2; }
-        return [1, 2, 3].map(double);
+        return [1, 2, 3].map(double).len();
     "#;
-    assert_eq!(eval(&script).as_array().unwrap().len(), 3);
+    assert_eq!(eval_int(&script), 3);
     let script = r#"
         fn double(x) { return x * 2; }
         return [1, 2, 3].map(double)[1];
