@@ -735,10 +735,18 @@ impl MirCodegen {
         let Operand::Register(register) = operand else {
             return;
         };
-        if let Some(action) = self.reg_alloc.spill_register(register) {
+        if let Some(action) = self.reg_alloc.release_register_after_use(register) {
             self.emit_actions(&[action]);
         }
         self.locked.retain(|locked| *locked != register);
+    }
+
+    /// 调用返回后：若 callable/receiver 绑定在寄存器上且调用后已死亡，丢弃该
+    /// 失效绑定，避免后续 `alloc` 把被 Call* 破坏的寄存器值 spill 到复用槽。
+    fn discard_operand_binding(&mut self, operand: Operand) {
+        if let Operand::Register(register) = operand {
+            self.reg_alloc.discard_dead_binding(register);
+        }
     }
 
     /// 逐个生成实参并立即 Push（按逆序，保证 arg0 位于栈顶）。
@@ -774,7 +782,7 @@ impl MirCodegen {
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
         // 1. Backup used registers（不含 R0）。
-        let in_use_registers = self.reg_alloc.in_use_registers();
+        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
@@ -819,7 +827,7 @@ impl MirCodegen {
         // 先装填 callable：如果它绑定在某个活跃寄存器上，随后会被计入 backup；
         // 若在 backup 之后才装载，调用会破坏该寄存器而 backup 无法恢复它。
         let callable_op = self.gen_operand(callable, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers();
+        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
@@ -844,6 +852,7 @@ impl MirCodegen {
         for reg in in_use_registers.iter().rev().copied() {
             self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
         }
+        self.discard_operand_binding(callable_op);
 
         let result_reg = self.gen_operand_def(result)?;
         self.emit_mov(result_reg, RETURN_REGISTER.into());
@@ -861,7 +870,7 @@ impl MirCodegen {
         // 先装填 callable（绑定到活跃寄存器的值要进入 backup），再备份、压参、
         // 调用、恢复（与 gen_call / gen_call_ex 一致）。
         let callable_op = self.gen_operand(func, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers();
+        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
@@ -886,6 +895,7 @@ impl MirCodegen {
         for reg in in_use_registers.iter().rev().copied() {
             self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
         }
+        self.discard_operand_binding(callable_op);
 
         let result_reg = self.gen_operand_def(result)?;
         self.emit_mov(result_reg, RETURN_REGISTER.into());
@@ -904,7 +914,7 @@ impl MirCodegen {
         // 活跃寄存器必须在调用前备份、调用后恢复。先装填 receiver，确保
         // 它若绑定在活跃寄存器上也会进入 backup（receiver 常跨调用存活，如循环里的数组）。
         let callable_op = self.gen_operand(object, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers();
+        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
         for reg in in_use_registers.iter().copied() {
             self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
         }
@@ -939,6 +949,7 @@ impl MirCodegen {
         for reg in in_use_registers.iter().rev().copied() {
             self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
         }
+        self.discard_operand_binding(callable_op);
 
         let result_reg = self.gen_operand_def(result)?;
         self.emit_mov(result_reg, RETURN_REGISTER.into());
