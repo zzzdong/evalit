@@ -171,8 +171,8 @@ fn wrong_receiver_type_is_a_runtime_error() {
     let err = Interpreter::eval("let a = 1; return a.push(2);", Environment::new()).unwrap_err();
     assert!(
         matches!(
-            err,
-            evalit::Error::Runtime(RuntimeError::MissingMethod { .. })
+            &err,
+            evalit::Error::Runtime(err) if matches!(err.inner(), RuntimeError::MissingMethod { .. })
         ),
         "unexpected error: {err:?}"
     );
@@ -184,8 +184,8 @@ fn wrong_argument_count_is_a_runtime_error() {
     let err = Interpreter::eval("let a = [1]; return a.push();", Environment::new()).unwrap_err();
     assert!(
         matches!(
-            err,
-            evalit::Error::Runtime(RuntimeError::InvalidArgumentCount { .. })
+            &err,
+            evalit::Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidArgumentCount { .. })
         ),
         "unexpected error: {err:?}"
     );

@@ -595,6 +595,9 @@ mod tests {
             param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: Default::default(),
+            source: None,
+            line_starts: Vec::new(),
+            span_map: BTreeMap::new(),
         }
     }
 
@@ -611,6 +614,9 @@ mod tests {
             param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: Default::default(),
+            source: None,
+            line_starts: Vec::new(),
+            span_map: BTreeMap::new(),
         }
     }
 

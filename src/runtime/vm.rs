@@ -23,7 +23,8 @@ use std::{
 };
 
 use super::{
-    Enumerator, EnvVariable, Environment, Object, OwnedValue, Range, RuntimeError, Value,
+    Enumerator, EnvVariable, Environment, Object, OwnedValue, Range, RuntimeError, RuntimeFrame,
+    RuntimeTrace, Value,
     gc::{Gc, Heap, Trace},
     object::{ArrayObject, EnumObject, MapObject, StructObject, TableObject, TupleObject},
 };
@@ -242,11 +243,16 @@ impl VM {
         let mut cx = std::task::Context::from_waker(waker);
         match self.poll_run_value(&mut cx, PollBudget::steps(usize::MAX)) {
             Poll::Ready(result) => result,
-            Poll::Pending => Err(RuntimeError::CannotSuspend {
-                message:
-                    "script is waiting on a pending host awaitable; use run_async() or poll_run()"
-                        .into(),
-            }),
+            Poll::Pending => {
+                let pc = self.state.pc;
+                Err(self.attach_trace(
+                    RuntimeError::CannotSuspend {
+                        message: "script is waiting on a pending host awaitable; use run_async() or poll_run()"
+                            .into(),
+                    },
+                    pc,
+                ))
+            }
         }
     }
 
@@ -331,11 +337,13 @@ impl VM {
             }
 
             if let Err(err) = self.tick_guard() {
+                let pc = self.state.pc;
                 self.completed = true;
-                return Poll::Ready(Err(err));
+                return Poll::Ready(Err(self.attach_trace(err, pc)));
             }
 
-            let Some(inst) = self.program.instructions.get(self.state.pc).cloned() else {
+            let inst_pc = self.state.pc;
+            let Some(inst) = self.program.instructions.get(inst_pc).cloned() else {
                 self.completed = true;
                 return Poll::Ready(Ok(None));
             };
@@ -352,7 +360,7 @@ impl VM {
                         Ok(ret) => ret,
                         Err(err) => {
                             self.completed = true;
-                            return Poll::Ready(Err(err));
+                            return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
                         }
                     };
                     let closed = self.state.close_frame();
@@ -366,7 +374,7 @@ impl VM {
                         Ok(awaited) => awaited,
                         Err(err) => {
                             self.completed = true;
-                            return Poll::Ready(Err(err));
+                            return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
                         }
                     };
                     match awaited {
@@ -376,34 +384,39 @@ impl VM {
                                     Ok(value) => {
                                         if let Err(err) = self.set_value(operands[0], value) {
                                             self.completed = true;
-                                            return Poll::Ready(Err(err));
+                                            return Poll::Ready(Err(
+                                                self.attach_trace(err, inst_pc)
+                                            ));
                                         }
                                         self.state.jump_offset(1);
                                     }
                                     Err(err) => {
                                         self.completed = true;
-                                        return Poll::Ready(Err(err));
+                                        return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
                                     }
                                 },
                                 Poll::Ready(Err(err)) => {
                                     self.completed = true;
-                                    return Poll::Ready(Err(err));
+                                    return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
                                 }
                                 Poll::Pending => return Poll::Pending,
                             }
                         }
                         other => {
                             self.completed = true;
-                            return Poll::Ready(Err(RuntimeError::InvalidAwaitable {
-                                got: other.type_name().to_string(),
-                            }));
+                            return Poll::Ready(Err(self.attach_trace(
+                                RuntimeError::InvalidAwaitable {
+                                    got: other.type_name().to_string(),
+                                },
+                                inst_pc,
+                            )));
                         }
                     }
                 }
                 _ => {
                     if let Err(err) = self.exec_instruction(&inst) {
                         self.completed = true;
-                        return Poll::Ready(Err(err));
+                        return Poll::Ready(Err(self.attach_trace(err, inst_pc)));
                     }
                 }
             }
@@ -565,47 +578,95 @@ impl VM {
             if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect();
             }
+            let inst_pc = self.state.pc;
             // 与主循环共享同一份 guard_steps / 阈值：pcall / 回调重入里的指令
             // 同样计入全局步数、超时与内存预算，不能靠重入绕过护栏。
-            self.tick_guard()?;
+            self.tick_guard()
+                .map_err(|err| self.attach_trace(err, inst_pc))?;
 
             let inst = self
                 .program
                 .instructions
-                .get(self.state.pc)
+                .get(inst_pc)
                 .cloned()
-                .ok_or_else(|| RuntimeError::internal("pc out of bounds during nested call"))?;
+                .ok_or_else(|| {
+                    self.attach_trace(
+                        RuntimeError::internal("pc out of bounds during nested call"),
+                        inst_pc,
+                    )
+                })?;
 
             match inst.opcode {
                 Opcode::Ret => {
-                    let ret = self.get_value(Operand::Register(RETURN_REGISTER))?;
+                    let ret = self
+                        .get_value(Operand::Register(RETURN_REGISTER))
+                        .map_err(|err| self.attach_trace(err, inst_pc))?;
                     let closed = self.state.close_frame();
                     if !closed || self.state.frames.len() <= base_depth {
                         return Ok(ret);
                     }
                 }
                 Opcode::Halt => {
-                    return Err(RuntimeError::internal("script halted during nested call"));
+                    return Err(self.attach_trace(
+                        RuntimeError::internal("script halted during nested call"),
+                        inst_pc,
+                    ));
                 }
                 Opcode::Await => {
-                    let awaited = self.get_value(inst.operands[1])?;
+                    let awaited = self
+                        .get_value(inst.operands[1])
+                        .map_err(|err| self.attach_trace(err, inst_pc))?;
                     let owned = match awaited {
-                        Value::HostAwaitable(awaitable) => awaitable.poll_blocking(
-                            "cannot await a pending host awaitable inside a native callback;                              return to the host executor and await outside the callback",
-                        )?,
+                        Value::HostAwaitable(awaitable) => awaitable
+                            .poll_blocking(
+                                "cannot await a pending host awaitable inside a native callback; return to the host executor and await outside the callback",
+                            )
+                            .map_err(|err| self.attach_trace(err, inst_pc))?,
                         other => {
-                            return Err(RuntimeError::InvalidAwaitable {
-                                got: other.type_name().to_string(),
-                            });
+                            return Err(self.attach_trace(
+                                RuntimeError::InvalidAwaitable {
+                                    got: other.type_name().to_string(),
+                                },
+                                inst_pc,
+                            ));
                         }
                     };
-                    let value = owned.to_value(self)?;
-                    self.set_value(inst.operands[0], value)?;
+                    let value = owned
+                        .to_value(self)
+                        .map_err(|err| self.attach_trace(err, inst_pc))?;
+                    self.set_value(inst.operands[0], value)
+                        .map_err(|err| self.attach_trace(err, inst_pc))?;
                     self.state.jump_offset(1);
                 }
-                _ => self.exec_instruction(&inst)?,
+                _ => self
+                    .exec_instruction(&inst)
+                    .map_err(|err| self.attach_trace(err, inst_pc))?,
             }
         }
+    }
+
+    /// 给错误贴上源码位置与当前调用栈；已经带位置的错误原样返回（只在最内层包装）。
+    fn attach_trace(&self, error: RuntimeError, pc: usize) -> RuntimeError {
+        if error.trace().is_some() {
+            return error;
+        }
+        let mut frames = Vec::new();
+        let mut current_pc = Some(pc);
+        for frame in self.state.frames.iter().rev() {
+            if let Some(frame_pc) = current_pc.take() {
+                frames.push(RuntimeFrame::from_pc(&self.program, frame_pc));
+            }
+            // `return_pc` 是调用指令的下一条；调用点取 `return_pc - 1`。
+            frames.push(RuntimeFrame::from_pc(
+                &self.program,
+                frame.return_pc.saturating_sub(1),
+            ));
+        }
+        if let Some(frame_pc) = current_pc {
+            frames.push(RuntimeFrame::from_pc(&self.program, frame_pc));
+        }
+        let location = frames.first().and_then(|frame| frame.location.clone());
+        error.with_trace(RuntimeTrace { location, frames })
     }
 
     /// 把宿主注入的 owned / deferred 值物化到本 VM 的堆上（幂等）。

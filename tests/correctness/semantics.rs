@@ -28,8 +28,8 @@ fn compile_errors_cover_parse_semantic_and_type_layers() {
 fn runtime_errors_are_typed_not_just_panics() {
     let bad_type = eval::<i64>("return true;", Environment::new()).unwrap_err();
     assert!(matches!(
-        bad_type,
-        Error::Runtime(RuntimeError::InvalidType { .. })
+        &bad_type,
+        Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidType { .. })
     ));
 
     let overflow = Interpreter::eval(
@@ -44,8 +44,8 @@ fn runtime_errors_are_typed_not_just_panics() {
     )
     .unwrap_err();
     assert!(matches!(
-        overflow,
-        Error::Runtime(RuntimeError::StackOverflow)
+        &overflow,
+        Error::Runtime(err) if matches!(err.inner(), RuntimeError::StackOverflow)
     ));
 }
 

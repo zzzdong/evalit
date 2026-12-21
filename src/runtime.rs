@@ -12,7 +12,7 @@ mod serde_bridge;
 mod value;
 pub mod vm;
 
-use crate::bytecode::{Operand, OperateKind, Register};
+use crate::bytecode::{FunctionId, Module, Operand, OperateKind, Register, SourceLocation};
 
 pub use awaitable::{AsyncHostCallable, AsyncHostFunction, HostAwaitable, HostContext, Resolver};
 pub use convert::{FromValue, ToValue};
@@ -28,6 +28,46 @@ pub use vm::PollBudget;
 pub use vm::VM;
 pub use vm::gc;
 pub use vm::native::NativeFunctionObject;
+
+/// 运行时调用栈的一帧（最内层在前）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeFrame {
+    /// 所在函数；`None` 表示主程序。
+    pub function: Option<FunctionId>,
+    /// 函数内当前/调用点指令的 pc。
+    pub pc: usize,
+    /// 对应的源码位置（无源码表时为 `None`）。
+    pub location: Option<SourceLocation>,
+}
+
+impl RuntimeFrame {
+    /// 从模块的源码映射与函数表构造一帧。
+    pub fn from_pc(program: &Module, pc: usize) -> Self {
+        let location = program.location(pc);
+        let function = program.function_at_pc(pc);
+        Self {
+            function,
+            pc,
+            location,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self.function {
+            Some(id) => id.to_string(),
+            None => "main".to_string(),
+        }
+    }
+}
+
+/// 运行时错误位置与调用栈（最内层帧在前，`frames[0]` 是出错点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeTrace {
+    /// 出错指令的位置。
+    pub location: Option<SourceLocation>,
+    /// 完整调用栈；至少包含出错帧。
+    pub frames: Vec<RuntimeFrame>,
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum RuntimeError {
@@ -104,6 +144,12 @@ pub enum RuntimeError {
     /// 在不能挂起的上下文（同步入口 / native 回调）里等待未完成的 awaitable。
     CannotSuspend {
         message: String,
+    },
+    /// 带源码位置与调用栈的运行时错误；VM 在错误冒泡到宿主边界时包装
+    /// （`inner()` 取回原始错误类型，`trace()` 取位置/栈）。
+    Located {
+        error: Box<RuntimeError>,
+        trace: RuntimeTrace,
     },
     /// 脚本主动抛出的错误值（`error(value)` / `assert(false, msg)`）。
     ///
@@ -201,6 +247,43 @@ impl RuntimeError {
     }
 }
 
+impl RuntimeError {
+    /// 位置/调用栈信息；未经过 VM 包装的错误返回 `None`。
+    pub fn trace(&self) -> Option<&RuntimeTrace> {
+        match self {
+            RuntimeError::Located { trace, .. } => Some(trace),
+            _ => None,
+        }
+    }
+
+    /// 去掉位置包装后的原始错误。
+    pub fn inner(&self) -> &RuntimeError {
+        match self {
+            RuntimeError::Located { error, .. } => error.inner(),
+            other => other,
+        }
+    }
+
+    /// 消耗自身并去掉位置包装。
+    pub fn into_inner(self) -> RuntimeError {
+        match self {
+            RuntimeError::Located { error, .. } => error.into_inner(),
+            other => other,
+        }
+    }
+
+    /// VM 边界使用：只在尚未带位置时包一层 `Located`。
+    pub(crate) fn with_trace(self, trace: RuntimeTrace) -> RuntimeError {
+        match self {
+            RuntimeError::Located { .. } => self,
+            error => RuntimeError::Located {
+                error: Box::new(error),
+                trace,
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -268,8 +351,38 @@ impl std::fmt::Display for RuntimeError {
             RuntimeError::AwaitableCancelled => write!(f, "Awaitable was cancelled"),
             RuntimeError::CannotSuspend { message } => write!(f, "Cannot suspend: {message}"),
             RuntimeError::Thrown(value) => write!(f, "Thrown: {value}"),
+            RuntimeError::Located { error, trace } => {
+                write!(f, "{error}")?;
+                if let Some(location) = &trace.location {
+                    write!(f, "\n  at {location}")?;
+                } else if let Some(frame) = trace.frames.first() {
+                    write!(f, "\n  at {} (pc {})", frame.label(), frame.pc)?;
+                }
+                if trace.frames.len() > 1 {
+                    write!(f, "\n  stack:")?;
+                    for (depth, frame) in trace.frames.iter().enumerate() {
+                        write!(f, "\n    #{depth} {}", frame.label())?;
+                        match &frame.location {
+                            Some(location) => write!(
+                                f,
+                                " (line {}, col {}, pc {})",
+                                location.line, location.col, location.pc
+                            )?,
+                            None => write!(f, " (pc {})", frame.pc)?,
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RuntimeError::Located { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}

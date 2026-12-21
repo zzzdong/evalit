@@ -31,6 +31,7 @@ use parser::ParseError;
 use lowering::ASTLower;
 use semantic::{SemanticAnalyzer, SemanticError};
 
+pub use mir::inst::SourceSpan;
 pub use verifier::{VerifyError, verify};
 
 pub fn compile<'i>(
@@ -320,7 +321,8 @@ impl Compiler {
             .map_err(|e| ErrorKind::Verify(format!("MIR optimize: {e}")))?;
 
         let module = mir::codegen::compile_module(&module)
-            .map_err(|e| ErrorKind::Verify(format!("MIR codegen: {e}")))?;
+            .map_err(|e| ErrorKind::Verify(format!("MIR codegen: {e}")))?
+            .with_source(input);
 
         // 字节码验证：在编译产出后对 Module 进行静态检查
         verifier::verify(&module).map_err(|e| ErrorKind::Verify(format!("{e}")))?;

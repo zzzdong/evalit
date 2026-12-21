@@ -277,7 +277,9 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 
 ### 错误边界与未实现特性
 
-`Error` 只有 `Compile(CompileError)` 与 `Runtime(RuntimeError)` 两层；编译期错误由 `ErrorKind`
+`Error` 只有 `Compile(CompileError)` 与 `Runtime(RuntimeError)` 两层；`Error` 实现
+`Display + std::error::Error`，运行期错误的 `source()` 返回内部 `RuntimeError`（编译错误因
+`CompileError<'i>` 借用源码、非 `'static`，`source()` 返回 `None`）。编译期错误由 `ErrorKind`
 分类，语义层 `ErrKind::Unsupported` 明确拒绝 `?` 表达式（语法可解析，但 lowering / MIR /
 字节码 / VM 均未实现，避免落到 `unimplemented!`），VM 未支持 opcode 返回
 `RuntimeError::internal`。enum 声明已实现：单元 / 元组 / 具名字段变体、`match` 穷尽性、
@@ -289,8 +291,19 @@ AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注�
 侧表入口。除非用户改口，不要动手实现这两块。
 
 `CompileError` 对外暴露 `kind()`（`CompileErrorKind`：parse / type / semantic / verify / limit）、
-`line()`、`col()`、`span_text()`、`detail()`；`Error` 实现 `Display + std::error::Error`，
-`Script::run_blocking` / `Script::run` 原样透传 `RuntimeError`（不包成 `Internal`）。
+`line()`、`col()`、`span_text()`、`detail()`；`Script::run_blocking` / `Script::run` 原样透传
+`RuntimeError`（不包成 `Internal`，所以具体错误变体只能通过 `inner()`/`into_inner()` 取得）。
+
+**诊断与源码位置**：AST lowering 把节点 `Span` 写进 `MirInst.span`（进入节点设置、子节点返回后
+恢复父区间，保证父操作不被最后子表达式覆盖）；codegen 记录 `span_map`（指令起点 pc → 源码
+区间），`compile_inner` 用 `Module::with_source` 附加源码与行表。`Module::location(pc)` 按
+`function_at_pc(pc)`（`symtab` 入口最近前驱，主程序为 `None`）限定函数范围后查最近 span，
+返回 `SourceLocation { pc, function, line, col, span }`；函数入口 prologue 继承首条指令的 span。
+运行期错误在 VM 循环最内层包装为 `RuntimeError::Located { error, trace }`（已包装则不再重复）：
+`trace` 是 `RuntimeTrace { location, frames }`，`frames` 最内层在前，调用点取 `Frame.return_pc - 1`。
+`RuntimeError::trace()/inner()/into_inner()` 用于取位置/原始错误；`Display` 打印原始消息、
+`at 函数 at line/col (pc)` 与多帧 `stack:`。`pcall`/`error_value` 对脚本暴露的错误值会剥掉
+位置包装（`Thrown` 仍物化为脚本值，其余转消息字符串），保持脚本语义不变。
 `Module::verify()` 校验字节码（主程序 + 所有函数体、寄存器数据流取交、调用破坏通用寄存器、
 栈高度）；宿主自行构造 `Module` 时用 `Script::from_module` / `VM::try_new`（二者都会先校验），
 低层 `VM::new` 不重复校验。

@@ -244,7 +244,7 @@ fn test_function_recursive_depth_exceeded() {
     let result = Interpreter::eval(script, env);
     assert!(matches!(
         result.err().unwrap(),
-        evalit::Error::Runtime(RuntimeError::StackOverflow)
+        evalit::Error::Runtime(err) if matches!(err.inner(), RuntimeError::StackOverflow)
     ));
 }
 

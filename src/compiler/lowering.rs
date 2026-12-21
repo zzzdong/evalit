@@ -6,7 +6,7 @@ use crate::Environment;
 use crate::compiler::mir::builder::{InstBuilder, MirBuilder};
 use crate::compiler::mir::ids::{MirBlockId as BlockId, MirFunctionId as FunctionId};
 use crate::compiler::mir::inst::{
-    MirBinaryOp, MirMethodTarget, MirOperand as Value, MirRangeOp, MirUnaryOp,
+    MirBinaryOp, MirMethodTarget, MirOperand as Value, MirRangeOp, MirUnaryOp, SourceSpan,
 };
 use crate::compiler::mir::module::{MirConstant, MirFunction};
 use crate::compiler::symbol::SymbolTable;
@@ -83,6 +83,8 @@ impl<'a> ASTLower<'a> {
 
         // split program into statements and items
         for stmt in prog.stmts {
+            let prev_span = self.builder.current_span();
+            self.set_span(stmt.span);
             match stmt.node {
                 Statement::Item(ItemStatement::Function(func)) => {
                     self.lower_function_item(func);
@@ -95,13 +97,30 @@ impl<'a> ASTLower<'a> {
                     self.lower_statement(stmt);
                 }
             }
+            self.builder.set_span(prev_span);
         }
 
         // 保证主脚本块以终结符收尾。
         self.builder.make_halt();
     }
 
+    fn set_span(&mut self, span: Span) {
+        self.builder.set_span(Some(SourceSpan {
+            start: span.start,
+            end: span.end,
+        }));
+    }
+
+    /// 进入节点时设置父区间，子节点递归返回后恢复到父区间；这样节点自身
+    /// 发出的 MIR 指令都带自己的 span，而不会被最后一个子表达式的 span 覆盖。
     fn lower_statement(&mut self, statement: StatementNode) {
+        let prev = self.builder.current_span();
+        self.set_span(statement.span);
+        self.lower_statement_inner(statement);
+        self.builder.set_span(prev);
+    }
+
+    fn lower_statement_inner(&mut self, statement: StatementNode) {
         match statement.node {
             Statement::Expression(expression) => {
                 self.lower_expression(expression);
@@ -715,6 +734,14 @@ impl<'a> ASTLower<'a> {
     }
 
     fn lower_expression(&mut self, expr: ExpressionNode) -> Value {
+        let prev = self.builder.current_span();
+        self.set_span(expr.span);
+        let value = self.lower_expression_inner(expr);
+        self.builder.set_span(prev);
+        value
+    }
+
+    fn lower_expression_inner(&mut self, expr: ExpressionNode) -> Value {
         match expr.node {
             Expression::Literal(literal) => self.lower_literal(literal),
             Expression::Identifier(identifier) => self.lower_identifier(identifier),

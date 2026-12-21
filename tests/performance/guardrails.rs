@@ -26,14 +26,17 @@ fn step_limit_stops_a_runaway_loop() {
     };
 
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "step");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("expected the step limit to trigger, got {err:?}");
+            };
+            assert_eq!(*resource, "step");
             assert!(
                 message.contains("step limit"),
                 "unexpected message: {message}"
             );
         }
-        other => panic!("expected the step limit to trigger, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -49,11 +52,14 @@ fn timeout_stops_a_runaway_loop() {
     };
 
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "timeout");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("expected the timeout to trigger, got {err:?}");
+            };
+            assert_eq!(*resource, "timeout");
             assert!(message.contains("time"), "unexpected message: {message}");
         }
-        other => panic!("expected the timeout to trigger, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -78,14 +84,17 @@ fn memory_limit_stops_a_runaway_allocation() {
     };
 
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "memory");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("expected the memory limit to trigger, got {err:?}");
+            };
+            assert_eq!(*resource, "memory");
             assert!(
                 message.contains("memory limit"),
                 "unexpected message: {message}"
             );
         }
-        other => panic!("expected the memory limit to trigger, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -185,14 +194,17 @@ fn memory_limit_counts_string_growth() {
         vm.run()
     };
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "memory");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("expected the memory limit to trigger, got {err:?}");
+            };
+            assert_eq!(*resource, "memory");
             assert!(
                 message.contains("memory limit"),
                 "unexpected message: {message}"
             );
         }
-        other => panic!("expected the memory limit to trigger, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -212,14 +224,17 @@ fn memory_limit_counts_array_capacity_growth() {
         vm.run()
     };
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "memory");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("expected the memory limit to trigger, got {err:?}");
+            };
+            assert_eq!(*resource, "memory");
             assert!(
                 message.contains("memory limit"),
                 "unexpected message: {message}"
             );
         }
-        other => panic!("expected the memory limit to trigger, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -294,14 +309,17 @@ fn pcall_cannot_bypass_the_global_step_limit() {
         vm.run()
     };
     match result {
-        Err(RuntimeError::LimitExceeded { resource, message }) => {
-            assert_eq!(resource, "step");
+        Err(err) => {
+            let RuntimeError::LimitExceeded { resource, message } = err.inner() else {
+                panic!("pcall should not bypass the step limit, got {err:?}");
+            };
+            assert_eq!(*resource, "step");
             assert!(
                 message.contains("step limit"),
                 "unexpected message: {message}"
             );
         }
-        other => panic!("pcall should not bypass the step limit, got {other:?}"),
+        other => panic!("expected a resource limit error, got {other:?}"),
     }
 }
 
@@ -314,9 +332,10 @@ fn explicit_limits_apply_through_script_and_vm() {
         .expect("must compile")
         .with_limits(Limits::new().with_step_limit(2000));
     match script.run_blocking() {
-        Err(evalit::Error::Runtime(RuntimeError::LimitExceeded { resource, .. })) => {
-            assert_eq!(resource, "step");
-        }
+        Err(evalit::Error::Runtime(err)) => match err.inner() {
+            RuntimeError::LimitExceeded { resource, .. } => assert_eq!(*resource, "step"),
+            other => panic!("expected step LimitExceeded, got {other:?}"),
+        },
         other => panic!("expected step LimitExceeded, got {other:?}"),
     }
 
@@ -331,7 +350,10 @@ fn explicit_limits_apply_through_script_and_vm() {
         vm.run()
     };
     match result {
-        Err(RuntimeError::LimitExceeded { resource, .. }) => assert_eq!(resource, "memory"),
+        Err(err) => match err.inner() {
+            RuntimeError::LimitExceeded { resource, .. } => assert_eq!(*resource, "memory"),
+            other => panic!("expected memory LimitExceeded, got {other:?}"),
+        },
         other => panic!("expected memory LimitExceeded, got {other:?}"),
     }
 }

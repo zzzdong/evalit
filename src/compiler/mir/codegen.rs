@@ -23,7 +23,9 @@ use crate::compiler::regalloc::{Action, RegAlloc};
 
 use super::cfg::MirBlockLayout;
 use super::ids::*;
-use super::inst::{MirInst, MirInstKind, MirMethodTarget, MirOperand, MirRangeOp, MirTerminator};
+use super::inst::{
+    MirInst, MirInstKind, MirMethodTarget, MirOperand, MirRangeOp, MirTerminator, SourceSpan,
+};
 use super::module::{MirConstant, MirFunction, MirModule};
 
 /// 常量池与 bytecode 常量下标映射视图（非 IR）。
@@ -67,6 +69,8 @@ pub struct MirCodegen {
     patches: Vec<PendingPatch>,
     /// pc → MIR 文本调试信息（用于 Module::Display）。
     debug: BTreeMap<usize, String>,
+    /// MIR 指令起点 pc → 源码区间。
+    spans: BTreeMap<usize, SourceSpan>,
 }
 
 impl MirCodegen {
@@ -78,11 +82,16 @@ impl MirCodegen {
             locked: Vec::new(),
             patches: Vec::new(),
             debug: BTreeMap::new(),
+            spans: BTreeMap::new(),
         }
     }
 
     pub fn debug_insts(&self) -> &BTreeMap<usize, String> {
         &self.debug
+    }
+
+    pub fn spans(&self) -> &BTreeMap<usize, SourceSpan> {
+        &self.spans
     }
 
     /// 发射分配器给出的**全部**动作，顺序不能变：先 Spill 后 Restore。
@@ -248,6 +257,9 @@ impl MirCodegen {
                 self.locked.clear();
                 self.reg_alloc.begin_instruction(instruction_index);
                 self.debug.insert(self.codes.len(), inst.to_string());
+                if let Some(span) = inst.span {
+                    self.spans.insert(self.codes.len(), span);
+                }
                 self.emit_mir_inst(inst, &ctx)?;
                 instruction_index += 1;
             }
@@ -1003,8 +1015,11 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
     let mut symtab: BTreeMap<FunctionId, usize> = BTreeMap::new();
     let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
     let mut debug_instructions: BTreeMap<usize, String> = BTreeMap::new();
+    let mut span_map: BTreeMap<usize, SourceSpan> = BTreeMap::new();
 
-    let mut generate = |func: &MirFunction, offset: usize| -> Result<Vec<Bytecode>, String> {
+    let mut generate = |func: &MirFunction,
+                        offset: usize|
+     -> Result<(Vec<Bytecode>, BTreeMap<usize, SourceSpan>), String> {
         let mut codegen = MirCodegen::new(&Register::general());
         let codes = codegen.generate_function(func, module, &const_map)?;
         debug_instructions.extend(
@@ -1013,13 +1028,26 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
                 .iter()
                 .map(|(pc, inst)| (pc + offset, inst.clone())),
         );
-        Ok(codes)
+        let mut spans: BTreeMap<usize, SourceSpan> = codegen
+            .spans()
+            .iter()
+            .map(|(pc, span)| (pc + offset, *span))
+            .collect();
+        // 函数入口 prologue（AddC）没有自己的 MIR span：把首条指令的 span 前移到
+        // 函数入口，保证入口 pc 也能定位到函数体（而不是落到上一个函数）。
+        if let Some((&first_pc, &first_span)) = spans.iter().next()
+            && first_pc > offset
+        {
+            spans.insert(offset, first_span);
+        }
+        Ok((codes, spans))
     };
 
     // 主程序在最前（offset 0）。
-    let main_codes = generate(main_func, 0)?;
+    let (main_codes, main_spans) = generate(main_func, 0)?;
     let mut offset = main_codes.len();
     instructions.extend(main_codes);
+    span_map.extend(main_spans);
 
     // 其余函数按 MirFunctionId 升序（即 module.functions 向量顺序）追加。
     for func in &module.functions {
@@ -1027,12 +1055,13 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
             continue;
         }
         let func_offset = offset;
-        let codes = generate(func, func_offset)?;
+        let (codes, spans) = generate(func, func_offset)?;
         let bc_id = bytecode_function_id(func.id);
         symtab.insert(bc_id, func_offset);
         param_counts.insert(bc_id, func.signature.param_count);
         offset += codes.len();
         instructions.extend(codes);
+        span_map.extend(spans);
     }
 
     Ok(Module {
@@ -1042,6 +1071,9 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         param_counts,
         instructions,
         debug_instructions,
+        source: None,
+        line_starts: Vec::new(),
+        span_map,
     })
 }
 

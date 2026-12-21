@@ -112,12 +112,15 @@ fn circular_results_are_rejected_at_the_host_boundary() {
     )
     .expect_err("circular result must be rejected");
     match err {
-        Error::Runtime(RuntimeError::InvalidOperation { message, .. }) => {
-            assert!(
-                message.contains("circular"),
-                "unexpected message: {message}"
-            );
-        }
+        Error::Runtime(err) => match err.inner() {
+            RuntimeError::InvalidOperation { message, .. } => {
+                assert!(
+                    message.contains("circular"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        },
         other => panic!("unexpected error: {other:?}"),
     }
 
@@ -129,7 +132,7 @@ fn circular_results_are_rejected_at_the_host_boundary() {
     .expect("compiles");
     let err = script.run_blocking().unwrap_err();
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::InvalidOperation { .. })),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidOperation { .. })),
         "unexpected error: {err:?}"
     );
 }
@@ -140,9 +143,12 @@ fn overly_deep_results_are_rejected_at_the_host_boundary() {
     let script = "let a = [1]; let i = 0; while i < 300 { a = [a]; i += 1; } return a;";
     let err = Interpreter::eval(script, Environment::new()).expect_err("too deep");
     match err {
-        Error::Runtime(RuntimeError::RangeError(message)) => {
-            assert!(message.contains("nesting"), "unexpected message: {message}");
-        }
+        Error::Runtime(err) => match err.inner() {
+            RuntimeError::RangeError(message) => {
+                assert!(message.contains("nesting"), "unexpected message: {message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        },
         other => panic!("unexpected error: {other:?}"),
     }
 }
@@ -153,7 +159,10 @@ fn overly_deep_results_are_rejected_at_the_host_boundary() {
 fn thrown_error_values_are_owned_and_safe_to_display() {
     let err = Interpreter::eval("error({ code = 7, msg = \"boom\" });", Environment::new())
         .expect_err("script should throw");
-    let Error::Runtime(RuntimeError::Thrown(owned)) = &err else {
+    let Error::Runtime(runtime) = &err else {
+        panic!("expected runtime error, got {err:?}");
+    };
+    let RuntimeError::Thrown(owned) = runtime.inner() else {
         panic!("expected Thrown, got {err:?}");
     };
     // Thrown 不含 Gc：错误对象在 VM 销毁后仍然有效。

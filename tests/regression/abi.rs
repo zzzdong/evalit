@@ -116,11 +116,12 @@ fn indirect_calls_check_argument_count() {
         let err = Interpreter::eval(script, Environment::new()).expect_err("must fail");
         assert!(
             matches!(
-                err,
-                evalit::Error::Runtime(evalit::RuntimeError::InvalidArgumentCount {
-                    expected: e,
-                    got: g
-                }) if e == expected && g == got
+                &err,
+                evalit::Error::Runtime(err)
+                    if matches!(err.inner(), evalit::RuntimeError::InvalidArgumentCount {
+                        expected: e,
+                        got: g
+                    } if *e == expected && *g == got)
             ),
             "unexpected error for `{script}`: {err:?}"
         );
@@ -135,8 +136,9 @@ fn indirect_calls_check_argument_count() {
         .expect_err("missing arg must fail");
     assert!(
         matches!(
-            err,
-            evalit::Error::Runtime(evalit::RuntimeError::InvalidArgumentCount { .. })
+            &err,
+            evalit::Error::Runtime(err)
+                if matches!(err.inner(), evalit::RuntimeError::InvalidArgumentCount { .. })
         ),
         "unexpected error: {err:?}"
     );

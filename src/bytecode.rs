@@ -1,6 +1,37 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
+pub use crate::compiler::SourceSpan;
+
 pub const MIN_REQUIRED_REGISTER: usize = 3;
+
+/// 源码位置（行/列 1-based），供运行时错误与调用栈展示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// 触发位置的字节码 pc。
+    pub pc: usize,
+    /// 所属函数；`None` 表示主程序。
+    pub function: Option<FunctionId>,
+    /// 1-based 行号；无源码表时为 0。
+    pub line: usize,
+    /// 1-based 列号（按字符计）；无源码表时为 0。
+    pub col: usize,
+    /// 触发指令对应的源码字节区间；无 span 时为 `None`。
+    pub span: Option<SourceSpan>,
+}
+
+impl fmt::Display for SourceLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let function = match self.function {
+            Some(id) => id.to_string(),
+            None => "main".to_string(),
+        };
+        write!(
+            f,
+            "{function} at line {}, col {} (pc {})",
+            self.line, self.col, self.pc
+        )
+    }
+}
 
 /// 编译产物。
 ///
@@ -18,6 +49,12 @@ pub struct Module {
     pub instructions: Vec<Bytecode>,
     /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
     pub debug_instructions: BTreeMap<usize, String>,
+    /// 编译输入源码（拥有所有权，便于运行期错误定位）。
+    pub source: Option<Arc<str>>,
+    /// 行首字节偏移表（`line_starts[0] == 0`）；无源码时为空。
+    pub line_starts: Vec<usize>,
+    /// pc → 源码区间映射（按指令起点记录，查询时取 `<= pc` 的最近一条）。
+    pub span_map: BTreeMap<usize, SourceSpan>,
 }
 
 impl Module {
@@ -42,7 +79,77 @@ impl Module {
             param_counts: BTreeMap::new(),
             instructions,
             debug_instructions: BTreeMap::new(),
+            source: None,
+            line_starts: Vec::new(),
+            span_map: BTreeMap::new(),
         }
+    }
+
+    /// 附加源码与行表；`compile_inner` 编译完成后调用。
+    pub fn with_source(mut self, source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
+        self.source = Some(Arc::from(source));
+        self.line_starts = line_starts;
+        self
+    }
+
+    /// 返回包含 `pc` 的函数 id；主程序返回 `None`。
+    ///
+    /// 主程序位于 `[0, 第一个函数入口)`；每个函数覆盖从其入口到下一个函数入口
+    /// （或指令流末尾）的范围。按入口 pc 取最近的前驱。
+    pub fn function_at_pc(&self, pc: usize) -> Option<FunctionId> {
+        self.symtab
+            .iter()
+            .filter(|(_, entry)| **entry <= pc)
+            .max_by_key(|(_, entry)| **entry)
+            .map(|(id, _)| *id)
+    }
+
+    /// 查询某条指令的源码位置（行/列/函数/span）。
+    ///
+    /// 没有在 `span_map` 中记录（或没有源码表且无 span）时返回 `None`。
+    pub fn location(&self, pc: usize) -> Option<SourceLocation> {
+        let function = self.function_at_pc(pc);
+        // 只在本函数范围内查找 span，避免函数入口 prologue 误用上一个函数的最后一条位置。
+        let min_pc = match function {
+            Some(id) => self.symtab.get(&id).copied().unwrap_or(0),
+            None => 0,
+        };
+        let span = self
+            .span_map
+            .range(min_pc..=pc)
+            .next_back()
+            .map(|(_, span)| *span)?;
+        let (line, col) = self.line_col(span.start);
+        Some(SourceLocation {
+            pc,
+            function,
+            line,
+            col,
+            span: Some(span),
+        })
+    }
+
+    /// 字节偏移 → (1-based 行, 1-based 字符列)。
+    fn line_col(&self, offset: usize) -> (usize, usize) {
+        if self.line_starts.is_empty() {
+            return (0, 0);
+        }
+        let offset = offset.min(self.source.as_deref().map_or(0, str::len));
+        let line = self.line_starts.partition_point(|&start| start <= offset);
+        let line_start = self.line_starts[line.saturating_sub(1)];
+        let Some(source) = self.source.as_deref() else {
+            return (line, 1);
+        };
+        let col = source
+            .get(line_start..offset)
+            .map_or(1, |text| text.chars().count() + 1);
+        (line, col)
     }
 }
 impl fmt::Display for Module {

@@ -89,8 +89,8 @@ return rec(50);
     let (deep_result, shallow_result) = handle.join().expect("must not abort the process");
     assert!(
         matches!(
-            deep_result,
-            Err(evalit::Error::Runtime(evalit::RuntimeError::StackOverflow))
+            &deep_result,
+            Err(evalit::Error::Runtime(err)) if matches!(err.inner(), evalit::RuntimeError::StackOverflow)
         ),
         "deep callback recursion must surface as StackOverflow: {deep_result:?}"
     );

@@ -21,6 +21,9 @@ fn module(instructions: Vec<Bytecode>) -> Module {
         param_counts: BTreeMap::new(),
         instructions,
         debug_instructions: Default::default(),
+        source: None,
+        line_starts: Vec::new(),
+        span_map: BTreeMap::new(),
     }
 }
 
@@ -37,6 +40,9 @@ fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) 
         param_counts: BTreeMap::new(),
         instructions,
         debug_instructions: Default::default(),
+        source: None,
+        line_starts: Vec::new(),
+        span_map: BTreeMap::new(),
     }
 }
 
@@ -189,6 +195,9 @@ fn function_without_terminator_is_rejected() {
             ),
         ],
         debug_instructions: Default::default(),
+        source: None,
+        line_starts: Vec::new(),
+        span_map: BTreeMap::new(),
     };
     assert!(matches!(
         verify(&bad).unwrap_err(),

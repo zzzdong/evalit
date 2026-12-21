@@ -37,7 +37,7 @@ fn runtime_failures_surface_as_runtime_errors() {
     let module = compile("return 1 / 0;", &Environment::new()).expect("must compile");
     let err = run_module(module, Environment::new()).unwrap_err();
     assert!(
-        matches!(err, RuntimeError::Overflow),
+        matches!(err.inner(), RuntimeError::Overflow),
         "unexpected runtime error: {err:?}"
     );
 }
@@ -64,7 +64,7 @@ fn a_failing_run_does_not_poison_the_compiled_module() {
     // divisor 为 0 → 运行期除零错误。
     let err = run_module(module.clone(), failing_env).unwrap_err();
     assert!(
-        matches!(err, RuntimeError::Overflow),
+        matches!(err.inner(), RuntimeError::Overflow),
         "unexpected error: {err:?}"
     );
 
@@ -90,7 +90,7 @@ fn host_native_function_errors_propagate_to_the_caller() {
     let module = compile("return boom();", &env).unwrap();
     let err = run_module(module, env).unwrap_err();
     assert!(
-        matches!(err, RuntimeError::RangeError(ref msg) if msg == "host said no"),
+        matches!(err.inner(), RuntimeError::RangeError(msg) if msg == "host said no"),
         "unexpected error: {err:?}"
     );
 }
@@ -102,7 +102,7 @@ fn host_native_function_arity_is_checked() {
     let module = compile("return add(1);", &env).unwrap();
     let err = run_module(module, env).unwrap_err();
     assert!(
-        matches!(err, RuntimeError::InvalidArgumentCount { .. }),
+        matches!(err.inner(), RuntimeError::InvalidArgumentCount { .. }),
         "unexpected error: {err:?}"
     );
 }
@@ -131,7 +131,7 @@ fn type_mismatches_are_reported_at_the_right_layer() {
     // 运行期：脚本本身合法，但取回宿主时类型对不上。
     let err = evalit::eval::<i64>("return true;", Environment::new()).unwrap_err();
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::InvalidType { .. })),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidType { .. })),
         "unexpected error: {err:?}"
     );
 
@@ -152,7 +152,7 @@ fn script_blocking_entry_point_preserves_runtime_error_variants() {
     let script = Script::compile("return 1 / 0;", Environment::new()).expect("compiles");
     let err = script.run_blocking().unwrap_err();
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::Overflow)),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::Overflow)),
         "unexpected error: {err:?}"
     );
 
@@ -160,9 +160,9 @@ fn script_blocking_entry_point_preserves_runtime_error_variants() {
     let err = script.with_step_limit(100).run_blocking().unwrap_err();
     assert!(
         matches!(
-            err,
-            Error::Runtime(RuntimeError::LimitExceeded { resource: "step", ref message })
-                if message.contains("step limit")
+            &err,
+            Error::Runtime(err)
+                if matches!(err.inner(), RuntimeError::LimitExceeded { resource: "step", message } if message.contains("step limit"))
         ),
         "unexpected error: {err:?}"
     );
@@ -174,7 +174,7 @@ async fn script_async_entry_point_preserves_runtime_error_variants() {
     let script = Script::compile("return 1 / 0;", Environment::new()).expect("compiles");
     let err = script.run().await.unwrap_err();
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::Overflow)),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::Overflow)),
         "unexpected error: {err:?}"
     );
 }
@@ -317,4 +317,130 @@ fn error_implements_display_and_std_error() {
 
     let err: Box<dyn std::error::Error> = Box::new(Error::Runtime(RuntimeError::Overflow));
     assert_eq!(err.to_string(), "Overflow");
+}
+
+/// 运行期错误必须带源码位置与完整调用栈：行/列、所属函数、每一层调用点。
+#[test]
+fn runtime_errors_carry_source_location_and_call_stack() {
+    let script = Script::compile(
+        "fn inner() {\n    return 1 / 0;\n}\nreturn inner();\n",
+        Environment::new(),
+    )
+    .expect("compiles");
+    let err = script.run_blocking().unwrap_err();
+    let Error::Runtime(runtime) = &err else {
+        panic!("expected runtime error, got {err:?}");
+    };
+    assert!(
+        matches!(runtime.inner(), RuntimeError::Overflow),
+        "unexpected inner error: {runtime:?}"
+    );
+    let trace = runtime.trace().expect("runtime error must carry a trace");
+    let location = trace.location.as_ref().expect("error location");
+    assert_eq!(location.line, 2, "division is on line 2: {location:?}");
+    assert!(
+        location.col >= 5,
+        "col should point into the line: {location:?}"
+    );
+    assert_eq!(location.function, Some(evalit::FunctionId::new(0)));
+    assert_eq!(trace.frames.len(), 2, "inner + main caller: {trace:?}");
+    assert_eq!(trace.frames[0].function, Some(evalit::FunctionId::new(0)));
+    assert_eq!(trace.frames[1].function, None);
+    assert_eq!(
+        trace.frames[1].location.as_ref().map(|loc| loc.line),
+        Some(4),
+        "caller frame points at the call site on line 4"
+    );
+
+    let text = err.to_string();
+    assert!(
+        text.contains("Overflow"),
+        "text keeps the inner message: {text}"
+    );
+    assert!(text.contains("line 2"), "text contains source line: {text}");
+    assert!(text.contains("stack:"), "text contains call stack: {text}");
+}
+
+/// 多层嵌套调用：每一帧都在栈里，最内层在前，最外层是主程序。
+#[test]
+fn runtime_error_trace_lists_every_nested_frame() {
+    let script = Script::compile(
+        "fn a() {\n    return b();\n}\nfn b() {\n    let xs = [1];\n    return xs[9];\n}\nreturn a();\n",
+        Environment::new(),
+    )
+    .expect("compiles");
+    let err = script.run_blocking().unwrap_err();
+    let Error::Runtime(runtime) = &err else {
+        panic!("expected runtime error, got {err:?}");
+    };
+    let trace = runtime.trace().expect("trace");
+    assert!(matches!(
+        runtime.inner(),
+        RuntimeError::IndexOutOfBounds {
+            index: 9,
+            length: 1
+        }
+    ));
+    let frames: Vec<_> = trace
+        .frames
+        .iter()
+        .map(|frame| (frame.function, frame.location.as_ref().map(|loc| loc.line)))
+        .collect();
+    assert_eq!(
+        frames,
+        vec![
+            (Some(evalit::FunctionId::new(1)), Some(6)),
+            (Some(evalit::FunctionId::new(0)), Some(2)),
+            (None, Some(8)),
+        ],
+        "frames should be innermost-first with call-site lines"
+    );
+}
+
+/// `Error` 能自然参与 `?` / `Box<dyn Error>`，运行期错误的 `source()` 指向内部错误。
+#[test]
+fn error_source_chain_and_boxed_error_interop() {
+    fn run() -> Result<(), Box<dyn std::error::Error>> {
+        Script::compile(
+            "fn fail() {\n    return 1 / 0;\n}\nreturn fail();\n",
+            Environment::new(),
+        )?
+        .run_blocking()?;
+        Ok(())
+    }
+
+    let err = run().expect_err("script must fail");
+    let text = err.to_string();
+    assert!(text.contains("Overflow"), "unexpected text: {text}");
+    let source = err.source().expect("runtime error should expose a source");
+    assert!(
+        source.to_string().contains("Overflow"),
+        "source should be the inner RuntimeError, got {source}"
+    );
+    // 编译错误的 source 为 None（CompileError 借用输入源码，非 'static）。
+    let compile_err = Script::compile("let = 1;", Environment::new()).unwrap_err();
+    assert!(std::error::Error::source(&compile_err).is_none());
+}
+
+/// `Module` 的源码表/函数表可把 pc 映射到行/列与所属函数。
+#[test]
+fn module_source_map_maps_pc_to_line_and_function() {
+    let module = compile(
+        "fn helper(x) {\n    return x + 1;\n}\nreturn helper(41);\n",
+        &Environment::new(),
+    )
+    .expect("compiles");
+    // 主程序唯一的语句是第 4 行的 `return helper(41);`（函数声明不产生主程序指令）。
+    let first_pc = *module.span_map.keys().next().expect("span entries");
+    let location = module.location(first_pc).expect("location");
+    assert_eq!(location.function, None);
+    assert_eq!(location.line, 4);
+    assert!(location.col >= 8);
+
+    let (helper_id, &helper_entry) = module.symtab.iter().next().expect("helper symbol");
+    assert_eq!(module.function_at_pc(helper_entry), Some(*helper_id));
+    let helper_location = module.location(helper_entry).expect("helper location");
+    assert_eq!(helper_location.function, Some(*helper_id));
+    assert_eq!(helper_location.line, 2);
+    assert!(helper_location.col >= 5);
 }

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
 use super::inst::{
     Effects, MirBinaryOp, MirInst, MirInstKind, MirMethodTarget, MirOperand, MirRangeOp,
-    MirTerminator, MirUnaryOp,
+    MirTerminator, MirUnaryOp, SourceSpan,
 };
 use super::module::{MirBlock, MirConstant, MirFunction, MirModule};
 
@@ -19,6 +19,8 @@ pub struct BuilderState {
     current: Option<MirBlockId>,
     sealed: BTreeSet<MirBlockId>,
     next_value: u32,
+    /// 当前 AST 节点的源码区间；`emit_inst` 把它贴到新 MIR 指令上。
+    span: Option<SourceSpan>,
 }
 
 /// AST lowering 依赖的 MIR builder 接口。
@@ -30,6 +32,15 @@ pub trait InstBuilder {
     fn function_mut(&mut self) -> &mut MirFunction;
     fn state(&self) -> &BuilderState;
     fn state_mut(&mut self) -> &mut BuilderState;
+
+    /// 设置/读取当前源码区间（lowering 在进入节点时设置、子节点返回后恢复父区间）。
+    fn set_span(&mut self, span: Option<SourceSpan>) {
+        self.state_mut().span = span;
+    }
+
+    fn current_span(&self) -> Option<SourceSpan> {
+        self.state().span
+    }
 
     fn alloc(&mut self) -> MirOperand {
         let id = MirValueId::new(self.state().next_value);
@@ -72,12 +83,13 @@ pub trait InstBuilder {
         if self.state().sealed.contains(&current) {
             return;
         }
+        let span = self.state().span;
         self.function_mut().blocks[current.as_usize()]
             .insts
             .push(MirInst {
                 kind,
                 effects,
-                span: None,
+                span,
             });
     }
 

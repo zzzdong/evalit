@@ -800,7 +800,10 @@ fn call_json_stringify(
 /// `Thrown` 携带的是 owned 值，需要在 VM 堆上物化回脚本值；其他错误按
 /// `Display` 文本转成字符串。
 pub fn error_value(vm: &mut VM, err: RuntimeError) -> Result<Value, RuntimeError> {
-    match err {
+    // 先去掉 VM 附加的位置包装：`Thrown` 仍物化为脚本值（对象/字符串/...），
+    // 其他错误转换成消息字符串（不含 trace 文本），保持 `pcall(...)[1] == "boom"` 语义。
+    let inner = err.into_inner();
+    match inner {
         RuntimeError::Thrown(value) => value.to_value(vm),
         other => Ok(Value::String(Arc::from(other.to_string()))),
     }

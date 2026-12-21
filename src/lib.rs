@@ -69,7 +69,10 @@ mod interpreter;
 mod runtime;
 mod script;
 
-pub use bytecode::{Bytecode, Constant, FunctionId, Module, Opcode, Operand, Primitive, Register};
+pub use bytecode::{
+    Bytecode, Constant, FunctionId, Module, Opcode, Operand, Primitive, Register, SourceLocation,
+    SourceSpan,
+};
 pub use compiler::{CompileError, CompileErrorKind, Compiler, VerifyError, compile, verify};
 pub use error::Error;
 pub use interpreter::{Interpreter, eval, eval_async};
@@ -77,7 +80,7 @@ pub use script::Script;
 
 pub use runtime::{
     Environment, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,
-    OwnedValue, PollBudget, Resolver, RuntimeError, VM, Value,
+    OwnedValue, PollBudget, Resolver, RuntimeError, RuntimeFrame, RuntimeTrace, VM, Value,
 };
 pub use runtime::{FromValue, HostObject, ToValue};
 #[cfg(feature = "serde")]

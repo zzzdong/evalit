@@ -59,7 +59,7 @@ async fn awaiting_a_plain_value_is_rejected() {
         .await
         .expect_err("awaiting a plain value must fail");
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::InvalidAwaitable { .. })),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidAwaitable { .. })),
         "unexpected error: {err:?}"
     );
     let text = err.to_string();
@@ -94,7 +94,7 @@ async fn a_rejected_awaitable_propagates_the_owned_error() {
         .await
         .expect_err("the host error should surface");
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::RangeError(ref msg)) if msg == "host said no"),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::RangeError(msg) if msg == "host said no")),
         "unexpected error: {err:?}"
     );
 }
@@ -132,7 +132,7 @@ async fn dropping_a_resolver_cancels_the_awaitable() {
         .await
         .expect_err("cancelled awaitable must fail");
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::AwaitableCancelled)),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::AwaitableCancelled)),
         "unexpected error: {err:?}"
     );
 }
@@ -188,7 +188,7 @@ fn the_sync_entry_reports_pending_awaitables() {
     let err =
         Interpreter::eval("return never().await;", never_ready_env()).expect_err("should fail");
     assert!(
-        matches!(err, Error::Runtime(RuntimeError::CannotSuspend { .. })),
+        matches!(&err, Error::Runtime(err) if matches!(err.inner(), RuntimeError::CannotSuspend { .. })),
         "unexpected error: {err:?}"
     );
     let text = err.to_string();
@@ -220,13 +220,16 @@ async fn awaiting_a_pending_awaitable_inside_a_native_callback_is_rejected() {
     )
     .await
     .expect_err("callback cannot suspend");
-    match err {
-        Error::Runtime(RuntimeError::CannotSuspend { message }) => {
-            assert!(
-                message.contains("native callback"),
-                "error should mention native callback: {message}"
-            );
-        }
+    match &err {
+        Error::Runtime(err) => match err.inner() {
+            RuntimeError::CannotSuspend { message } => {
+                assert!(
+                    message.contains("native callback"),
+                    "error should mention native callback: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        },
         other => panic!("unexpected error: {other:?}"),
     }
 }
@@ -355,8 +358,8 @@ async fn host_async_functions_check_argument_count() {
         .expect_err("missing argument must fail");
     assert!(
         matches!(
-            err,
-            Error::Runtime(RuntimeError::InvalidArgumentCount {
+            &err,
+            Error::Runtime(err) if matches!(err.inner(), RuntimeError::InvalidArgumentCount {
                 expected: 2,
                 got: 1
             })
