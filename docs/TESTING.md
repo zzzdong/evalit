@@ -1,7 +1,7 @@
 # 测试体系
 
 本文说明 evalit 的测试套件是如何划分的、每个组件负责什么、以及改动代码时
-应该跑哪些。
+应该跑哪些。文档索引见 `docs/README.md`；历史设计文档已归档到 `docs/archive/`。
 
 ## 总览
 
@@ -19,9 +19,10 @@
 | 性能 | `performance` | `tests/performance/` | 负载下结果还精确吗？资源会不会失控？ | ~1s |
 | 单元 | `--lib` | `src/unit_tests.rs` 等 | 纯函数的局部行为对不对？ | < 1s |
 
-> 组件目录下还有几个**按需**模块（需要 `serde` feature 或专门场景）：
-> `feature/async_support.rs`（await）、`system/host_interop.rs`（宿主对象）、
-> `system/serde_interop.rs`（serde 桥接）、`system/stack_usage.rs`（栈预算）。
+> 部分模块覆盖专门场景：`feature/async_support.rs`（await）、
+> `feature/native.rs`（标准库全局函数与内建方法）、`system/host_interop.rs`（宿主对象）、
+> `system/serde_interop.rs`（serde 桥接）、`system/stdlib.rs`（标准库端到端）、
+> `system/gateway_flow.rs`（HTTP 网关）、`system/stack_usage.rs`（栈预算）。
 
 
 ## 为什么这样划分
@@ -45,8 +46,8 @@
 
 `tests/smoke/main.rs`
 
-- 16 条表驱动的核心用例（算术、变量、分支、循环、函数、递归、布尔、字符串、
-  数组、map、方法调用、无显式返回值）；
+- 表驱动的核心用例（算术、变量、分支、循环、函数、递归、布尔、字符串、
+  数组、map、方法调用、无显式返回值），以及标准库全局函数/内建方法的冒烟覆盖；
 - 输入边界：空脚本、纯空白、CRLF + 注释、语法错误、16 条非法输入不 panic；
 - 宿主交互：注入变量、注册 native 函数；
 - 刻意只做浅层断言 —— 它是**每次改动的第一道关卡**，必须秒级。
@@ -63,6 +64,10 @@
 | `operators.rs` | 算术 / 一元 / 比较 / 逻辑 / 赋值 / 区间 / 切片 |
 | `structs.rs` | 声明、字段访问、嵌套结构体、结构体数组 |
 | `type_system.rs` | 类型标注、类型检查、any/null 行为、严格性规则 |
+| `match_and_enums.rs` | match 模式、枚举变体、嵌套构造器 |
+| `native.rs` | 标准库全局函数与内建方法（`json_parse` / `json_stringify` 等） |
+| `embedded.rs` | 嵌入场景下的脚本行为 |
+| `async_support.rs` | await 与宿异步函数 |
 
 ### 系统测试 `system`
 
@@ -73,6 +78,11 @@
 | `pipeline.rs` | 编译器 → `Module` → `VM` → 宿主的协同；模块复用；同步/异步入口一致性 |
 | `embedding.rs` | 宿主值注入、编译产物跨 VM 复用、异步嵌入 |
 | `error_boundary.rs` | 编译期 vs 运行期错误的分层；失败运行不污染模块；错误定位信息 |
+| `stdlib.rs` | 标准库端到端：编译 → Module → VM → 结果，含护栏 |
+| `host_interop.rs` | 宿主对象：字段双向同步与方法调用 |
+| `serde_interop.rs` | serde 数据桥接（默认开启的 `serde` feature） |
+| `gateway_flow.rs` | HTTP 网关示例的端到端流程 |
+| `stack_usage.rs` | 128KB 栈预算（tokio 2MB 工作线程） |
 
 这些用例直接操作 `compile` / `Module` / `VM` / `Environment` 等公开出口，
 而不是只走 `Interpreter::eval` 这条便利路径。
@@ -87,6 +97,7 @@
 | `determinism.rs` | 重复编译逐字节一致；同一模块在多个 VM 上结果一致 |
 | `reference.rs` | 与宿主独立实现的参考结果对照（闭式解、迭代斐波那契、双重求和等） |
 | `semantics.rs` | 错误分层，以及历史缺陷的语义回归钉子（短路求值、`continue`、闭包、多参数调用……） |
+| `verifier.rs` | 字节码验证器拦截坏字节码（栈不平衡、跳转越界、phi 参数错位等） |
 
 > `determinism` 不是可有可无的：SSA 阶段一旦把有序容器换回 `HashSet`，
 > 迭代顺序就会让同一份源码跨进程生成不同字节码，golden 快照会假失败。
@@ -100,6 +111,7 @@
 | `abi.rs` | 调用约定：返回值走通用寄存器 `R0`，无专用 `Rv` |
 | `regalloc.rs` | 寄存器分配器的活跃区间、溢出与 phi 交接 |
 | `stack.rs` | 单栈 + 显式帧的栈槽布局；被调函数不得碰坏调用方局部槽 |
+| `send.rs` | `VM` / 脚本 future 的 `Send` 约束（tokio 场景） |
 | `bytecode_golden.rs` | 字节码快照（`tests/golden/bytecode/`，8 份） |
 
 ### 性能测试 `performance`
@@ -183,44 +195,38 @@ cargo test --all-targets --no-fail-fast
 cargo test --no-default-features
 ```
 
-## 基线比较（Phase 3）
+## 基线比较
 
 设置 `EVALIT_ARTIFACT=1` 后运行组件，会生成 `artifact.jsonl`；用
 `tools/compare_artifacts.py` 与基线逐用例比较，可以发现「状态互换」：
 
 ```bash
 EVALIT_ARTIFACT=1 ./tools/run-tests.sh
-./tools/compare_artifacts.py baseline.jsonl artifact.jsonl
+./tools/compare_artifacts.py docs/test-baseline.jsonl artifact.jsonl
 ```
 
-脚本在发现回退（基线通过 → 当前失败/跳过）时返回非零退出码。
+脚本在发现回退（基线通过 → 当前失败/跳过）时返回非零退出码；新增用例
+（基线中不存在）不视为回退。`docs/test-baseline.jsonl` 是 2026-12-15 的
+快照，会随用例扩充逐步刷新。
 
 ## 共享支撑代码
 
 `tests/support/mod.rs` 集中放各组件共用的辅助函数：
 
-- `eval_value` / `eval_int` / `eval_bool` —— 求值并断言结果类型；
-- `compile_script` / `run_module` —— 编译与运行，`run_module` 抹平了
-  `async` feature 打开与否的差异；
-- `expect_compile_error` / `expect_runtime_error` —— 断言错误层次；
-- `Expect` / `ScriptCase` / `run_cases` —— 表驱动用例；
-- `init_logger` —— 打开调试日志；
-- `record_artifact` —— Phase 3 产物记录。
+- `eval_value` / `eval_int` / `eval_bool` / `eval_str` / `eval_char` —— 求值并断言结果类型；
+- `compile_script` / `run_module` / `run_module_value` —— 编译与运行；
+- `expect_compile_error` / `expect_runtime_error` / `assert_compiles` —— 断言错误层次；
+- `Expect` / `assert_value_eq` / `ScriptCase` / `run_cases` / `run_cases_with_env`
+  —— 表驱动用例与复杂值比较；
+- `init_logger` —— 打开调试日志。
 
 > `tests/support/mod.rs` 放在子目录里，因此**不会**被 Cargo 当成独立测试
 > target；各组件通过 `#[path = "../support/mod.rs"] mod support;` 引入它。
 
-## 已知限制的钉子
+## 跨 VM 边界的返回值
 
-有几条用例断言的是「**当前尚未实现**」的行为，它们是刻意的characterization
-test，等功能补齐后会失败并提醒改成正向断言：
-
-- `smoke::host_native_function_registration_is_visible_to_the_script`
-  —— native 函数的调用分派尚未接通（`Environment::define_function` 写入的是
-  占位 `NativeFunctionObject`，而 VM 的 `CallNative` 只对 `Object::NativeFn`
-  变体走 trait 分派）；
-- `system::error_boundary::host_native_functions_are_not_yet_dispatchable`
-  —— 同上，从系统层视角钉住该缺口。
-
-另有若干行为限制写在对应用例的注释里（如字符串方法暂不能通过属性调用
-分派到 `Value::String`）。
+数组 / 对象 / map 是 VM 堆上的 GC 句柄，**不能**在 VM 析构后再解引用。
+`Interpreter::eval` 返回的是裸 `Value`，在脚本外调用 `as_array()` /
+`as_map()` 会命中悬垂句柄。测试长值时应把断言放进脚本（返回长度、标量、
+`type_of(...)` 等），或用 `Script::run_blocking_as::<T>` 在 VM 存活期间完成转换。
+新增标准库方法时尤其要注意这条边界。

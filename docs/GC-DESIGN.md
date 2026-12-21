@@ -1,6 +1,7 @@
 # evalit GC 设计文档 (移植自 biujs)
 
-> 基于 biujs `docs/GC-DESIGN.md` 精简适配，保留核心不变量与契约
+> 状态：**现行**，与 `src/runtime/vm/gc.rs` 对应。契约变更需同步更新本文与 `AGENTS.md`。
+> 基于 biujs `docs/GC-DESIGN.md` 精简适配，保留核心不变量与契约。相关历史设计见 `docs/archive/`。
 
 ---
 
@@ -92,7 +93,7 @@ const CHUNK_BYTES: usize = 64 * 1024; // 按字节非槽数，适应对象大小
 
 ```rust
 impl Heap {
-    pub fn alloc<T>(&mut self, obj: T) -> Gc<T> {
+    pub fn alloc(&mut self, obj: Object) -> Gc<Object> {
         // 1. 从当前 Chunk 的 free_list 取槽，或新建 Chunk
         // 2. 从槽位当前 generation 递增（复用也递增，不能清零）
         // 3. 写入对象，state = Live
@@ -106,20 +107,22 @@ impl Heap {
 ### 4.2 回收 (`Heap::collect`)
 
 ```rust
-// 两段式借用：先 &self 收根，再 &mut self.heap 回收
+// 通过 VMRoots 分离借用（见下），避免 self 同时被不可变/可变借用
 impl VM {
     fn gc_safepoint(&mut self) {
-        if self.heap.should_collect() {
-            let mut roots = Worklist::new();
-            Trace::trace(self, &mut roots);  // &self
-            self.heap.collect(roots);         // &mut self.heap
+        if self.gc_stress || self.heap.should_collect() {
+            // 用 VMRoots 分离借用：state/global/env/tasks/roots 作为根集合，
+            // heap 单独借用，避免 self 同时可变借用的冲突。
+            let VM { state, heap, global_object, env, tasks, roots, suspended_main, .. } = self;
+            let mut roots_guard = VMRoots { state, global_object, env, tasks, roots, suspended_main };
+            heap.collect(&mut roots_guard);
         }
     }
 }
 
 impl Heap {
-    fn collect(&mut self, mut roots: Worklist) {
-        // MARK: roots.trace 只把句柄推入 worklist；循环弹出时
+    fn collect(&mut self, roots: &mut impl Trace) {
+        // MARK: 先 roots.trace(&mut worklist) 把根入队；循环弹出时
         //       Live -> Marked，再展开该对象字段（子引用只入队）。
         // SWEEP: 遍历所有槽，Live -> Free (push free_list)，Marked -> Live
         // 生成阈值更新：live_bytes * 2 (最小 1MB)
@@ -168,23 +171,18 @@ impl<T> Gc<T> {
 
 ```rust
 pub trait Trace {
-    fn trace(&self, roots: &mut Worklist);
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>);
 }
 
-impl Trace for VM {
-    fn trace(&self, roots: &mut Worklist) {
-        // 数据栈 (含实参、局部槽、寄存器备份)
-        for i in 0..self.state.rsp {
-            roots.push_gc(&self.state.data_stack[i]);
-        }
-        // 寄存器文件
-        for reg in &self.state.registers {
-            roots.push_gc(reg);
-        }
-        // 全局强引用
-        roots.push_gc(&self.global_object);
-        roots.push_gc(&self.realm); // 若有
-        // ... 其他
+// 实际实现是 VMRoots（而非 VM 本身）：用分离借用把根集合传给 heap.collect，
+// 包含 state / global_object / env / tasks / roots（Root 守卫）/ suspended_main（await 挂起帧）。
+impl Trace for VMRoots<'_> {
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        self.state.trace_into(worklist);          // 数据栈 + 寄存器
+        self.tasks.trace_suspended_states(worklist);
+        self.global_object.trace(worklist);
+        for var in self.env.symbols.values() { /* 环境变量里的对象 */ }
+        // ... 其他根集合
     }
 }
 
@@ -217,8 +215,10 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Rc<str>),
-    Object(Gc<Object>),  // 唯一堆引用
+    Char(char),
+    String(Arc<str>),             // Arc 而非 Rc：VM 必须 Send
+    Object(Gc<Object>),           // 唯一堆引用
+    Promise(crate::runtime::vm::task::TaskId), // 非 GC 对象，任务表由 VM 独占
 }
 ```
 
@@ -239,14 +239,12 @@ pub struct State {
 ```rust
 // src/runtime/vm.rs
 impl VM {
-    pub fn new_object(&mut self, obj: Object) -> Gc<Object> {
-        self.heap.alloc(obj)
+    pub fn new_array(&mut self, items: Vec<Value>) -> Value {
+        Value::Object(self.heap.alloc(Object::Array(ArrayObject::from_items(items))))
     }
-    
-    pub fn new_array_object(&mut self, elements: IndexedElements) -> Gc<Object> {
-        self.new_object(Object::Array(ArrayObject { elements, .. }))
-    }
-    // ... 其他工厂方法
+    pub fn new_map(&mut self, entries: BTreeMap<String, Value>) -> Value { /* ... */ }
+    pub fn new_object(&mut self, fields: BTreeMap<String, Value>) -> Value { /* ... */ }
+    // 工厂方法返回 Value::Object(Gc<Object>)，不是裸 Gc
 }
 ```
 
@@ -256,9 +254,11 @@ impl VM {
 
 | 环境变量 | 作用 |
 |----------|------|
-| `EVALIT_GC_STRESS=1` | 每次分配触发 `collect()`，炸 rooting bug |
-| `EVALIT_GC_STATS=1` | 打印 mark/sweep 耗时、存活对象数、碎片率 |
+| `EVALIT_GC_STRESS=1` | 每次分配/安全点触发 `collect()`，炸 rooting bug |
 | `RUST_BACKTRACE=1` | `slot` debug_assert 失败时给完整栈 |
+
+运行期内存用量由 `heap.bytes_allocated()` 暴露给 `EVALIT_MEMORY_MB` 护栏；
+没有独立的 GC 统计日志开关。
 
 ---
 
@@ -270,21 +270,21 @@ impl VM {
 | INV-2 | `generation` 高位编码 | ✅ 64 位平台 | 32 位平台退化为仅 `state` 保护 |
 | INV-3 | `Trace` 不可失败，`EnvCell` 借用失败静默跳过 | ⚠️ 已知风险 | 后续改 `Result`、或引入 `Root` 显式入根 |
 | INV-4 | `alloc` 内不触发 GC | ✅ 只在指令边界 | `VM::run` 循环开头安全点 |
-| INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 | 库内长生命周期值用 `mem::forget(vm)` |
+| INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 + 测试 | 宿主异步函数捕获的 `Value` 用 `vm.root()` 钉住；返回值在 VM 析构前完成 `FromValue` 转换；**不要**把堆对象跨 `Interpreter::eval` 边界返回后再解引用 |
 
 ---
 
-## 10. 迁移检查清单
+## 10. 迁移检查清单（均已完成）
 
-- [ ] `Slot` / `SlotState` / `Gc<T>` / `Heap` 实现完整
-- [ ] `Value::Object(Gc<Object>)` 替换 `ValueRef`
-- [ ] `Object` 具体枚举，移除 `dyn Object` trait
-- [ ] `VM::Trace` 实现覆盖所有强引用 (栈、寄存器、全局、帧)
-- [ ] 所有分配点改为 `vm.heap.alloc(...)` 或 `vm.new_xxx()`
-- [ ] `VM::run` 循环开头加入 `gc_safepoint()`
-- [ ] 单测：`Gc` copy/drop/生成器/弱引用/循环引用
-- [ ] 压测：`EVALIT_GC_STRESS=1 cargo test` 全绿
-- [ ] 文档同步：`ARCHITECTURE.md` 反映 GC 架构
+- [x] `Slot` / `SlotState` / `Gc<T>` / `Heap` 实现完整
+- [x] `Value::Object(Gc<Object>)` 替换 `ValueRef`
+- [x] `Object` 具体枚举，移除 `dyn Object` trait
+- [x] `Trace` 覆盖所有强引用（`VMRoots`：栈 / 寄存器 / 全局 / env / tasks / Root 守卫）
+- [x] 所有分配点改为 `vm.heap.alloc(...)` 或 `vm.new_xxx()`
+- [x] `VM::run` 循环开头加入 `gc_safepoint()`
+- [x] 单测：`Gc` copy/drop/生成器/弱引用/循环引用/槽位复用 generation
+- [x] 压测：`EVALIT_GC_STRESS=1 cargo test` 全绿
+- [x] 文档同步：`AGENTS.md` 运行时章节反映 GC 架构
 
 ---
 

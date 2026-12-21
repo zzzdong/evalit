@@ -1,3 +1,5 @@
+> **已归档（2026-12-21）**：文中「单一 MIR 主线已落地」的 rev2 描述已在归档前同步至 `AGENTS.md` 编译流水线章节；下文 HIR/SSA 迁移草案仅为历史记录，其中旧 IR 与桥接步骤已被实现取代。AOT 现状见 `docs/AOT-CRANELIFT-DRAFT.md`。
+
 # evalit MIR 重构设计文档
 
 > 状态：**单一 MIR 主线已落地（rev2, 2026-12-21）**

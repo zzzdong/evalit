@@ -1,7 +1,7 @@
 # evalit Cranelift AOT 草案分析
 
-> 状态：草案（Draft），仅作架构评估，不绑定实现
-> 更新（2026-12-21）：前端已收敛为单一 MIR（`ASTLower(MirBuilder) → MirModule → mir::ssa → verify/optimize`），AOT 预留入口在 `src/compiler/mir/aot.rs`（能力校验 + `AotBackend`/`CraneliftBackend` 占位）；下文提到 `SSA IR / IrUnit` 的部分对应现在唯一 IR `MirModule`。
+> **状态：草案（Draft），仅作架构评估，不绑定实现。** 用户已明确 AOT 暂不开工；当前只有 `src/compiler/mir/aot.rs` 的能力校验与接口占位。
+> 更新（2026-12-21）：前端已收敛为单一 MIR（`ASTLower(MirBuilder) → MirModule → mir::ssa → verify/optimize`），AOT 预留入口在 `src/compiler/mir/aot.rs`（能力校验 + `AotBackend`/`CraneliftBackend` 占位）；下文提到 `SSA IR / IrUnit` 的部分对应现在唯一 IR `MirModule`。旧 MIR 迁移草案已归档到 `docs/archive/MIR-REFACTOR-DESIGN.md`。
 > 目标：使用 Cranelift 将 evalit 脚本 AOT 编译为原生代码，配合 Rust 实现的薄 runtime，产出单个可执行文件
 > 记录时间：2026-12-20
 
