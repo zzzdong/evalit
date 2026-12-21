@@ -1941,10 +1941,15 @@ fn call_reduce(
     // 将 receiver 钉为 GC 根；累加器也可能来自回调返回的对象，
     // 在下一次回调触发 GC 前必须一直钉住。
     let _receiver_root = vm.root(&receiver);
-    let mut acc_root = vm.root(&acc);
+    let mut roots: Vec<Root> = Vec::new();
+    if let Some(root) = vm.root(&acc) {
+        roots.push(root);
+    }
     for (i, elem) in elements.iter().enumerate().skip(start_idx) {
         acc = vm.call_value(predicate.clone(), &[acc, elem.clone(), Value::Int(i as i64)])?;
-        acc_root = vm.root(&acc);
+        if let Some(root) = vm.root(&acc) {
+            roots.push(root);
+        }
     }
     Ok(acc)
 }
