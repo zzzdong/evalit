@@ -390,3 +390,36 @@ fn test_function_returns_capturing_closure() {
         .unwrap();
     assert_eq!(retval, 42);
 }
+
+#[test]
+fn test_closure_with_multiple_parameters() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let add = |a, b| { return a + b; };
+        return add(20, 22);
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("multi-param closure failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 42);
+}
+
+#[test]
+fn test_closure_with_two_parameters_in_map_callback() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let arr = [1, 2, 3];
+        let out = arr.map(|x, i| { return x * 10 + i; });
+        return out[2];
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("two-param map callback failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 32);
+}

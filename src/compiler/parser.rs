@@ -1031,8 +1031,8 @@ fn parse_atom(pair: Pair<Rule>) -> Result<ExpressionNode> {
 fn parse_closure(pair: Pair<Rule>) -> Result<ClosureExpression> {
     let mut pairs = pair.into_inner();
 
-    let mut params = pairs.next().unwrap().into_inner();
-    let params = if let Some(params) = params.next() {
+    let params = pairs.next().unwrap().into_inner();
+    let params = if let Some(params) = params.into_iter().next() {
         params
             .into_inner()
             .map(|param| parse_function_param(param))

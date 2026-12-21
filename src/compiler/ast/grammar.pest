@@ -65,7 +65,7 @@ type_annotation = { (":" ~ type_expression)? }
 assignment = { ("=" ~ expression)? }
 
 /// If Statment
-if_statement = { "if" ~ expression ~ block ~ ("else" ~ (if_statement | block))? }
+if_statement = { "if" ~ scrutinee_expression ~ block ~ ("else" ~ (if_statement | block))? }
 
 /// Match Statement / Expression
 match_statement = { match_expression }
@@ -99,13 +99,13 @@ case_statement_list = { case_statement* }
 loop_statement = { "loop" ~ block }
 
 /// While Statement
-while_statement = { "while" ~ expression ~ block }
+while_statement = { "while" ~ scrutinee_expression ~ block }
 
 /// Repeat Statement
 repeat_statement = { "repeat" ~ block ~ "until" ~ expression ~ ";"? }
 
 /// For Statment
-for_statement = { "for" ~ for_pattern ~ "in" ~ expression ~ block }
+for_statement = { "for" ~ for_pattern ~ "in" ~ scrutinee_expression ~ block }
 
 for_pattern = { pattern ~ ("," ~ pattern)* }
 
@@ -193,7 +193,7 @@ struct_expr_field = {
 
 
 /// closure
-closure = { "|" ~ call_arg_list ~ "|" ~ block }
+closure = { "|" ~ fn_params ~ "|" ~ block }
 
 /// Atom
 atom = {

@@ -339,3 +339,27 @@ fn test_eval_for() {
 
     assert_eq!(retval, true);
 }
+
+#[test]
+fn test_empty_blocks_after_bare_conditions() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let flag = true;
+        if flag {}
+
+        let off = false;
+        while off {}
+
+        let arr = [1, 2];
+        for v in arr {}
+
+        return 7;
+        "#;
+
+    let retval = Interpreter::eval(script, env)
+        .unwrap_or_else(|err| panic!("condition followed by empty block failed: {err:?}"))
+        .unwrap();
+    assert_eq!(retval, 7);
+}
