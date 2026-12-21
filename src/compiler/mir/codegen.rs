@@ -1014,6 +1014,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
     let mut instructions: Vec<Bytecode> = Vec::new();
     let mut symtab: BTreeMap<FunctionId, usize> = BTreeMap::new();
     let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
+    let mut function_names: BTreeMap<String, FunctionId> = BTreeMap::new();
     let mut debug_instructions: BTreeMap<usize, String> = BTreeMap::new();
     let mut span_map: BTreeMap<usize, SourceSpan> = BTreeMap::new();
 
@@ -1059,6 +1060,9 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         let bc_id = bytecode_function_id(func.id);
         symtab.insert(bc_id, func_offset);
         param_counts.insert(bc_id, func.signature.param_count);
+        if let Some(name) = &func.name {
+            function_names.insert(name.clone(), bc_id);
+        }
         offset += codes.len();
         instructions.extend(codes);
         span_map.extend(spans);
@@ -1069,6 +1073,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         constants,
         symtab,
         param_counts,
+        function_names,
         instructions,
         debug_instructions,
         source: None,

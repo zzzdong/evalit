@@ -159,6 +159,11 @@ impl Script {
         &self.module
     }
 
+    /// 拆出模块、环境与护栏配置，供 `Session::from_script` 接管。
+    pub(crate) fn into_parts(self) -> (Arc<crate::bytecode::Module>, Environment, Limits) {
+        (self.module, self.env, self.limits)
+    }
+
     /// 构造带护栏的 VM。
     fn build_vm(&self) -> VM {
         VM::new(self.module.clone(), self.env.clone()).with_limits(self.limits)

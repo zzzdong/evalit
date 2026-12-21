@@ -51,8 +51,8 @@
 `evalit` 是自有脚本语法的 toy 解释器（edition 2024，默认开启 `serde` feature，可用
 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
 `Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、
-`VM`/`Environment`/`Value`/`OwnedValue`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、
-`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成
+`VM`/`Session`/`Environment`/`Value`/`OwnedValue`/`Object`/`Null`/`HostObject`、
+`ToValue`/`FromValue`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成
 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物、挂护栏、
 或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`（接受
 `Into<OwnedValue>` 的宿主数据，每个 VM 物化独立一份）、`define_function`/`with_function`
@@ -85,7 +85,7 @@ Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 S
 `aot.rs`（Cranelift 预留接口与能力校验）。
 
 `Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab`
-记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
+记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
 这个「先主后函数」布局是 `compile_inner` 与 `Module::Display` 共同约定的，也是字节码 golden
 快照的比对基础：`tests/regression/bytecode_golden.rs` 只 dump constants / symtab /
 instructions，调试文本不进快照。
@@ -232,6 +232,14 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   `CannotSuspend`（消息指明 native callback），不能在递归栈里挂起。彻底去掉 Rust 递归属于 P1-E。
 - **错误**：`InvalidAwaitable { got }`、`AwaitableConsumed`、`AwaitableCancelled`、
   `CannotSuspend { message }`；host `reject` 原样携带 owned `RuntimeError`（不含 `Gc`）。
+- **宿主驱动会话 `Session`**：拥有一个 VM + `Arc<Module>`；`Session::new(module, env)` 会先验证，
+  `Session::from_script(script)` 接管 `Script` 的模块/环境/护栏。`Session::poll(cx, PollBudget)` /
+  `run().await` / `run_blocking()` 驱动主脚本（跨多次 poll 保持状态）；`call_function(name, args)`
+  按 `Module.function_names` 调用脚本具名函数（实参/返回值都是 `OwnedValue`，参数个数严格检查），
+  `get_global` / `set_global` 读写宿主全局（`Environment` 变量，脚本 `load_env` 可见；函数型全局
+  不能快照，返回错误）。**单活动约束**：`poll` 返回 `Pending` 期间（`is_pending()`）拒绝
+  `call_function`（`InvalidOperation`），必须驱动到 `Ready`；`Session` 无任务表/调度器，host
+  async 函数的 `Resolver` 由 tokio 任务或手动线程驱动（适配参考见 `tests/system/host_driven.rs`）。
 - **栈占用是硬约束**：tokio 工作线程默认 2MB 栈。`State.data_stack` 必须是 `Box<[Value]>`（堆上），
   **不能**内联回 `State`——否则移动一次 VM 就要在栈上拷 ~100KB。`tests/system/stack_usage.rs`
   把 128KB 预算钉死；native 回调递归另有 `MAX_NATIVE_CALL_DEPTH = 128` 上限。
@@ -323,7 +331,7 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 |---|---|---|---|
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在，秒级 |
 | 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 |
-| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `sandbox` / `stack_usage` |
+| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `host_driven` / `sandbox` / `stack_usage` |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier` |
 | 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |

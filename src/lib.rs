@@ -68,6 +68,7 @@ mod error;
 mod interpreter;
 mod runtime;
 mod script;
+mod session;
 
 pub use bytecode::{
     Bytecode, Constant, FunctionId, Module, Opcode, Operand, Primitive, Register, SourceLocation,
@@ -77,6 +78,7 @@ pub use compiler::{CompileError, CompileErrorKind, Compiler, VerifyError, compil
 pub use error::Error;
 pub use interpreter::{Interpreter, eval, eval_async};
 pub use script::Script;
+pub use session::Session;
 
 pub use runtime::{
     Environment, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,

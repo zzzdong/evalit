@@ -1687,6 +1687,53 @@ impl VM {
         Ok(())
     }
 
+    /// 按 `FunctionId` 构造脚本函数值（用于宿主 `Session::call_function` /
+    /// 低层 `VM::call_value`）；函数必须在 `symtab` 里。
+    pub fn function_value(&mut self, func_id: FunctionId) -> Result<Value, RuntimeError> {
+        if !self.program.symtab.contains_key(&func_id) {
+            return Err(RuntimeError::SymbolNotFound {
+                name: format!("function `{func_id}`"),
+            });
+        }
+        self.get_value(Operand::Symbol(func_id.as_usize() as u32))
+    }
+
+    /// 读取宿主全局（`Environment` 变量）的当前值，快照成 `OwnedValue`。
+    ///
+    /// `Session::get_global` 的底层实现；函数型全局不能快照成 owned 值，返回错误。
+    pub(crate) fn get_global_owned(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<OwnedValue>, RuntimeError> {
+        self.ensure_prepared()?;
+        match self.env.get(name) {
+            None => Ok(None),
+            Some(EnvVariable::Owned(value)) => Ok(Some(value.clone())),
+            Some(EnvVariable::Value(value)) => value.to_owned_value().map(Some),
+            Some(EnvVariable::Function(_)) => Err(RuntimeError::invalid_operation(
+                crate::bytecode::OperateKind::Call,
+                format!("global `{name}` is a function; use Session::call_function"),
+            )),
+            Some(EnvVariable::Deferred(_)) => Err(RuntimeError::internal(format!(
+                "global `{name}` was not materialized before execution"
+            ))),
+        }
+    }
+
+    /// 写入宿主全局（`Environment` 变量）的当前值；脚本里的 `load_env` 会读到新值。
+    pub(crate) fn set_global_owned(
+        &mut self,
+        name: &str,
+        value: OwnedValue,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_prepared()?;
+        let value = value.to_value(self)?;
+        self.env
+            .symbols
+            .insert(name.to_string(), EnvVariable::Value(value));
+        Ok(())
+    }
+
     fn get_value(&mut self, operand: Operand) -> Result<Value, RuntimeError> {
         match operand {
             Operand::Primitive(primitive) => Ok(Value::from_primitive(primitive)),

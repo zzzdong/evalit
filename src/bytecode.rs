@@ -46,6 +46,8 @@ pub struct Module {
     pub symtab: BTreeMap<FunctionId, usize>,
     /// 函数参数个数表（与 `symtab` 对齐）；供 `CallEx` / 函数对象做运行期参数个数检查。
     pub param_counts: BTreeMap<FunctionId, usize>,
+    /// 脚本函数名 → `FunctionId`（宿主按名字调用脚本函数；闭包/匿名函数无名字，不在表里）。
+    pub function_names: BTreeMap<String, FunctionId>,
     pub instructions: Vec<Bytecode>,
     /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
     pub debug_instructions: BTreeMap<usize, String>,
@@ -77,6 +79,7 @@ impl Module {
             constants,
             symtab,
             param_counts: BTreeMap::new(),
+            function_names: BTreeMap::new(),
             instructions,
             debug_instructions: BTreeMap::new(),
             source: None,
@@ -96,6 +99,11 @@ impl Module {
         self.source = Some(Arc::from(source));
         self.line_starts = line_starts;
         self
+    }
+
+    /// 按脚本函数名查 `FunctionId`（用于宿主 `Session::call_function`）。
+    pub fn function_id(&self, name: &str) -> Option<FunctionId> {
+        self.function_names.get(name).copied()
     }
 
     /// 返回包含 `pc` 的函数 id；主程序返回 `None`。

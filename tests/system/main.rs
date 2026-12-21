@@ -24,6 +24,7 @@ mod error_boundary;
 #[cfg(feature = "serde")]
 mod gateway_flow;
 mod gc_roots;
+mod host_driven;
 mod host_interop;
 mod owned_value;
 mod pipeline;
