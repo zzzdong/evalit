@@ -4,9 +4,12 @@
 //! `serde_json`，不依赖 `serde` feature（后者是 Rust 数据结构的桥接层）。
 //! 解析出的数组 / 对象在 VM 堆上分配，调用期间没有脚本回调，因此不需要额外钉根。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::runtime::{Object, RuntimeError, Value, vm::VM};
+use crate::runtime::gc::Gc;
+
+const MAX_JSON_DEPTH: usize = 128;
 
 /// JSON 文本 → 脚本值。
 pub(crate) fn parse(text: &str, vm: &mut VM) -> Result<Value, RuntimeError> {
@@ -60,7 +63,20 @@ pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, Run
 ///
 /// 与 `serde_bridge` 的 `Serialize` 实现保持同样的对象白名单：数组、map、
 /// table、普通对象、struct、字符串包装；函数 / promise 等无法映射到 JSON。
-fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
+pub(crate) fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
+    to_json_inner(value, &mut BTreeSet::new(), 0)
+}
+
+fn to_json_inner(
+    value: &Value,
+    visited: &mut BTreeSet<Gc<Object>>,
+    depth: usize,
+) -> Result<serde_json::Value, RuntimeError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RuntimeError::RangeError(format!(
+            "JSON nesting depth exceeds {MAX_JSON_DEPTH}"
+        )));
+    }
     match value {
         Value::Null => Ok(serde_json::Value::Null),
         Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
@@ -74,40 +90,46 @@ fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
             "a promise ({id}) cannot be serialized to JSON"
         ))),
         Value::Object(gc) => {
+            if !visited.insert(*gc) {
+                return Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::Call,
+                    "circular reference in JSON value",
+                ));
+            }
             let obj = gc.borrow();
-            match &*obj {
+            let result = match &*obj {
                 Object::Array(arr) => {
-                    let items = arr
-                        .iter()
-                        .map(to_json)
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut items = Vec::with_capacity(arr.len());
+                    for item in arr.iter() {
+                        items.push(to_json_inner(item, visited, depth + 1)?);
+                    }
                     Ok(serde_json::Value::Array(items))
                 }
                 Object::Map(map) => {
                     let mut fields = serde_json::Map::new();
                     for (key, item) in map.entries() {
-                        fields.insert(key, to_json(&item)?);
+                        fields.insert(key, to_json_inner(&item, visited, depth + 1)?);
                     }
                     Ok(serde_json::Value::Object(fields))
                 }
                 Object::Table(table) => {
                     let mut fields = serde_json::Map::new();
                     for (key, item) in table.string_entries() {
-                        fields.insert(key, to_json(&item)?);
+                        fields.insert(key, to_json_inner(&item, visited, depth + 1)?);
                     }
                     Ok(serde_json::Value::Object(fields))
                 }
                 Object::Ordinary(ordinary) => {
                     let mut fields = serde_json::Map::new();
                     for (key, item) in ordinary.properties() {
-                        fields.insert(key, to_json(&item)?);
+                        fields.insert(key, to_json_inner(&item, visited, depth + 1)?);
                     }
                     Ok(serde_json::Value::Object(fields))
                 }
                 Object::Struct(st) => {
                     let mut fields = serde_json::Map::new();
                     for (key, item) in st.entries() {
-                        fields.insert(key, to_json(&item)?);
+                        fields.insert(key, to_json_inner(&item, visited, depth + 1)?);
                     }
                     Ok(serde_json::Value::Object(fields))
                 }
@@ -116,7 +138,9 @@ fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
                     "a {} object cannot be serialized to JSON",
                     other.type_name()
                 ))),
-            }
+            };
+            visited.remove(gc);
+            result
         }
     }
 }

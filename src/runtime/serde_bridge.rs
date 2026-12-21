@@ -29,7 +29,8 @@
 //! [`from_value`] 从同一个 `Value` 读回即可看到改动。若需要脚本与宿主共享
 //! 同一份 Rust 数据（含方法调用），用 [`crate::HostObject`]。
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::Serialize;
@@ -43,6 +44,7 @@ use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, Serializer};
 use crate::RuntimeError;
 use crate::runtime::Object;
 use crate::runtime::Value;
+use crate::runtime::gc::Gc;
 use crate::runtime::vm::VM;
 
 impl ser::Error for RuntimeError {
@@ -67,16 +69,11 @@ pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, RuntimeError>
     T::deserialize(ValueDeserializer { value })
 }
 
-/// serde 错误 → 运行时错误（仅 JSON 边界使用）。
-fn serde_error(err: serde_json::Error) -> RuntimeError {
-    RuntimeError::internal(format!("serde error: {err}"))
-}
-
 pub use crate::runtime::json::json_to_value;
 
 /// 脚本值 → `serde_json::Value`（JSON 边界专用，或直接返回给宿主）。
 pub fn value_to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
-    serde_json::to_value(value).map_err(serde_error)
+    super::json::to_json(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +996,47 @@ impl<'de> VariantAccess<'de> for VariantAccessImpl {
 
 impl Serialize for Value {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const MAX_SERIALIZE_DEPTH: usize = 128;
+        struct State {
+            depth: usize,
+            visiting: BTreeSet<Gc<Object>>,
+        }
+        thread_local! {
+            static STATE: RefCell<State> = const {
+                RefCell::new(State {
+                    depth: 0,
+                    visiting: BTreeSet::new(),
+                })
+            };
+        }
+        struct Guard {
+            gc: Gc<Object>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                STATE.with(|state| {
+                    let mut state = state.borrow_mut();
+                    state.visiting.remove(&self.gc);
+                    state.depth = state.depth.saturating_sub(1);
+                });
+            }
+        }
+        fn enter(gc: Gc<Object>) -> Result<Guard, String> {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                if state.depth >= MAX_SERIALIZE_DEPTH {
+                    return Err(format!(
+                        "serialize nesting depth exceeds {MAX_SERIALIZE_DEPTH}"
+                    ));
+                }
+                if !state.visiting.insert(gc) {
+                    return Err("circular reference in value serialization".to_string());
+                }
+                state.depth += 1;
+                Ok(Guard { gc })
+            })
+        }
+
         match self {
             Value::Null => serializer.serialize_unit(),
             Value::Bool(b) => serializer.serialize_bool(*b),
@@ -1010,6 +1048,7 @@ impl Serialize for Value {
                 "a promise ({id}) cannot be serialized"
             ))),
             Value::Object(gc) => {
+                let _guard = enter(*gc).map_err(ser::Error::custom)?;
                 let obj = gc.borrow();
                 match &*obj {
                     Object::Array(arr) => {

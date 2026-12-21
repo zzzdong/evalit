@@ -593,4 +593,51 @@ fn global_json_errors() {
     assert!(matches!(err, evalit::Error::Runtime(_)));
     let err = Interpreter::eval("return json_stringify(len);", Environment::new()).unwrap_err();
     assert!(matches!(err, evalit::Error::Runtime(_)));
+    let err = Interpreter::eval(
+        "let o = {a = 1}; o[\"self\"] = o; return json_stringify(o);",
+        Environment::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, evalit::Error::Runtime(_)));
+    let err = Interpreter::eval(
+        "let a = [1]; let i = 0; while i < 300 { a = [a]; i += 1; } return json_stringify(a);",
+        Environment::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, evalit::Error::Runtime(_)));
+}
+
+#[test]
+fn native_method_bad_inputs_return_errors_instead_of_panicking() {
+    // 自合并会同时借用接收者，必须正常完成而不是 RefCell panic。
+    assert!(
+        Interpreter::eval("let m = {}; m.merge(m); return m.len();", Environment::new()).is_ok()
+    );
+    let value = Interpreter::eval("return [].last_index_of(\"a\");", Environment::new())
+        .expect("empty array last_index_of should return a value");
+    assert_eq!(value.unwrap(), Value::Int(-1));
+
+    // 负 pad 长度 / 空 pad / 无参 format / abs(i64::MIN) /
+    // 负 to_fixed 参数都必须返回 Err。
+    let scripts = [
+        "return \"\".pad_start(-1);",
+        "return \"\".pad_start(10, \"\");",
+        "return format();",
+        "return abs(-9223372036854775807 - 1);",
+        "return (1).to_fixed(-1);",
+    ];
+    for script in scripts {
+        assert!(
+            Interpreter::eval(script, Environment::new()).is_err(),
+            "script should fail without panicking: {script}"
+        );
+    }
+
+    assert_eq!(
+        eval("return \"\".pad_start(1, \"é\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "é"
+    );
 }

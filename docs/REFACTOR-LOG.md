@@ -37,3 +37,27 @@
   - 新增遮蔽、捕获命名函数、捕获递归、函数身份测试。
   - 偏差：新增了一个仅用于闭包自引用的 `LoadCurrentClosure` opcode；
     嵌套具名函数仍受既有语义/类型检查器不支持的限制（非本工作包引入）。
+
+- P0-E（部分）：加固内建方法、JSON 序列化与数值边界，脚本输入不再触发 panic。
+  - `pad_start`/`pad_end` 统一为 `pad_text`：按字符数补齐（多字节安全），负长度 / 空
+    填充串 / 目标超过 `MAX_PAD_TARGET_CHARS = 1_000_000` 返回运行时错误；原先按字节
+    截断可能切坏 UTF-8 或无限循环。
+  - `last_index_of` 在空字符串 / 空数组上先返回 `-1`，修复 `len - 1` 下溢 panic。
+  - `to_fixed`/`to_exponential`/`to_precision` 的精度参数限制在 `0..=100`，越界返回
+    运行时错误，避免巨量分配或非法格式。
+  - `merge` 先校验接收者类型并快照参数后释放共享借用再修改接收者：`m.merge(m)` 不再
+    `RefCell` panic；Map 合并 Table 遇到非字符串 key 返回 `InvalidArgument` 而非
+    `unwrap` panic；Table 写入错误向上传播。
+  - `format()` 无参不再索引 `args[0]` panic；`abs(i64::MIN)` 返回 `Overflow`。
+  - `runtime::json::to_json` 统一 JSON 边界（`json_stringify` 与
+    `serde_bridge::value_to_json`），加入循环引用检测（`BTreeSet<Gc<Object>>`）与
+    `MAX_JSON_DEPTH = 128` 深度上限；循环引用返回 invalid operation，超深返回
+    RangeError。`Serialize for Value` 也加线程局部深度 / 循环守卫，避免栈溢出。
+  - 新增 `native_method_bad_inputs_return_errors_instead_of_panicking` 与 JSON 循环 /
+    深层嵌套错误测试。
+  - 验证：`cargo test --all-targets --no-fail-fast` 全绿；`cargo test
+    --no-default-features` 全绿；`EVALIT_GC_STRESS=1 cargo test --test feature native`
+    全绿。
+  - 偏差：`pad_*` 从按字节改为按字符计数（与 JS `padStart`/`padEnd` 语义一致，
+    现有测试均为 ASCII 未受影响）；精度参数上限 100 为行为收紧；`to_json` 的 visited
+    集合在错误路径提前返回时不做回滚（每次调用新建集合，顶层返回即丢弃，无状态泄漏）。

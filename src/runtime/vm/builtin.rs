@@ -995,17 +995,9 @@ fn call_pad_start(
         .and_then(|v| v.as_string())
         .map(|s| s.as_ref().to_string())
         .unwrap_or_else(|| " ".to_string());
-    string_text(&receiver, |text| {
-        let mut result = text.to_string();
-        while result.len() < target_len as usize {
-            result.insert_str(0, &pad);
-            if result.len() > target_len as usize {
-                result.truncate(target_len as usize);
-            }
-        }
-        Value::String(Arc::from(result))
-    })
-    .ok_or_else(|| wrong_receiver(type_name, "pad_start"))
+    string_text(&receiver, |text| pad_text(text, target_len, &pad, true))
+        .ok_or_else(|| wrong_receiver(type_name, "pad_start"))?
+        .map(|text| Value::String(Arc::from(text)))
 }
 
 fn call_pad_end(
@@ -1024,17 +1016,52 @@ fn call_pad_end(
         .and_then(|v| v.as_string())
         .map(|s| s.as_ref().to_string())
         .unwrap_or_else(|| " ".to_string());
-    string_text(&receiver, |text| {
-        let mut result = text.to_string();
-        while result.len() < target_len as usize {
-            result.push_str(&pad);
-            if result.len() > target_len as usize {
-                result.truncate(target_len as usize);
-            }
-        }
-        Value::String(Arc::from(result))
-    })
-    .ok_or_else(|| wrong_receiver(type_name, "pad_end"))
+    string_text(&receiver, |text| pad_text(text, target_len, &pad, false))
+        .ok_or_else(|| wrong_receiver(type_name, "pad_end"))?
+        .map(|text| Value::String(Arc::from(text)))
+}
+
+const MAX_PAD_TARGET_CHARS: usize = 1_000_000;
+
+/// 按字符数补齐字符串；负长度、空填充串与超长目标返回错误而不是 panic/OOM。
+fn pad_text(
+    text: &str,
+    target_len: i64,
+    pad: &str,
+    start: bool,
+) -> Result<String, RuntimeError> {
+    let target_len = usize::try_from(target_len).map_err(|_| {
+        RuntimeError::invalid_operation(
+            crate::bytecode::OperateKind::Call,
+            "pad target length must be non-negative",
+        )
+    })?;
+    if target_len > MAX_PAD_TARGET_CHARS {
+        return Err(RuntimeError::RangeError(format!(
+            "pad target length {target_len} exceeds limit {MAX_PAD_TARGET_CHARS}"
+        )));
+    }
+    if pad.is_empty() {
+        return Err(RuntimeError::invalid_operation(
+            crate::bytecode::OperateKind::Call,
+            "pad string must not be empty",
+        ));
+    }
+
+    let current_len = text.chars().count();
+    if current_len >= target_len {
+        return Ok(text.to_string());
+    }
+    let need = target_len - current_len;
+    let mut padding = String::new();
+    for ch in pad.chars().cycle().take(need) {
+        padding.push(ch);
+    }
+    if start {
+        Ok(format!("{padding}{text}"))
+    } else {
+        Ok(format!("{text}{padding}"))
+    }
 }
 
 fn call_slice(
@@ -1204,6 +1231,9 @@ fn call_last_index_of(
         let chars: Vec<char> = text.chars().collect();
         let search_chars: Vec<char> = search.as_ref().chars().collect();
         let len = chars.len();
+        if len == 0 {
+            return Ok(Value::Int(-1));
+        }
         let mut from_idx = if from < 0 { len as i64 + from } else { from };
         from_idx = from_idx.min(len as i64 - 1).max(0);
         for i in (0..=from_idx as usize).rev() {
@@ -1221,6 +1251,9 @@ fn call_last_index_of(
             match &*obj {
                 Object::Array(arr) => {
                     let len = arr.len();
+                    if len == 0 {
+                        return Ok(Value::Int(-1));
+                    }
                     let mut from_idx = if from < 0 { len as i64 + from } else { from };
                     from_idx = from_idx.min(len as i64 - 1).max(0);
                     for i in (0..=from_idx as usize).rev() {
@@ -2089,13 +2122,14 @@ fn call_to_fixed(
     let fraction_digits = args[0]
         .as_int()
         .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let fraction_digits = format_digits(fraction_digits)?;
 
     match receiver {
         Value::Int(i) => {
-            let zeros = "0".repeat(fraction_digits as usize);
+            let zeros = "0".repeat(fraction_digits);
             Ok(Value::String(Arc::from(format!("{i}.{zeros}"))))
         }
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}", fraction_digits = fraction_digits as usize)))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}", fraction_digits = fraction_digits)))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2110,12 +2144,13 @@ fn call_to_exponential(
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
     let fraction_digits = args.get(0).and_then(|v| v.as_int()).unwrap_or(0);
+    let fraction_digits = format_digits(fraction_digits)?;
 
     match receiver {
         Value::Int(i) => {
-            Ok(Value::String(Arc::from(format!("{i:.fraction_digits$}e0", fraction_digits = fraction_digits as usize))))
+            Ok(Value::String(Arc::from(format!("{i:.fraction_digits$}e0", fraction_digits = fraction_digits))))
         }
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}e", fraction_digits = fraction_digits as usize)))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}e", fraction_digits = fraction_digits)))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2132,12 +2167,23 @@ fn call_to_precision(
     let precision = args[0]
         .as_int()
         .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let precision = format_digits(precision)?;
 
     match receiver {
-        Value::Int(i) => Ok(Value::String(Arc::from(format!("{i:.precision$}", precision = precision as usize)))),
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.precision$}", precision = precision as usize)))),
+        Value::Int(i) => Ok(Value::String(Arc::from(format!("{i:.precision$}", precision = precision)))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.precision$}", precision = precision)))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
+}
+
+fn format_digits(digits: i64) -> Result<usize, RuntimeError> {
+    if !(0..=100).contains(&digits) {
+        return Err(RuntimeError::invalid_operation(
+            crate::bytecode::OperateKind::Call,
+            format!("format precision must be within 0..=100, got {digits}"),
+        ));
+    }
+    Ok(digits as usize)
 }
 
 fn call_is_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
@@ -2190,56 +2236,61 @@ fn call_merge(
 
     match receiver {
         Value::Object(gc) => {
-            let mut obj = gc.borrow_mut();
-            match &mut *obj {
-                Object::Map(map) => {
-                    let other = &args[0];
-                    if let Value::Object(other_gc) = other {
-                        let other_obj = other_gc.borrow();
-                        match &*other_obj {
-                            Object::Map(other_map) => {
-                                for (key, value) in other_map.entries() {
-                                    map.set(key.clone(), value.clone());
-                                }
-                                Ok(Value::Null)
-                            }
-                            Object::Table(other_table) => {
-                                for (key, value) in other_table.value_entries() {
-                                    map.set(key.as_string().unwrap().as_ref().to_string(), value.clone());
-                                }
-                                Ok(Value::Null)
-                            }
-                            _ => Err(wrong_receiver(type_name, "Map")),
-                        }
-                    } else {
-                        Err(wrong_receiver(type_name, "Map"))
-                    }
-                }
-                Object::Table(table) => {
-                    let other = &args[0];
-                    if let Value::Object(other_gc) = other {
-                        let other_obj = other_gc.borrow();
-                        match &*other_obj {
-                            Object::Table(other_table) => {
-                                for (key, value) in other_table.value_entries() {
-                                    table.set(&key, value.clone()).ok();
-                                }
-                                Ok(Value::Null)
-                            }
-                            Object::Map(other_map) => {
-                                for (key, value) in other_map.entries() {
-                                    table.set_string(&key, value.clone()).ok();
-                                }
-                                Ok(Value::Null)
-                            }
-                            _ => Err(wrong_receiver(type_name, "Table")),
-                        }
-                    } else {
-                        Err(wrong_receiver(type_name, "Table"))
-                    }
-                }
-                _ => Err(wrong_receiver(type_name, "Map or Table")),
+            let receiver_is_map = matches!(&*gc.borrow(), Object::Map(_));
+            let receiver_is_table = matches!(&*gc.borrow(), Object::Table(_));
+            if !receiver_is_map && !receiver_is_table {
+                return Err(wrong_receiver(type_name, "Map or Table"));
             }
+
+            // 先对参数做快照并结束所有共享借用，再修改接收者；这样
+            // `m.merge(m)` 不会在 borrow_mut 期间再次 borrow。
+            let other = args[0].as_object().ok_or_else(|| {
+                wrong_receiver(type_name, if receiver_is_map { "Map" } else { "Table" })
+            })?;
+            let other_obj = other.borrow();
+            if receiver_is_map {
+                let entries: Vec<(String, Value)> = match &*other_obj {
+                    Object::Map(map) => map.entries().collect(),
+                    Object::Table(table) => table
+                        .value_entries()
+                        .into_iter()
+                        .map(|(key, value)| {
+                            let key = key.as_string().ok_or_else(|| {
+                                RuntimeError::invalid_argument::<String>(
+                                    0,
+                                    format!("table key must be a string, got {}", key.type_name()),
+                                )
+                            })?;
+                            Ok((key.as_ref().to_string(), value))
+                        })
+                        .collect::<Result<_, RuntimeError>>()?,
+                    _ => return Err(wrong_receiver(type_name, "Map")),
+                };
+                drop(other_obj);
+                let mut obj = gc.borrow_mut();
+                if let Object::Map(map) = &mut *obj {
+                    for (key, value) in entries {
+                        map.set(key, value);
+                    }
+                }
+            } else {
+                let entries: Vec<(Value, Value)> = match &*other_obj {
+                    Object::Table(table) => table.value_entries(),
+                    Object::Map(map) => map
+                        .entries()
+                        .map(|(key, value)| (Value::String(Arc::from(key)), value))
+                        .collect(),
+                    _ => return Err(wrong_receiver(type_name, "Table")),
+                };
+                drop(other_obj);
+                let mut obj = gc.borrow_mut();
+                if let Object::Table(table) = &mut *obj {
+                    for (key, value) in entries {
+                        table.set(&key, value)?;
+                    }
+                }
+            }
+            Ok(Value::Null)
         }
         _ => Err(wrong_receiver(type_name, "Map or Table")),
     }

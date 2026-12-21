@@ -361,7 +361,10 @@ fn call_format(
     _module: &Module,
 ) -> Result<Value, RuntimeError> {
     let Some(template) = args.first().and_then(|v| v.as_string()) else {
-        return Err(RuntimeError::invalid_argument::<String>(0, &args[0]));
+        return Err(RuntimeError::invalid_argument::<String>(
+            0,
+            args.first().unwrap_or(&Value::Null),
+        ));
     };
     let mut result = String::new();
     let mut rest = template.as_ref();
@@ -447,7 +450,10 @@ fn call_abs(
 ) -> Result<Value, RuntimeError> {
     expect_exact(args, 1)?;
     match &args[0] {
-        Value::Int(i) => Ok(Value::Int(i.abs())),
+        Value::Int(i) => i
+            .checked_abs()
+            .map(Value::Int)
+            .ok_or(RuntimeError::Overflow),
         Value::Float(f) => Ok(Value::Float(f.abs())),
         _ => Err(RuntimeError::invalid_argument::<i64>(0, &args[0])),
     }
