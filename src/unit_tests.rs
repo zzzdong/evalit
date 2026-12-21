@@ -11,12 +11,12 @@ mod bytecode {
     use crate::bytecode::*;
 
     #[test]
-    fn general_registers_are_sixteen_unique() {
+    fn general_registers_are_thirty_two_unique() {
         let regs = Register::general();
-        assert_eq!(regs.len(), 16);
-        assert_eq!(regs.iter().collect::<HashSet<_>>().len(), 16);
+        assert_eq!(regs.len(), 32);
+        assert_eq!(regs.iter().collect::<HashSet<_>>().len(), 32);
         assert_eq!(regs[0], Register::R0);
-        assert_eq!(regs[15], Register::R15);
+        assert_eq!(regs[31], Register::R31);
         assert_eq!(RETURN_REGISTER, Register::R0);
     }
 
@@ -24,12 +24,18 @@ mod bytecode {
     fn register_indices_and_display() {
         assert_eq!(Register::R0.as_usize(), 0);
         assert_eq!(Register::R15.as_usize(), 15);
+        assert_eq!(Register::R31.as_usize(), 31);
         assert_eq!(
             Register::small_general(),
-            [Register::R0, Register::R1, Register::R2, Register::R3]
+            [Register::R0, Register::R9, Register::R10, Register::R11]
         );
-        assert_eq!(Register::all().len(), 18);
+        assert_eq!(Register::allocatable().len(), 24);
+        assert_eq!(ARG_REGISTERS.len(), ARG_REGISTER_COUNT);
+        assert_eq!(ARG_REGISTERS[0], Register::R1);
+        assert_eq!(ARG_REGISTERS[7], Register::R8);
+        assert_eq!(Register::all().len(), 34);
         assert_eq!(Register::R0.to_string(), "r0");
+        assert_eq!(Register::R31.to_string(), "r31");
         assert_eq!(Register::Rsp.to_string(), "rsp");
         assert_eq!(Register::Rbp.to_string(), "rbp");
         assert_eq!(MIN_REQUIRED_REGISTER, 3);

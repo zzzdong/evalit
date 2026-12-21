@@ -512,6 +512,22 @@ pub enum Register {
     R13,
     R14,
     R15,
+    R16,
+    R17,
+    R18,
+    R19,
+    R20,
+    R21,
+    R22,
+    R23,
+    R24,
+    R25,
+    R26,
+    R27,
+    R28,
+    R29,
+    R30,
+    R31,
     /// Stack pointer
     Rsp,
     /// Base pointer
@@ -520,17 +536,31 @@ pub enum Register {
 
 /// 调用约定的返回值寄存器：类比 x86-64 的 RAX / AArch64 的 x0。
 ///
-/// 它是 16 个通用寄存器之一，不再是独立的伪寄存器。被调函数把返回值写进
-/// R0，调用点在 Call 之前负责把 R0 上可能存在的活跃值落回固定栈槽；
-/// 因此 R0 仍参与普通寄存器分配，只是被视为 caller-clobbered。
+/// R0 同时用于 CallEx/CallNative/CallMethod 的 callable/receiver：调用前
+/// 把 callable 放进 R0，被调函数返回时把结果写回 R0；R0 也是可分配寄存器，
+/// 调用点负责先把它上面的活跃值落回固定栈槽。
 pub const RETURN_REGISTER: Register = Register::R0;
+/// 实参寄存器个数：arg[i] 走 `ARG_REGISTERS[i]`，超出部分按旧式栈溢出传递。
+pub const ARG_REGISTER_COUNT: usize = 8;
+/// 实参寄存器：R1..R8（R0 保留给返回值/callable，不参与实参传递）。
+pub const ARG_REGISTERS: [Register; ARG_REGISTER_COUNT] = [
+    Register::R1,
+    Register::R2,
+    Register::R3,
+    Register::R4,
+    Register::R5,
+    Register::R6,
+    Register::R7,
+    Register::R8,
+];
 
 impl Register {
     pub fn as_usize(&self) -> usize {
         *self as usize
     }
 
-    pub fn general() -> [Register; 16] {
+    /// 全部 32 个通用寄存器（R0..R31），含实参寄存器。
+    pub fn general() -> [Register; 32] {
         [
             Register::R0,
             Register::R1,
@@ -548,34 +578,70 @@ impl Register {
             Register::R13,
             Register::R14,
             Register::R15,
+            Register::R16,
+            Register::R17,
+            Register::R18,
+            Register::R19,
+            Register::R20,
+            Register::R21,
+            Register::R22,
+            Register::R23,
+            Register::R24,
+            Register::R25,
+            Register::R26,
+            Register::R27,
+            Register::R28,
+            Register::R29,
+            Register::R30,
+            Register::R31,
         ]
     }
 
+    /// 通用寄存器分配池：R0（返回值/callable）与 R9..R31；R1..R8 专用于
+    /// 实参传递，不参与寄存器分配，避免调用点装载实参时覆盖临时值。
+    pub fn allocatable() -> [Register; 24] {
+        [
+            Register::R0,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+            Register::R12,
+            Register::R13,
+            Register::R14,
+            Register::R15,
+            Register::R16,
+            Register::R17,
+            Register::R18,
+            Register::R19,
+            Register::R20,
+            Register::R21,
+            Register::R22,
+            Register::R23,
+            Register::R24,
+            Register::R25,
+            Register::R26,
+            Register::R27,
+            Register::R28,
+            Register::R29,
+            Register::R30,
+            Register::R31,
+        ]
+    }
+
+    /// 单元测试/小型调用序列用的 4 个可分配寄存器。
     pub fn small_general() -> [Register; 4] {
-        [Register::R0, Register::R1, Register::R2, Register::R3]
+        [Register::R0, Register::R9, Register::R10, Register::R11]
     }
 
-    pub fn all() -> [Register; 18] {
-        [
-            Register::R0,
-            Register::R1,
-            Register::R2,
-            Register::R3,
-            Register::R4,
-            Register::R5,
-            Register::R6,
-            Register::R7,
-            Register::R8,
-            Register::R9,
-            Register::R10,
-            Register::R11,
-            Register::R12,
-            Register::R13,
-            Register::R14,
-            Register::R15,
-            Register::Rsp,
-            Register::Rbp,
-        ]
+    /// 全部寄存器（32 个通用 + Rsp/Rbp）。
+    pub fn all() -> [Register; 34] {
+        let mut all = [Register::R0; 34];
+        for (index, register) in Register::general().into_iter().enumerate() {
+            all[index] = register;
+        }
+        all[32] = Register::Rsp;
+        all[33] = Register::Rbp;
+        all
     }
 }
 
@@ -598,6 +664,22 @@ impl fmt::Display for Register {
             Register::R13 => write!(f, "r13"),
             Register::R14 => write!(f, "r14"),
             Register::R15 => write!(f, "r15"),
+            Register::R16 => write!(f, "r16"),
+            Register::R17 => write!(f, "r17"),
+            Register::R18 => write!(f, "r18"),
+            Register::R19 => write!(f, "r19"),
+            Register::R20 => write!(f, "r20"),
+            Register::R21 => write!(f, "r21"),
+            Register::R22 => write!(f, "r22"),
+            Register::R23 => write!(f, "r23"),
+            Register::R24 => write!(f, "r24"),
+            Register::R25 => write!(f, "r25"),
+            Register::R26 => write!(f, "r26"),
+            Register::R27 => write!(f, "r27"),
+            Register::R28 => write!(f, "r28"),
+            Register::R29 => write!(f, "r29"),
+            Register::R30 => write!(f, "r30"),
+            Register::R31 => write!(f, "r31"),
             Register::Rsp => write!(f, "rsp"),
             Register::Rbp => write!(f, "rbp"),
         }

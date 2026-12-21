@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::bytecode::{
-    Bytecode, Constant, ConstantId, FunctionId, Module, Opcode, Operand, Primitive,
-    RETURN_REGISTER, Register,
+    ARG_REGISTER_COUNT, ARG_REGISTERS, Bytecode, Constant, ConstantId, FunctionId, Module, Opcode,
+    Operand, Primitive, RETURN_REGISTER, Register,
 };
 use crate::compiler::regalloc::{Action, RegAlloc};
 
@@ -329,12 +329,14 @@ impl MirCodegen {
         match &inst.kind {
             MirInstKind::LoadArg { dst, index } => {
                 let dst_op = self.gen_value_operand(*dst)?;
-                let stack = self.reg_alloc.load_arg(*index);
-                self.codes.push(Bytecode::double(
-                    Opcode::Mov,
-                    dst_op,
-                    Operand::new_stack(stack),
-                ));
+                // 实参寄存器 R1..R8 不参与分配，因此按声明顺序发射 Mov 不会
+                // 覆盖尚未读取的其他实参寄存器；超出 8 个的实参走栈溢出槽。
+                let src = if *index < ARG_REGISTER_COUNT {
+                    Operand::Register(ARG_REGISTERS[*index])
+                } else {
+                    Operand::new_stack(self.reg_alloc.load_arg(*index))
+                };
+                self.emit_mov(dst_op, src);
             }
             MirInstKind::LoadConst { dst, constant } => {
                 let dst_op = self.gen_value_operand(*dst)?;
@@ -727,38 +729,112 @@ impl MirCodegen {
         Ok(())
     }
 
-    // ---------- 调用序列（与旧 Codegen 保持相同 regalloc 契约） ----------
+    // ---------- 调用序列（寄存器传参 ABI） ----------
+    //
+    // 约定：R0 = 返回值 / callable-receiver；R1..R8 = 实参寄存器；R9..R31 = 分配池。
+    // - 实参装载到 R1..R8（不占用分配池）；超出 8 个的实参按逆序 Push 到数据栈
+    //   （arg[8] 位于 rsp-1），由 callee 的 LoadArg 溢出路径或 `State::call_arg` 读取；
+    // - callable/receiver 在实参之后装入 R0，避免被实参求值/分配覆盖；
+    // - 调用前把所有调用后仍活跃的寄存器绑定落回固定栈槽并清空寄存器状态
+    //   （`Call*` 破坏全部通用寄存器），不再使用 Push/Pop 备份和 SubC 清参数；
+    // - 溢出实参才需要 `SubC rsp -= overflow` 清理。
 
-    /// 操作数已经被 Push/Mov 消费后，把其占用寄存器上的变量写回固定栈槽
-    /// 并释放绑定；后续操作数可以复用该寄存器。
-    fn release_operand_register(&mut self, operand: Operand) {
-        let Operand::Register(register) = operand else {
-            return;
-        };
-        if let Some(action) = self.reg_alloc.release_register_after_use(register) {
-            self.emit_actions(&[action]);
-        }
-        self.locked.retain(|locked| *locked != register);
-    }
-
-    /// 调用返回后：若 callable/receiver 绑定在寄存器上且调用后已死亡，丢弃该
-    /// 失效绑定，避免后续 `alloc` 把被 Call* 破坏的寄存器值 spill 到复用槽。
-    fn discard_operand_binding(&mut self, operand: Operand) {
-        if let Operand::Register(register) = operand {
-            self.reg_alloc.discard_dead_binding(register);
-        }
-    }
-
-    /// 逐个生成实参并立即 Push（按逆序，保证 arg0 位于栈顶）。
+    /// 操作数已搬运完成：解除本指令内的锁定，但保留寄存器绑定。
     ///
-    /// 不能先把所有实参都生成到寄存器再统一 Push：参数列表较长时会让
-    /// 大量操作数同时占用寄存器。
-    fn push_args(&mut self, args: &[MirOperand], ctx: &MirCodegenCtx<'_>) -> Result<(), String> {
-        for arg in args.iter().rev() {
+    /// 调用/捕获等序列中同一个值可能作为多个实参或在 callable 位置再次使用；
+    /// 立即释放/落槽会让后续 `gen_operand` 读到已复用或未更新的栈槽。绑定保留
+    /// 到调用前的 `spill_live_after_and_clear` 或块出口统一处理：仍活跃的值
+    /// 落回固定栈槽，死亡值直接丢弃。
+    fn unlock_operand_register(&mut self, operand: Operand) {
+        if let Operand::Register(register) = operand {
+            self.locked.retain(|locked| *locked != register);
+        }
+    }
+
+    /// 装载调用实参：前 8 个写入 R1..R8，其余逆序 Push 到数据栈；返回溢出个数。
+    fn emit_call_args(
+        &mut self,
+        args: &[MirOperand],
+        ctx: &MirCodegenCtx<'_>,
+    ) -> Result<usize, String> {
+        let overflow = args.len().saturating_sub(ARG_REGISTER_COUNT);
+        for arg in args.iter().skip(ARG_REGISTER_COUNT).rev() {
             let op = self.gen_operand(arg, ctx)?;
             self.codes.push(Bytecode::single(Opcode::Push, op));
-            self.release_operand_register(op);
+            self.unlock_operand_register(op);
         }
+        for (index, arg) in args.iter().take(ARG_REGISTER_COUNT).enumerate() {
+            let op = self.gen_operand(arg, ctx)?;
+            let target = Operand::Register(ARG_REGISTERS[index]);
+            self.emit_mov(target, op);
+            self.unlock_operand_register(op);
+        }
+        Ok(overflow)
+    }
+
+    /// 把 callable/receiver 装入 R0。
+    ///
+    /// - callable 已绑定在 R0：只需按活跃性处理 R0 绑定（值仍在 R0 中，不移动）；
+    /// - 绑定在其他寄存器：先腾出 R0，再把值搬到 R0；
+    /// - 未绑定/常量/函数引用：先腾出 R0，再求值并搬到 R0。
+    ///
+    /// 调用前 `spill_live_registers_for_call` 会处理所有剩余绑定；这里不释放
+    /// callable 的原绑定，避免同一值还出现在实参里时读到旧栈槽。
+    fn load_callable_into_r0(
+        &mut self,
+        operand: &MirOperand,
+        ctx: &MirCodegenCtx<'_>,
+    ) -> Result<(), String> {
+        if let MirOperand::Value(value) = operand
+            && self.reg_alloc.register_of(*value) == Some(RETURN_REGISTER)
+        {
+            // 值已经在 R0：spill_return_register 只处理绑定（活跃则落槽），
+            // R0 里的值保持不变，供 Call*/CallMethod 使用。
+            self.spill_return_register();
+            return Ok(());
+        }
+
+        if let MirOperand::Value(value) = operand
+            && let Some(register) = self.reg_alloc.register_of(*value)
+        {
+            self.spill_return_register();
+            self.emit_mov(
+                Operand::Register(RETURN_REGISTER),
+                Operand::Register(register),
+            );
+            self.unlock_operand_register(Operand::Register(register));
+            return Ok(());
+        }
+
+        self.spill_return_register();
+        let op = self.gen_operand(operand, ctx)?;
+        if op != Operand::Register(RETURN_REGISTER) {
+            self.emit_mov(Operand::Register(RETURN_REGISTER), op);
+        }
+        self.unlock_operand_register(op);
+        Ok(())
+    }
+
+    /// 调用前：把所有调用后仍活跃的寄存器绑定落回固定栈槽并清空绑定。
+    fn spill_live_registers_for_call(&mut self) {
+        self.locked.clear();
+        let actions = self.reg_alloc.spill_live_after_and_clear();
+        self.emit_actions(&actions);
+        self.locked.clear();
+    }
+
+    /// 调用返回：清理溢出实参，把 R0 结果写入目标寄存器。
+    fn finish_call(&mut self, overflow: usize, result: MirValueId) -> Result<(), String> {
+        if overflow > 0 {
+            self.codes.push(Bytecode::triple(
+                Opcode::SubC,
+                Operand::Register(Register::Rsp),
+                Operand::Register(Register::Rsp),
+                Operand::new_immd(overflow as isize),
+            ));
+        }
+        let result_reg = self.gen_operand_def(result)?;
+        self.emit_mov(result_reg, RETURN_REGISTER.into());
         Ok(())
     }
 
@@ -770,7 +846,7 @@ impl MirCodegen {
     ) -> Result<(), String> {
         let op = self.gen_operand(operand, ctx)?;
         self.codes.push(Bytecode::single(Opcode::Push, op));
-        self.release_operand_register(op);
+        self.unlock_operand_register(op);
         Ok(())
     }
 
@@ -781,40 +857,13 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        // 1. Backup used registers（不含 R0）。
-        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
-        for reg in in_use_registers.iter().copied() {
-            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
-        }
-
-        // 2. Push arguments onto the stack。
-        self.push_args(args, ctx)?;
-
-        self.spill_return_register();
-
-        // 3. Call：VM 的 open_frame 建帧，操作数是函数 id 立即数。
+        let overflow = self.emit_call_args(args, ctx)?;
+        self.spill_live_registers_for_call();
         self.codes.push(Bytecode::single(
             Opcode::Call,
             Operand::new_immd(bytecode_function_id(func).as_isize()),
         ));
-
-        // 4. Clean up arguments。
-        self.codes.push(Bytecode::triple(
-            Opcode::SubC,
-            Operand::Register(Register::Rsp),
-            Operand::Register(Register::Rsp),
-            Operand::new_immd(args.len() as isize),
-        ));
-
-        // 5. Restore backed-up registers。
-        for reg in in_use_registers.iter().rev().copied() {
-            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
-        }
-
-        // 6. Move return value to destination（alloc_def 避免 Restore 覆写 R0）。
-        let result_reg = self.gen_operand_def(result)?;
-        self.emit_mov(result_reg, RETURN_REGISTER.into());
-        Ok(())
+        self.finish_call(overflow, result)
     }
 
     fn gen_call_ex(
@@ -824,39 +873,14 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        // 先装填 callable：如果它绑定在某个活跃寄存器上，随后会被计入 backup；
-        // 若在 backup 之后才装载，调用会破坏该寄存器而 backup 无法恢复它。
-        let callable_op = self.gen_operand(callable, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
-        for reg in in_use_registers.iter().copied() {
-            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
-        }
-
-        self.push_args(args, ctx)?;
-
-        self.spill_return_register();
-
-        self.codes.push(Bytecode::double(
+        let overflow = self.emit_call_args(args, ctx)?;
+        self.load_callable_into_r0(callable, ctx)?;
+        self.spill_live_registers_for_call();
+        self.codes.push(Bytecode::single(
             Opcode::CallEx,
-            callable_op,
             Operand::new_immd(args.len() as isize),
         ));
-
-        self.codes.push(Bytecode::triple(
-            Opcode::SubC,
-            Operand::Register(Register::Rsp),
-            Operand::Register(Register::Rsp),
-            Operand::new_immd(args.len() as isize),
-        ));
-
-        for reg in in_use_registers.iter().rev().copied() {
-            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
-        }
-        self.discard_operand_binding(callable_op);
-
-        let result_reg = self.gen_operand_def(result)?;
-        self.emit_mov(result_reg, RETURN_REGISTER.into());
-        Ok(())
+        self.finish_call(overflow, result)
     }
 
     fn gen_call_native(
@@ -866,40 +890,14 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        // 原生函数（含宿主函数与内建回调）同样可能改写任意通用寄存器；
-        // 先装填 callable（绑定到活跃寄存器的值要进入 backup），再备份、压参、
-        // 调用、恢复（与 gen_call / gen_call_ex 一致）。
-        let callable_op = self.gen_operand(func, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
-        for reg in in_use_registers.iter().copied() {
-            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
-        }
-
-        self.push_args(args, ctx)?;
-
-        self.spill_return_register();
-
-        self.codes.push(Bytecode::double(
+        let overflow = self.emit_call_args(args, ctx)?;
+        self.load_callable_into_r0(func, ctx)?;
+        self.spill_live_registers_for_call();
+        self.codes.push(Bytecode::single(
             Opcode::CallNative,
-            callable_op,
             Operand::new_immd(args.len() as isize),
         ));
-
-        self.codes.push(Bytecode::triple(
-            Opcode::SubC,
-            Operand::Register(Register::Rsp),
-            Operand::Register(Register::Rsp),
-            Operand::new_immd(args.len() as isize),
-        ));
-
-        for reg in in_use_registers.iter().rev().copied() {
-            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
-        }
-        self.discard_operand_binding(callable_op);
-
-        let result_reg = self.gen_operand_def(result)?;
-        self.emit_mov(result_reg, RETURN_REGISTER.into());
-        Ok(())
+        self.finish_call(overflow, result)
     }
 
     fn gen_method_call(
@@ -910,19 +908,9 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        // 方法体可能回调脚本（map/filter/reduce 等）或进入宿主代码，
-        // 活跃寄存器必须在调用前备份、调用后恢复。先装填 receiver，确保
-        // 它若绑定在活跃寄存器上也会进入 backup（receiver 常跨调用存活，如循环里的数组）。
-        let callable_op = self.gen_operand(object, ctx)?;
-        let in_use_registers = self.reg_alloc.in_use_registers_live_after();
-        for reg in in_use_registers.iter().copied() {
-            self.codes.push(Bytecode::single(Opcode::Push, reg.into()));
-        }
-
-        self.push_args(args, ctx)?;
-
-        self.spill_return_register();
-
+        let overflow = self.emit_call_args(args, ctx)?;
+        self.load_callable_into_r0(object, ctx)?;
+        self.spill_live_registers_for_call();
         let method_key = match target {
             MirMethodTarget::Builtin(method) => Operand::new_immd(*method as isize),
             MirMethodTarget::Host(constant) => {
@@ -932,28 +920,12 @@ impl MirCodegen {
                 Operand::new_immd(-((const_id.as_usize() as isize) + 1))
             }
         };
-        self.codes.push(Bytecode::triple(
+        self.codes.push(Bytecode::double(
             Opcode::CallMethod,
-            callable_op,
             method_key,
             Operand::new_immd(args.len() as isize),
         ));
-
-        self.codes.push(Bytecode::triple(
-            Opcode::SubC,
-            Operand::Register(Register::Rsp),
-            Operand::Register(Register::Rsp),
-            Operand::new_immd(args.len() as isize),
-        ));
-
-        for reg in in_use_registers.iter().rev().copied() {
-            self.codes.push(Bytecode::single(Opcode::Pop, reg.into()));
-        }
-        self.discard_operand_binding(callable_op);
-
-        let result_reg = self.gen_operand_def(result)?;
-        self.emit_mov(result_reg, RETURN_REGISTER.into());
-        Ok(())
+        self.finish_call(overflow, result)
     }
 }
 
@@ -1039,7 +1011,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         BTreeMap<usize, Vec<usize>>,
     );
     let mut generate = |func: &MirFunction, offset: usize| -> Result<Generated, String> {
-        let mut codegen = MirCodegen::new(&Register::general());
+        let mut codegen = MirCodegen::new(&Register::allocatable());
         let codes = codegen.generate_function(func, module, &const_map)?;
         debug_instructions.extend(
             codegen

@@ -29,7 +29,8 @@ use super::{
     object::{ArrayObject, EnumObject, MapObject, StructObject, TableObject, TupleObject},
 };
 use crate::bytecode::{
-    Bytecode, Constant, FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register,
+    ARG_REGISTER_COUNT, ARG_REGISTERS, Bytecode, Constant, FunctionId, Module, Opcode, Operand,
+    RETURN_REGISTER, Register,
 };
 use root::{Root, RootStack};
 
@@ -760,8 +761,12 @@ impl VM {
         for value in &saved_registers {
             self.state.push(value.clone())?;
         }
-        for arg in args.iter().rev() {
+        // 寄存器传参 ABI：溢出实参逆序压栈，前 8 个写入 R1..R8。
+        for arg in args.iter().skip(ARG_REGISTER_COUNT).rev() {
             self.state.push(arg.clone())?;
+        }
+        for (index, arg) in args.iter().take(ARG_REGISTER_COUNT).enumerate() {
+            self.state.set_register(ARG_REGISTERS[index], arg.clone())?;
         }
 
         let result = (|| -> Result<Value, RuntimeError> {
@@ -1325,86 +1330,58 @@ impl VM {
                 }
             }
             Opcode::CallEx => {
-                // operands[1] 编码实参个数（codegen 已压入实参）；运行期据此做
-                // 参数个数检查，缺参/多参统一返回 InvalidArgumentCount。
-                let argc = operands[1].as_immd();
+                // 操作数：argc；callable 在 R0，实参在 R1..R8 / 溢出栈。
+                let argc = operands[0].as_immd();
                 if argc < 0 {
                     return Err(RuntimeError::internal("negative argument count"));
                 }
                 let argc = argc as usize;
-                match operands[0] {
-                    Operand::Symbol(sym) => {
-                        let func_id = FunctionId::new(sym);
-                        if let Some(expected) = self.function_param_count(func_id)
-                            && expected != argc
-                        {
-                            return Err(RuntimeError::invalid_argument_count(expected, argc));
+                let value = self.get_value(Operand::Register(RETURN_REGISTER))?;
+                let Value::Object(obj) = value else {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::Call,
+                        format!("value is not callable: {value:?}"),
+                    ));
+                };
+                // 先复制函数信息并释放 borrow；脚本函数开帧，原生函数直接调用。
+                let mut script_fn: Option<(FunctionId, usize)> = None;
+                let mut native_fn = None;
+                {
+                    let borrowed = obj.borrow();
+                    match &*borrowed {
+                        Object::Function(func) => {
+                            script_fn = Some((func.id, func.param_count));
                         }
-                        match self.function_entry(func_id) {
-                            Some(location) => {
-                                self.state.open_frame(location)?;
-                                return Ok(());
-                            }
-                            None => {
-                                return Err(RuntimeError::SymbolNotFound {
-                                    name: format!("{sym}"),
-                                });
-                            }
-                        }
-                    }
-                    Operand::Register(_) | Operand::Stack(_) => {
-                        let value = self.get_value(operands[0])?;
-                        let Value::Object(obj) = value else {
+                        Object::NativeFunction(nf) => native_fn = Some(nf.clone()),
+                        other => {
                             return Err(RuntimeError::invalid_operation(
                                 crate::bytecode::OperateKind::Call,
-                                format!("value is not callable: {value:?}"),
+                                format!("{} is not callable", other.type_name()),
                             ));
-                        };
-                        // 先复制函数信息并释放 borrow；脚本函数开帧，原生函数直接调用。
-                        let mut script_fn: Option<(FunctionId, usize)> = None;
-                        let mut native_fn = None;
-                        {
-                            let borrowed = obj.borrow();
-                            match &*borrowed {
-                                Object::Function(func) => {
-                                    script_fn = Some((func.id, func.param_count));
-                                }
-                                Object::NativeFunction(nf) => native_fn = Some(nf.clone()),
-                                other => {
-                                    return Err(RuntimeError::invalid_operation(
-                                        crate::bytecode::OperateKind::Call,
-                                        format!("{} is not callable", other.type_name()),
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some((func_id, param_count)) = script_fn {
-                            if param_count != argc {
-                                return Err(RuntimeError::invalid_argument_count(
-                                    param_count,
-                                    argc,
-                                ));
-                            }
-                            match self.function_entry(func_id) {
-                                Some(location) => {
-                                    self.state.open_frame_with_closure(location, Some(obj))?;
-                                    return Ok(());
-                                }
-                                None => {
-                                    return Err(RuntimeError::SymbolNotFound {
-                                        name: format!("{func_id:?}"),
-                                    });
-                                }
-                            }
-                        }
-                        if let Some(nf) = native_fn {
-                            let args = self.take_call_args(argc)?;
-                            let program = self.program.clone();
-                            let ret = nf.call(self, Value::Null, args.as_slice(), &program)?;
-                            self.state.set_register(RETURN_REGISTER, ret)?;
                         }
                     }
-                    _ => return Err(RuntimeError::invalid_operand(operands[0])),
+                }
+                if let Some((func_id, param_count)) = script_fn {
+                    if param_count != argc {
+                        return Err(RuntimeError::invalid_argument_count(param_count, argc));
+                    }
+                    match self.function_entry(func_id) {
+                        Some(location) => {
+                            self.state.open_frame_with_closure(location, Some(obj))?;
+                            return Ok(());
+                        }
+                        None => {
+                            return Err(RuntimeError::SymbolNotFound {
+                                name: format!("{func_id:?}"),
+                            });
+                        }
+                    }
+                }
+                if let Some(nf) = native_fn {
+                    let args = self.take_call_args(argc)?;
+                    let program = self.program.clone();
+                    let ret = nf.call(self, Value::Null, args.as_slice(), &program)?;
+                    self.state.set_register(RETURN_REGISTER, ret)?;
                 }
             }
 
@@ -2043,8 +2020,15 @@ impl VM {
                     });
                 };
                 let saved_rsp = self.state.rsp;
-                for arg in args.iter().rev() {
+                // 溢出实参先逆序压栈（arg[8] 位于栈顶），再把前 8 个装入实参寄存器。
+                for arg in args.iter().skip(ARG_REGISTER_COUNT).rev() {
                     if let Err(err) = self.state.push(arg.clone()) {
+                        self.state.rsp = saved_rsp;
+                        return Err(err);
+                    }
+                }
+                for (index, arg) in args.iter().take(ARG_REGISTER_COUNT).enumerate() {
+                    if let Err(err) = self.state.set_register(ARG_REGISTERS[index], arg.clone()) {
                         self.state.rsp = saved_rsp;
                         return Err(err);
                     }
@@ -2408,9 +2392,10 @@ impl VM {
 
     /// `CallMethod` 执行：内建回调方法转续体；其余同步调用后推进 pc。
     fn exec_call_method_step(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
-        let object = self.get_value(operands[0])?;
-        let method_key = operands[1].as_immd();
-        let arg_count = operands[2].as_immd() as usize;
+        // 操作数：method_key, argc；receiver 在 R0，实参在 R1..R8 / 溢出栈。
+        let object = self.get_value(Operand::Register(RETURN_REGISTER))?;
+        let method_key = operands[0].as_immd();
+        let arg_count = operands[1].as_immd() as usize;
         let args = self.take_call_args(arg_count)?;
 
         if method_key >= 0 {
@@ -2443,8 +2428,9 @@ impl VM {
 
     /// `CallNative` 执行：内建 `pcall` 转续体；其余同步调用后推进 pc。
     fn exec_call_native_step(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
-        let func = self.get_value(operands[0])?;
-        let arg_count = operands[1].as_immd() as usize;
+        // 操作数：argc；callable 在 R0，实参在 R1..R8 / 溢出栈。
+        let func = self.get_value(Operand::Register(RETURN_REGISTER))?;
+        let arg_count = operands[0].as_immd() as usize;
         let Value::Object(native_obj) = func else {
             return Err(RuntimeError::invalid_operand(operands[0]));
         };
@@ -2468,12 +2454,13 @@ impl VM {
 
     /// `CallEx` 的原生 `pcall` 值调用也走续体；不是则返回 `false` 交给常规路径。
     fn try_start_call_ex_pcall(&mut self, inst: &Bytecode) -> Result<bool, RuntimeError> {
-        let argc = inst.operands[1].as_immd();
+        let argc = inst.operands[0].as_immd();
         if argc < 0 {
             return Err(RuntimeError::internal("negative argument count"));
         }
         let argc = argc as usize;
-        let callable = self.get_value(inst.operands[0])?;
+        // 操作数：argc；callable 在 R0。
+        let callable = self.get_value(Operand::Register(RETURN_REGISTER))?;
         let Value::Object(obj) = &callable else {
             return Ok(false);
         };
@@ -2607,12 +2594,7 @@ impl VM {
                 if let Some(cached) = self.function_cache.get(&func_id) {
                     return Ok(Value::Object(*cached));
                 }
-                let param_count = self
-                    .program
-                    .param_counts
-                    .get(&func_id)
-                    .copied()
-                    .unwrap_or(0);
+                let param_count = self.function_param_count(func_id).unwrap_or(0);
                 let gc = self
                     .heap
                     .alloc(Object::Function(super::object::FunctionObject::new(
@@ -3101,8 +3083,9 @@ pub struct State {
     /// VM（`VM::new` 的返回值、`Script::build_vm`、异步 future 的状态机……）
     /// 都要在栈上拷贝这么多，直接把 tokio 工作线程的 2MB 栈撑爆。
     pub data_stack: Box<[Value]>,
-    /// 16 个通用寄存器（R0..R15）；Rsp/Rbp 是栈寻址伪寄存器，不在寄存器文件里。
-    pub registers: [Value; 16],
+    /// 32 个通用寄存器（R0..R31）；Rsp/Rbp 是栈寻址伪寄存器，不在寄存器文件里。
+    /// R1..R8 是调用约定实参寄存器，R0 是返回值/callable，其余为分配池。
+    pub registers: [Value; 32],
     frames: Vec<Frame>,
     /// 主程序入口 `AddC rsp += n` 分配的局部槽数量（主程序没有 Frame）。
     main_stack_size: usize,
@@ -3239,13 +3222,20 @@ impl State {
         }
     }
 
-    /// 实参按逆序压栈，arg0 最后入栈：`arg[i]` 位于 `rsp - 1 - i`
-    /// （等价于旧实现建帧后的 `[rbp - (i+1)]`）。
+    /// 读取当前调用的第 `index` 个实参。
+    ///
+    /// 寄存器传参 ABI：`arg[i]`（i < 8）在 `ARG_REGISTERS[i]`（R1..R8）；超出
+    /// 8 个的溢出实参按逆序压栈，arg[8] 位于 `rsp - 1`，arg[i] 位于
+    /// `rsp - 1 - (i - 8)`。调用方/被调帧的 `rbp` 在溢出实参之上。
     pub fn call_arg(&self, index: usize, argc: usize) -> Result<Value, RuntimeError> {
         if index >= argc {
             return Err(RuntimeError::internal("argument index out of range"));
         }
-        let Some(pos) = self.rsp.checked_sub(index + 1) else {
+        if let Some(register) = ARG_REGISTERS.get(index) {
+            return self.get_register(*register);
+        }
+        let overflow = index - ARG_REGISTER_COUNT;
+        let Some(pos) = self.rsp.checked_sub(overflow + 1) else {
             return Err(RuntimeError::StackOverflow);
         };
         if pos >= STACK_MAX {
@@ -3352,9 +3342,9 @@ mod state_tests {
     use super::*;
 
     #[test]
-    fn register_file_is_sixteen_general_registers() {
+    fn register_file_is_thirty_two_general_registers() {
         let mut state = State::new();
-        assert_eq!(state.registers.len(), 16);
+        assert_eq!(state.registers.len(), 32);
         assert_eq!(RETURN_REGISTER, Register::R0);
         assert!(matches!(
             state.get_register(Register::Rsp),
@@ -3364,9 +3354,9 @@ mod state_tests {
             state.set_register(Register::Rbp, Value::Null),
             Err(RuntimeError::InvalidRegisterAccess(_))
         ));
-        assert!(state.set_register(Register::R15, Value::Int(5)).is_ok());
+        assert!(state.set_register(Register::R31, Value::Int(5)).is_ok());
         assert_eq!(
-            format!("{}", state.get_register(Register::R15).unwrap()),
+            format!("{}", state.get_register(Register::R31).unwrap()),
             "5"
         );
     }
@@ -3402,16 +3392,26 @@ mod state_tests {
     }
 
     #[test]
-    fn call_args_are_rsp_relative_and_bounded() {
+    fn call_args_use_argument_registers_with_stack_overflow() {
         let mut state = State::new();
-        for i in 1..=3i64 {
-            state.push(Value::Int(i)).unwrap();
+        for (index, register) in ARG_REGISTERS.iter().enumerate() {
+            state
+                .set_register(*register, Value::Int(index as i64 + 1))
+                .unwrap();
         }
-        // arg0 最后入栈，因此位于 rsp-1。
-        assert_eq!(format!("{}", state.call_arg(0, 3).unwrap()), "3");
-        assert_eq!(format!("{}", state.call_arg(1, 3).unwrap()), "2");
-        assert_eq!(format!("{}", state.call_arg(2, 3).unwrap()), "1");
-        assert!(state.call_arg(3, 3).is_err());
+        // 溢出实参按逆序压栈：arg9 先入栈，arg8 后入栈（位于 rsp-1）。
+        state.push(Value::Int(90)).unwrap();
+        state.push(Value::Int(80)).unwrap();
+
+        for index in 0..ARG_REGISTER_COUNT {
+            assert_eq!(
+                format!("{}", state.call_arg(index, 10).unwrap()),
+                format!("{}", index + 1)
+            );
+        }
+        assert_eq!(format!("{}", state.call_arg(8, 10).unwrap()), "80");
+        assert_eq!(format!("{}", state.call_arg(9, 10).unwrap()), "90");
+        assert!(state.call_arg(10, 10).is_err());
     }
 
     #[test]

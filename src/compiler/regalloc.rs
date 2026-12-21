@@ -29,7 +29,7 @@ use std::{
 use log::trace;
 
 use crate::{
-    bytecode::{MIN_REQUIRED_REGISTER, RETURN_REGISTER, Register},
+    bytecode::{ARG_REGISTER_COUNT, MIN_REQUIRED_REGISTER, RETURN_REGISTER, Register},
     compiler::mir::{
         cfg::MirBlockLayout,
         ids::{MirBlockId, MirValueId},
@@ -408,35 +408,15 @@ impl RegAlloc {
         }
     }
 
+    /// 溢出实参在 `[rbp - 1 - (arg - ARG_REGISTER_COUNT)]` 的栈偏移；
+    /// 仅 `arg >= ARG_REGISTER_COUNT` 时使用（前 8 个走实参寄存器）。
     pub fn load_arg(&mut self, arg: usize) -> isize {
-        0 - ((arg as isize) + 1)
+        0 - (((arg - ARG_REGISTER_COUNT) as isize) + 1)
     }
 
-    /// 调用点需要备份的寄存器。返回值寄存器是 caller-clobbered：调用前由
-    /// `spill_return_register` 落栈，调用后不能再 Pop 回来覆盖返回值。
-    pub fn in_use_registers(&self) -> Vec<Register> {
-        self.reg_set
-            .registers
-            .iter()
-            .filter(|reg| reg.variable.is_some() && reg.register != RETURN_REGISTER)
-            .map(|reg| reg.register)
-            .collect()
-    }
-
-    /// 调用备份集：只保留**当前指令之后仍活跃**的绑定（并排除 R0）。
-    ///
-    /// 仅作为本次实参/callable/receiver 使用、调用后即死的值已经被消费，不需要
-    /// Push/Pop 备份；调用点仍会按活跃性决定是否落槽。空集是常见情况（叶子调用）。
-    pub fn in_use_registers_live_after(&self) -> Vec<Register> {
-        let next = self.position + 1;
-        self.in_use_registers()
-            .into_iter()
-            .filter(|register| {
-                self.reg_set
-                    .holder(*register)
-                    .is_some_and(|var| self.is_live_at(var, next))
-            })
-            .collect()
+    /// 某个 SSA 变量当前是否绑定在寄存器上（用于调用点复用已装载的 callable）。
+    pub fn register_of(&self, var: MirValueId) -> Option<Register> {
+        self.reg_set.find(var)
     }
 
     pub fn stack_size(&self) -> usize {
@@ -514,31 +494,28 @@ impl RegAlloc {
         })
     }
 
-    /// 操作数被消费后释放寄存器：只有调用后仍活跃的变量才写回固定栈槽。
+    /// 调用前：把所有调用后仍活跃的寄存器绑定写回固定栈槽并清空绑定。
     ///
-    /// 实参/捕获/枚举字段等 Push 后即消费的值如果调用后已死亡，只需要解除绑定，
-    /// 不能把旧值 spill 到可能已被复用给别的活跃值的栈槽。
-    pub fn release_register_after_use(&mut self, register: Register) -> Option<Action> {
-        let var = self.reg_set.holder(register)?;
-        self.reg_set.release(var);
-        if !self.is_live_at(var, self.position + 1) {
-            return None;
+    /// `Call*` 破坏全部通用寄存器；调用方不再 Push/Pop 备份，而是把活跃值
+    /// 落回各自的固定栈槽（之后使用点按 alloc 的 Restore 恢复），并清空
+    /// 寄存器绑定状态。死亡绑定直接丢弃，不写回可能已复用的栈槽。
+    pub fn spill_live_after_and_clear(&mut self) -> Vec<Action> {
+        let next = self.position + 1;
+        let holds = self.reg_set.registers.clone();
+        let mut actions = Vec::new();
+        for hold in holds {
+            if let Some(var) = hold.variable
+                && self.is_live_at(var, next)
+            {
+                let stack = self.stack_slot(var);
+                actions.push(Action::Spill {
+                    register: hold.register,
+                    stack,
+                });
+            }
         }
-        let stack = self.stack_slot(var);
-        Some(Action::Spill { register, stack })
-    }
-
-    /// 调用返回后丢弃已死亡的 callable/receiver 绑定。
-    ///
-    /// `Call*` 破坏全部通用寄存器；若该寄存器上的变量调用后不再活跃，绑定必须
-    /// 直接解除（不能 spill：寄存器里已经是返回值/垃圾，且栈槽可能已复用）。
-    pub fn discard_dead_binding(&mut self, register: Register) {
-        let Some(var) = self.reg_set.holder(register) else {
-            return;
-        };
-        if !self.is_live_at(var, self.position + 1) {
-            self.reg_set.release(var);
-        }
+        self.reg_set.clear();
+        actions
     }
 
     /// 块出口：把当前绑定在寄存器中的变量全部写回各自的固定栈槽。
@@ -937,49 +914,6 @@ mod tests {
     }
 
     #[test]
-    fn call_backup_includes_only_values_live_after_call() {
-        let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let live = MirValueId::new(0);
-        let arg_only = MirValueId::new(1);
-        mark_live(&mut ra, live, &[0, 1]);
-        mark_live(&mut ra, arg_only, &[0]);
-        ra.stack_slot(live);
-        ra.stack_slot(arg_only);
-        ra.liveness.set_register(live, Register::R1);
-        ra.liveness.set_register(arg_only, Register::R2);
-
-        ra.alloc(live, &[]).expect("alloc live");
-        ra.alloc(arg_only, &[]).expect("alloc arg_only");
-        assert_eq!(ra.in_use_registers_live_after(), vec![Register::R1]);
-    }
-
-    #[test]
-    fn release_after_use_spills_only_if_live_after() {
-        let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let live = MirValueId::new(0);
-        let arg_only = MirValueId::new(1);
-        mark_live(&mut ra, live, &[0, 1]);
-        mark_live(&mut ra, arg_only, &[0]);
-        ra.stack_slot(live);
-        ra.stack_slot(arg_only);
-        ra.liveness.set_register(live, Register::R1);
-        ra.liveness.set_register(arg_only, Register::R2);
-
-        ra.alloc(live, &[]).expect("alloc live");
-        ra.alloc(arg_only, &[]).expect("alloc arg_only");
-
-        // 参数取用后已死亡：只释放绑定，不写回栈槽。
-        assert!(ra.release_register_after_use(Register::R2).is_none());
-        assert!(ra.reg_set.find(arg_only).is_none());
-        // 取用后仍活跃：必须写回栈槽。
-        match ra.release_register_after_use(Register::R1) {
-            Some(Action::Spill { register, .. }) => assert_eq!(register, Register::R1),
-            _ => panic!("expected a spill for the live value"),
-        }
-        assert!(ra.reg_set.find(live).is_none());
-    }
-
-    #[test]
     fn alloc_def_does_not_restore() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
         let v0 = MirValueId::new(0);
@@ -1014,20 +948,27 @@ mod tests {
     }
 
     #[test]
-    fn backup_list_excludes_the_return_register() {
+    fn spill_live_after_and_clear_saves_only_live_values() {
         let mut ra = RegAlloc::new(&Register::general()[..4]);
-        let v0 = MirValueId::new(0);
-        let v1 = MirValueId::new(1);
-        ra.stack_slot(v0);
-        ra.stack_slot(v1);
-        ra.liveness.set_register(v0, RETURN_REGISTER);
-        ra.liveness.set_register(v1, Register::R1);
-        ra.alloc(v0, &[]).expect("alloc v0");
-        ra.alloc(v1, &[]).expect("alloc v1");
+        let live = MirValueId::new(0);
+        let dead = MirValueId::new(1);
+        mark_live(&mut ra, live, &[0, 1]);
+        mark_live(&mut ra, dead, &[0]);
+        ra.stack_slot(live);
+        ra.stack_slot(dead);
+        ra.liveness.set_register(live, Register::R1);
+        ra.liveness.set_register(dead, Register::R2);
+        ra.alloc(live, &[]).expect("alloc live");
+        ra.alloc(dead, &[]).expect("alloc dead");
 
-        let in_use = ra.in_use_registers();
-        assert!(!in_use.contains(&RETURN_REGISTER));
-        assert!(in_use.contains(&Register::R1));
+        let actions = ra.spill_live_after_and_clear();
+        assert_eq!(actions.len(), 1);
+        match actions[0] {
+            Action::Spill { register, .. } => assert_eq!(register, Register::R1),
+            other => panic!("expected Spill, got {other:?}"),
+        }
+        assert!(ra.reg_set.find(live).is_none());
+        assert!(ra.reg_set.find(dead).is_none());
     }
 
     #[test]

@@ -17,7 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::bytecode::{FunctionId, Module, Opcode, Operand, RETURN_REGISTER, Register};
+use crate::bytecode::{
+    ARG_REGISTER_COUNT, ARG_REGISTERS, FunctionId, Module, Opcode, Operand, RETURN_REGISTER,
+    Register,
+};
 use crate::runtime::vm::STACK_MAX;
 
 /// 字节码验证错误。
@@ -206,6 +209,32 @@ impl<'a> Verifier<'a> {
     }
 
     /// 检查常量下标、函数符号、方法键等“立即数语义”。
+    /// 某条调用指令会读取的实参寄存器（R1..R8 中前 argc 个）。
+    fn call_argument_registers(&self, opcode: Opcode, operands: &[Operand; 3]) -> Vec<Register> {
+        let argc = match opcode {
+            Opcode::Call => {
+                let function = operands[0].as_immd();
+                if function < 0 {
+                    0
+                } else {
+                    self.module
+                        .param_counts
+                        .get(&FunctionId::new(function as u32))
+                        .copied()
+                        .unwrap_or(0)
+                }
+            }
+            Opcode::CallEx | Opcode::CallNative => operands[0].as_immd().max(0) as usize,
+            Opcode::CallMethod => operands[1].as_immd().max(0) as usize,
+            _ => return Vec::new(),
+        };
+        ARG_REGISTERS
+            .iter()
+            .take(argc.min(ARG_REGISTER_COUNT))
+            .copied()
+            .collect()
+    }
+
     fn check_operand_bounds(
         &self,
         pc: usize,
@@ -233,7 +262,9 @@ impl<'a> Verifier<'a> {
             Opcode::MakeStruct | Opcode::MakeEnum => check_constant(operands[1])?,
             Opcode::Trap => check_constant(operands[0])?,
             Opcode::CallMethod => {
-                let key = expect_immd(pc, operands[1])?;
+                // 操作数：method_key, argc；receiver 与实参分别由 R0、R1..R8 传递。
+                let key = expect_immd(pc, operands[0])?;
+                let _argc = expect_immd(pc, operands[1])?;
                 if key < 0 {
                     // 负数编码宿主方法常量下标的补码。
                     check_constant(Operand::new_immd(-(key + 1)))?;
@@ -246,12 +277,9 @@ impl<'a> Verifier<'a> {
                     return Err(VerifyError::UnknownFunction { pc, function });
                 }
             }
-            Opcode::CallEx => {
-                if let Operand::Symbol(function) = operands[0]
-                    && !self.module.symtab.contains_key(&FunctionId::new(function))
-                {
-                    return Err(VerifyError::UnknownFunction { pc, function });
-                }
+            Opcode::CallEx | Opcode::CallNative => {
+                // 操作数：argc；callable 由 R0 传递，实参由 R1..R8 传递。
+                let _argc = expect_immd(pc, operands[0])?;
             }
             _ => {}
         }
@@ -317,10 +345,27 @@ impl<'a> Verifier<'a> {
         // 主程序入口与所有函数入口都从「栈高 0、寄存器全空」开始。
         let mut heights: BTreeMap<usize, isize> = BTreeMap::new();
         let mut in_regs: BTreeMap<usize, BTreeSet<Register>> = BTreeMap::new();
+        let entry_ids: BTreeMap<usize, FunctionId> = self
+            .module
+            .symtab
+            .iter()
+            .map(|(id, entry)| (*entry, *id))
+            .collect();
         let mut worklist: Vec<(usize, isize, BTreeSet<Register>)> = self
             .entries
             .iter()
-            .map(|&entry| (entry, 0isize, BTreeSet::new()))
+            .map(|&entry| {
+                // 脚本函数入口：实参寄存器 R1..R8 已由调用方写入（按声明参数个数）。
+                // 溢出到栈的实参不占寄存器，由 LoadArg 的栈槽路径读取。
+                let mut initial = BTreeSet::new();
+                if let Some(id) = entry_ids.get(&entry) {
+                    let count = self.module.param_counts.get(id).copied().unwrap_or(0);
+                    for register in ARG_REGISTERS.iter().take(count.min(ARG_REGISTER_COUNT)) {
+                        initial.insert(*register);
+                    }
+                }
+                (entry, 0isize, initial)
+            })
             .collect();
 
         while let Some((pc, height, written)) = worklist.pop() {
@@ -360,6 +405,13 @@ impl<'a> Verifier<'a> {
                     && !written.contains(&reg)
                 {
                     return Err(VerifyError::UninitializedRegister { pc, register: reg });
+                }
+            }
+
+            // 调用实参：R1..R8 按 arg 顺序必须已由调用方写入。
+            for register in self.call_argument_registers(opcode, &inst.operands) {
+                if !written.contains(&register) {
+                    return Err(VerifyError::UninitializedRegister { pc, register });
                 }
             }
 
@@ -514,10 +566,10 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         Opcode::PropSet => vec![operands[0], operands[2]],
         Opcode::TypeTag => vec![operands[1]],
         Opcode::EnumField => vec![operands[1]],
-        // 调用
-        Opcode::CallEx => vec![operands[0]],
-        Opcode::CallNative => vec![operands[0]],
-        Opcode::CallMethod => vec![operands[0]],
+        // 调用：callable/receiver 统一在 R0，实参在 R1..R8（见 call_argument_registers）。
+        Opcode::CallEx | Opcode::CallNative | Opcode::CallMethod => {
+            vec![Operand::Register(RETURN_REGISTER)]
+        }
         // 迭代 / 异步
         Opcode::MakeIter => vec![operands[1]],
         Opcode::IterNext => vec![operands[2]],
@@ -848,15 +900,10 @@ mod tests {
         let module = module(vec![
             Bytecode::double(
                 Opcode::Mov,
-                reg(Register::R1),
+                reg(Register::R0),
                 Operand::Primitive(Primitive::Null),
             ),
-            Bytecode::triple(
-                Opcode::CallMethod,
-                reg(Register::R1),
-                Operand::Immd(0),
-                Operand::Immd(0),
-            ),
+            Bytecode::double(Opcode::CallMethod, Operand::Immd(0), Operand::Immd(0)),
             Bytecode::double(Opcode::Mov, reg(Register::R0), reg(Register::R0)),
             Bytecode::empty(Opcode::Ret),
         ]);

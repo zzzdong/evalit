@@ -1,18 +1,17 @@
 === constants ===
 === symtab ===
-0: 7
+0: 6
 === instructions ===
 0	: addc rsp, rsp, 1
-1	: push 3, 0, 0
-2	: push 2, 0, 0
+1	: mov r1, 2, 0
+2	: mov r2, 3, 0
 3	: call 0, 0, 0
-4	: subc rsp, rsp, 2
-5	: mov [rbp+0], r0, 0
-6	: ret 0, 0, 0
-7	: addc rsp, rsp, 3
-8	: mov r0, [rbp-1], 0
-9	: mov r1, [rbp-2], 0
-10	: addx r2, r0, r1
-11	: mov [rbp+2], r2, 0
-12	: mov r0, r2, 0
-13	: ret 0, 0, 0
+4	: mov [rbp+0], r0, 0
+5	: ret 0, 0, 0
+6	: addc rsp, rsp, 3
+7	: mov r0, r1, 0
+8	: mov r9, r2, 0
+9	: addx r10, r0, r9
+10	: mov [rbp+2], r10, 0
+11	: mov r0, r10, 0
+12	: ret 0, 0, 0
