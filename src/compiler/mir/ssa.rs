@@ -92,10 +92,10 @@ pub fn convert_function_to_ssa(function: &mut MirFunction) -> Result<(), MirSsaE
         block_ids.iter().map(|id| (*id, Vec::new())).collect();
     for block in &function.blocks {
         for target in block.terminator.successors() {
-            if let Some(list) = preds.get_mut(&target) {
-                if !list.contains(&block.id) {
-                    list.push(block.id);
-                }
+            if let Some(list) = preds.get_mut(&target)
+                && !list.contains(&block.id)
+            {
+                list.push(block.id);
             }
         }
     }
@@ -429,10 +429,10 @@ fn rename_block(
             }
         });
         mir_inst_operands_mut(inst, |operand| {
-            if let MirOperand::Value(value) = operand {
-                if let Some(current) = stacks.get(value).and_then(|stack| stack.last()).copied() {
-                    *value = current;
-                }
+            if let MirOperand::Value(value) = operand
+                && let Some(current) = stacks.get(value).and_then(|stack| stack.last()).copied()
+            {
+                *value = current;
             }
         });
         for var in &defined {
@@ -449,10 +449,10 @@ fn rename_block(
         MirTerminator::Unreachable,
     );
     mir_terminator_operands_mut(&mut terminator, |operand| {
-        if let MirOperand::Value(value) = operand {
-            if let Some(current) = stacks.get(value).and_then(|stack| stack.last()).copied() {
-                *value = current;
-            }
+        if let MirOperand::Value(value) = operand
+            && let Some(current) = stacks.get(value).and_then(|stack| stack.last()).copied()
+        {
+            *value = current;
         }
     });
     function.blocks[block_idx].terminator = terminator;
@@ -753,10 +753,8 @@ fn collect_terminator_function_refs(term: &MirTerminator, out: &mut BTreeSet<Mir
                 visit_function_ref(operand, out);
             }
         }
-        MirTerminator::Return { value } => {
-            if let Some(value) = value {
-                visit_function_ref(value, out);
-            }
+        MirTerminator::Return { value: Some(value) } => {
+            visit_function_ref(value, out);
         }
         _ => {}
     }

@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// 处理一个请求。
 async fn handle(
     request: Request<hyper::body::Incoming>,
-    peer: SocketAddr,
+    _peer: SocketAddr,
 ) -> Response<Full<Bytes>> {
     if request.method() != hyper::Method::POST {
         return json_response(

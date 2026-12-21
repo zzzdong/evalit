@@ -7,9 +7,7 @@
 //! - 循环引用与深嵌套在快照时返回错误而不是无限递归；
 //! - `error(value)` 的 `Thrown` 携带 owned 值，宿主可安全显示与匹配；
 //! - owned 值可序列化为 JSON。
-use evalit::{
-    Environment, Error, Interpreter, OwnedValue, RuntimeError, Script, compile,
-};
+use evalit::{Environment, Error, Interpreter, OwnedValue, RuntimeError, Script, compile};
 
 /// 宿主注入的 owned 容器在每个 VM 里独立物化：脚本修改不写回宿主、不串 VM。
 #[test]
@@ -115,7 +113,10 @@ fn circular_results_are_rejected_at_the_host_boundary() {
     .expect_err("circular result must be rejected");
     match err {
         Error::Runtime(RuntimeError::InvalidOperation { message, .. }) => {
-            assert!(message.contains("circular"), "unexpected message: {message}");
+            assert!(
+                message.contains("circular"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -128,10 +129,7 @@ fn circular_results_are_rejected_at_the_host_boundary() {
     .expect("compiles");
     let err = script.run_blocking().unwrap_err();
     assert!(
-        matches!(
-            err,
-            Error::Runtime(RuntimeError::InvalidOperation { .. })
-        ),
+        matches!(err, Error::Runtime(RuntimeError::InvalidOperation { .. })),
         "unexpected error: {err:?}"
     );
 }
@@ -201,7 +199,9 @@ fn compiled_module_can_be_run_with_owned_environment_twice() {
     let first = Script::from_module(module.clone(), env.clone())
         .run_blocking()
         .expect("run");
-    let second = Script::from_module(module, env).run_blocking().expect("run");
+    let second = Script::from_module(module, env)
+        .run_blocking()
+        .expect("run");
     assert_eq!(first, Some(OwnedValue::Int(9)));
     assert_eq!(second, Some(OwnedValue::Int(9)));
 }

@@ -402,16 +402,36 @@ mod stdlib {
     #[test]
     fn global_sqrt() {
         assert!((eval("return sqrt(16);").as_float().unwrap() - 4.0).abs() < f64::EPSILON);
-        assert!((eval("return sqrt(2);").as_float().unwrap() - std::f64::consts::SQRT_2).abs() < 1e-4);
+        assert!(
+            (eval("return sqrt(2);").as_float().unwrap() - std::f64::consts::SQRT_2).abs() < 1e-4
+        );
     }
 
     #[test]
     fn global_type_of_and_is() {
-        assert_eq!(eval("return type_of(42);").as_string().unwrap().as_ref(), "int");
-        assert_eq!(eval("return type_of(3.14);").as_string().unwrap().as_ref(), "float");
-        assert_eq!(eval(r#"return type_of("hi");"#).as_string().unwrap().as_ref(), "string");
-        assert_eq!(eval("return type_of(true);").as_string().unwrap().as_ref(), "bool");
-        assert_eq!(eval("return type_of(null);").as_string().unwrap().as_ref(), "null");
+        assert_eq!(
+            eval("return type_of(42);").as_string().unwrap().as_ref(),
+            "int"
+        );
+        assert_eq!(
+            eval("return type_of(3.14);").as_string().unwrap().as_ref(),
+            "float"
+        );
+        assert_eq!(
+            eval(r#"return type_of("hi");"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
+            "string"
+        );
+        assert_eq!(
+            eval("return type_of(true);").as_string().unwrap().as_ref(),
+            "bool"
+        );
+        assert_eq!(
+            eval("return type_of(null);").as_string().unwrap().as_ref(),
+            "null"
+        );
 
         assert!(eval("return is_null(null);").as_bool().unwrap());
         assert!(!eval("return is_null(0);").as_bool().unwrap());
@@ -427,12 +447,21 @@ mod stdlib {
         assert_eq!(eval("return to_float(42);").as_float().unwrap(), 42.0);
         assert!(eval("return to_bool(1);").as_bool().unwrap());
         assert!(!eval("return to_bool(0);").as_bool().unwrap());
-        assert_eq!(eval(r#"return to_string(42);"#).as_string().unwrap().as_ref(), "42");
+        assert_eq!(
+            eval(r#"return to_string(42);"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
+            "42"
+        );
     }
 
     #[test]
     fn global_repr() {
-        assert_eq!(eval(r#"return repr(42);"#).as_string().unwrap().as_ref(), "Int(42)");
+        assert_eq!(
+            eval(r#"return repr(42);"#).as_string().unwrap().as_ref(),
+            "Int(42)"
+        );
         assert_eq!(
             eval(r#"return repr("hi");"#).as_string().unwrap().as_ref(),
             r#"String("hi")"#
@@ -449,11 +478,17 @@ mod stdlib {
     #[test]
     fn string_slice_and_substring() {
         assert_eq!(
-            eval(r#"return "hello".slice(1, 4);"#).as_string().unwrap().as_ref(),
+            eval(r#"return "hello".slice(1, 4);"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
             "ell"
         );
         assert_eq!(
-            eval(r#"return "hello".substring(1, 4);"#).as_string().unwrap().as_ref(),
+            eval(r#"return "hello".substring(1, 4);"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
             "ell"
         );
     }
@@ -462,14 +497,25 @@ mod stdlib {
     fn string_index_of_and_includes() {
         assert_eq!(eval_int(r#"return "hello".index_of("l");"#), 2);
         assert_eq!(eval_int(r#"return "hello".index_of("x");"#), -1);
-        assert!(eval(r#"return "hello".includes("ell");"#).as_bool().unwrap());
-        assert!(!eval(r#"return "hello".includes("xyz");"#).as_bool().unwrap());
+        assert!(
+            eval(r#"return "hello".includes("ell");"#)
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !eval(r#"return "hello".includes("xyz");"#)
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[test]
     fn string_replace_all() {
         assert_eq!(
-            eval(r#"return "aaa".replace_all("a", "b");"#).as_string().unwrap().as_ref(),
+            eval(r#"return "aaa".replace_all("a", "b");"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
             "bbb"
         );
     }
@@ -477,15 +523,15 @@ mod stdlib {
     #[test]
     fn array_join_concat() {
         assert_eq!(
-            eval(r#"return [1, 2, 3].join("-");"#).as_string().unwrap().as_ref(),
+            eval(r#"return [1, 2, 3].join("-");"#)
+                .as_string()
+                .unwrap()
+                .as_ref(),
             "1-2-3"
         );
         // concat 返回合并后的新数组（长度检查）。
         // 数组是 GC 对象，不能跨 VM 析构边界返回，因此在脚本内完成检查。
-        assert_eq!(
-            eval_int(r#"return [1, 2].concat([3, 4]).len();"#),
-            4
-        );
+        assert_eq!(eval_int(r#"return [1, 2].concat([3, 4]).len();"#), 4);
     }
 
     #[test]
@@ -495,27 +541,39 @@ mod stdlib {
         fn e(x) { return x % 2 == 0; }
         return [1, 2, 3, 4].filter(e).len();
         "#;
-        assert_eq!(eval_int(&script), 2);
+        assert_eq!(eval_int(script), 2);
 
         let script = r#"
         fn d(x) { return x * 2; }
         return [1, 2, 3].map(d)[1];
         "#;
-        assert_eq!(eval_int(&script), 4);
+        assert_eq!(eval_int(script), 4);
 
         // reduce 返回累加结果
         let script = r#"
         fn add(acc, x) { return acc + x; }
         return [1, 2, 3, 4].reduce(add, 0);
         "#;
-        assert_eq!(eval_int(&script), 10);
+        assert_eq!(eval_int(script), 10);
     }
 
     #[test]
     fn array_every_some() {
-        assert!(eval(r#"fn e(x) { return x % 2 == 0; } return [2, 4, 6].every(e);"#).as_bool().unwrap());
-        assert!(!eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].every(e);"#).as_bool().unwrap());
-        assert!(eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].some(e);"#).as_bool().unwrap());
+        assert!(
+            eval(r#"fn e(x) { return x % 2 == 0; } return [2, 4, 6].every(e);"#)
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].every(e);"#)
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            eval(r#"fn e(x) { return x % 2 == 0; } return [1, 2, 3].some(e);"#)
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[test]
@@ -564,7 +622,10 @@ mod stdlib {
     #[test]
     fn json_roundtrip() {
         assert_eq!(eval(r#"return json_parse("null");"#), OwnedValue::Null);
-        assert_eq!(eval(r#"return json_parse("true");"#), OwnedValue::Bool(true));
+        assert_eq!(
+            eval(r#"return json_parse("true");"#),
+            OwnedValue::Bool(true)
+        );
         assert_eq!(eval(r#"return json_parse("42");"#), OwnedValue::Int(42));
         assert_eq!(eval(r#"return json_parse("3.5");"#), OwnedValue::Float(3.5));
         assert_eq!(
@@ -573,10 +634,7 @@ mod stdlib {
         );
 
         // 嵌套数组 / 对象；数组是 GC 对象，跨 VM 边界只取标量。
-        assert_eq!(
-            eval_int(r#"return json_parse("[1, 2, 3]").len();"#),
-            3
-        );
+        assert_eq!(eval_int(r#"return json_parse("[1, 2, 3]").len();"#), 3);
         assert_eq!(
             eval_int(r#"let v = json_parse("{\"a\": 1, \"b\": [2, 3]}"); return v.b[1];"#),
             3

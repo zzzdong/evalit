@@ -111,13 +111,17 @@ static SPEC_IS_NULL: NativeSpec = NativeSpec::function("is_null", call_is_null a
 static SPEC_IS_BOOL: NativeSpec = NativeSpec::function("is_bool", call_is_bool as NativeCall, 1);
 static SPEC_IS_INT: NativeSpec = NativeSpec::function("is_int", call_is_int as NativeCall, 1);
 static SPEC_IS_FLOAT: NativeSpec = NativeSpec::function("is_float", call_is_float as NativeCall, 1);
-static SPEC_IS_STRING: NativeSpec = NativeSpec::function("is_string", call_is_string as NativeCall, 1);
-static SPEC_IS_OBJECT: NativeSpec = NativeSpec::function("is_object", call_is_object as NativeCall, 1);
-static SPEC_IS_FUNCTION: NativeSpec = NativeSpec::function("is_function", call_is_function as NativeCall, 1);
+static SPEC_IS_STRING: NativeSpec =
+    NativeSpec::function("is_string", call_is_string as NativeCall, 1);
+static SPEC_IS_OBJECT: NativeSpec =
+    NativeSpec::function("is_object", call_is_object as NativeCall, 1);
+static SPEC_IS_FUNCTION: NativeSpec =
+    NativeSpec::function("is_function", call_is_function as NativeCall, 1);
 static SPEC_TO_INT: NativeSpec = NativeSpec::function("to_int", call_to_int as NativeCall, 1);
 static SPEC_TO_FLOAT: NativeSpec = NativeSpec::function("to_float", call_to_float as NativeCall, 1);
 static SPEC_TO_BOOL: NativeSpec = NativeSpec::function("to_bool", call_to_bool as NativeCall, 1);
-static SPEC_TO_STRING: NativeSpec = NativeSpec::function("to_string", call_to_string as NativeCall, 1);
+static SPEC_TO_STRING: NativeSpec =
+    NativeSpec::function("to_string", call_to_string as NativeCall, 1);
 static SPEC_REPR: NativeSpec = NativeSpec::function("repr", call_repr as NativeCall, 1);
 static SPEC_PANIC: NativeSpec = NativeSpec::function("panic", call_panic as NativeCall, 1);
 static SPEC_JSON_PARSE: NativeSpec =
@@ -446,12 +450,12 @@ fn numeric_compare(a: &Value, b: &Value) -> Result<std::cmp::Ordering, RuntimeEr
                 "cannot compare NaN",
             )
         })?),
-        (Value::Float(x), Value::Float(y)) => Ok(x
-            .partial_cmp(y)
-            .ok_or_else(|| RuntimeError::invalid_operation(
+        (Value::Float(x), Value::Float(y)) => Ok(x.partial_cmp(y).ok_or_else(|| {
+            RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Compare,
                 "cannot compare NaN",
-            ))?),
+            )
+        })?),
         _ => Err(RuntimeError::invalid_operation(
             crate::bytecode::OperateKind::Compare,
             format!("cannot compare {} and {}", a.type_name(), b.type_name()),

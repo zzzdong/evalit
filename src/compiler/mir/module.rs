@@ -25,17 +25,6 @@ pub enum MirConstant {
     String(String),
 }
 
-impl MirConstant {
-    /// 还原 f64（仅用于 `MirConstant::Float`）。
-    #[allow(dead_code)]
-    pub fn as_f64(self) -> f64 {
-        match self {
-            MirConstant::Float(bits) => f64::from_bits(bits),
-            other => panic!("MirConstant::as_f64 on non-float constant: {other:?}"),
-        }
-    }
-}
-
 impl fmt::Display for MirConstant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -224,12 +213,12 @@ impl MirModule {
     /// 前端用：声明函数。具名函数按 (name, param_count) 去重；匿名闭包
     /// 各自分配独立 id。返回的 id 可在定义前被引用。
     pub fn declare_function(&mut self, name: Option<String>, param_count: usize) -> MirFunctionId {
-        if let Some(ref name) = name {
-            if let Some(existing) = self.functions.iter().find(|f| {
+        if let Some(ref name) = name
+            && let Some(existing) = self.functions.iter().find(|f| {
                 f.name.as_deref() == Some(name.as_str()) && f.signature.param_count == param_count
-            }) {
-                return existing.id;
-            }
+            })
+        {
+            return existing.id;
         }
         let id = MirFunctionId::new(self.functions.len() as u32);
         self.functions.push(MirFunction::new(id, name, param_count));

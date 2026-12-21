@@ -23,9 +23,8 @@ fn run_vm(program: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeE
 }
 
 fn compile_and_run(script: &str, env: Environment) -> OwnedValue {
-    let module = compile(script, &env).unwrap_or_else(|err| {
-        panic!("failed to compile script:\n{script}\n{err:?}")
-    });
+    let module = compile(script, &env)
+        .unwrap_or_else(|err| panic!("failed to compile script:\n{script}\n{err:?}"));
     run_vm(module, env).unwrap_or_else(|err| panic!("VM run failed: {err:?}"))
 }
 
@@ -356,8 +355,7 @@ fn stdlib_functions_respect_step_limit() {
 
 #[test]
 fn stdlib_panic_triggers_runtime_error() {
-    let err = evalit::Interpreter::eval(r#"panic("test panic");"#, Environment::new())
-        .unwrap_err();
+    let err = evalit::Interpreter::eval(r#"panic("test panic");"#, Environment::new()).unwrap_err();
     assert!(
         matches!(err, evalit::Error::Runtime(_)),
         "panic should be a runtime error, got {err:?}"

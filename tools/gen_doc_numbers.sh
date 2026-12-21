@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 从 artifact.jsonl 汇总通过率，写入 README.md `<!-- doc-numbers -->` 标记间
-# 格式：**XX.XX%**（passed / 执行 total；跳过 skipped；DATE 基线，护栏预算）
+# 格式：**XX.02%**（passed / 执行 total；跳过 skipped；DATE 基线，护栏配置说明）
 #
 # 用法：
 #   ./tools/gen_doc_numbers.sh [artifact.jsonl] [README.md]
@@ -35,14 +35,11 @@ done < "$ARTIFACT_FILE"
 if (( total == 0 )); then
     percentage="0.00%"
 else
-    percentage=$(python3 -c "print(f'{passed / total * 100:.2f}%')" 2>/dev/null || echo "0.00%")
+    percentage=$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / int(sys.argv[2]) * 100:.2f}%")' "$passed" "$total" 2>/dev/null || echo "0.00%")
 fi
 
 # 生成日期
 date_str=$(date '+%Y-%m-%d')
-
-# 构建替换文本
-replacement="<!-- doc-numbers -->\n**${percentage}**（passed / 执行 ${total}；跳过 ${skipped}；${date_str} 基线，护栏预算：步数 10000 / 墙钟 5000ms / 内存 128MB）\n<!-- /doc-numbers -->"
 
 # 使用 Python 替换标记之间的内容
 python3 - "$ARTIFACT_FILE" "$README_FILE" "$percentage" "$total" "$skipped" "$date_str" <<'PYEOF'
@@ -58,7 +55,7 @@ date_str = sys.argv[6]
 
 replacement = (
     f"<!-- doc-numbers -->\n"
-    f"**{percentage}**（passed / 执行 {total}；跳过 {skipped}；{date_str} 基线，护栏预算：步数 10000 / 墙钟 5000ms / 内存 128MB）\n"
+    f"**{percentage}**（passed / 执行 {total}；跳过 {skipped}；{date_str} 基线，护栏由测试内显式 `Limits` 配置）\n"
     f"<!-- /doc-numbers -->"
 )
 

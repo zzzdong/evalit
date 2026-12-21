@@ -86,15 +86,6 @@ impl<T: ?Sized> Ord for Gc<T> {
 }
 
 impl<T: ?Sized> Gc<T> {
-    /// 仅用于测试/调试：从原始指针构造（生成计数为 0）。
-    #[cfg(test)]
-    pub fn from_raw(ptr: NonNull<Slot>) -> Self {
-        Self {
-            ptr,
-            _marker: PhantomData,
-        }
-    }
-
     /// 比较两个 Gc 是否指向同一个槽位（用于 Value::PartialEq）。
     pub fn ptr_eq(a: &Gc<T>, b: &Gc<T>) -> bool {
         let (ptr_a, _) = Self::untag_pointer(a.ptr);
@@ -183,7 +174,9 @@ impl Gc<Object> {
         if !slot.is_live() {
             return None;
         }
-        Some(std::cell::Ref::map(slot.cell.borrow(), |boxed| boxed.as_ref()))
+        Some(std::cell::Ref::map(slot.cell.borrow(), |boxed| {
+            boxed.as_ref()
+        }))
     }
 }
 
@@ -197,7 +190,7 @@ enum SlotState {
 
 /// 堆槽位：存储对象、状态、generation。
 #[derive(Debug)]
-struct Slot {
+pub(crate) struct Slot {
     state: Cell<SlotState>,
     generation: Cell<u16>,
     cell: RefCell<Box<Object>>,
@@ -346,13 +339,13 @@ impl Heap {
         // `Trace for Gc` 只负责入队；这里弹出一个就标记一个，再展开它的字段。
         // 这样环和共享引用都不会造成递归，也不会把尚未标记的节点重复展开。
         while let Some(gc) = self.worklist.pop() {
-            if let Some(slot) = gc.try_slot() {
-                if slot.is_live() {
-                    slot.state.set(SlotState::Marked);
-                    // 此处只借用当前对象的 cell；子引用只会被推入 worklist，
-                    // 不会在这里借它们的 cell，因此不存在嵌套借用冲突。
-                    slot.cell.borrow().trace(&mut self.worklist);
-                }
+            if let Some(slot) = gc.try_slot()
+                && slot.is_live()
+            {
+                slot.state.set(SlotState::Marked);
+                // 此处只借用当前对象的 cell；子引用只会被推入 worklist，
+                // 不会在这里借它们的 cell，因此不存在嵌套借用冲突。
+                slot.cell.borrow().trace(&mut self.worklist);
             }
         }
 
@@ -401,10 +394,10 @@ impl Trace for Gc<Object> {
     /// 只把句柄放进 worklist，绝不在这里递归访问其他对象。
     /// 真正的字段展开由 `Heap::collect` 在标记该句柄时完成。
     fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
-        if let Some(slot) = self.try_slot() {
-            if slot.is_live() {
-                worklist.push(*self);
-            }
+        if let Some(slot) = self.try_slot()
+            && slot.is_live()
+        {
+            worklist.push(*self);
         }
     }
 }

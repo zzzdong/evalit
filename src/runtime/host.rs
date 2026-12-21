@@ -145,9 +145,7 @@ impl HostObject {
         self.fields.insert(
             name.to_string(),
             HostField {
-                get: Arc::new(move |any| {
-                    any.downcast_ref::<T>().map(|typed| get(typed).into())
-                }),
+                get: Arc::new(move |any| any.downcast_ref::<T>().map(|typed| get(typed).into())),
                 set: None,
             },
         );
@@ -169,9 +167,7 @@ impl HostObject {
         self.fields.insert(
             name.to_string(),
             HostField {
-                get: Arc::new(move |any| {
-                    any.downcast_ref::<T>().map(|typed| get(typed).into())
-                }),
+                get: Arc::new(move |any| any.downcast_ref::<T>().map(|typed| get(typed).into())),
                 set: Some(Arc::new(move |any, value| match any.downcast_mut::<T>() {
                     Some(typed) => set(typed, value),
                     None => false,
@@ -188,10 +184,7 @@ impl HostObject {
     pub fn method<T, F>(mut self, name: &str, method: F) -> Self
     where
         T: Send + 'static,
-        F: Fn(&mut T, &[OwnedValue]) -> Result<OwnedValue, RuntimeError>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn(&mut T, &[OwnedValue]) -> Result<OwnedValue, RuntimeError> + Send + Sync + 'static,
     {
         let method = Arc::new(method);
         self.methods.insert(

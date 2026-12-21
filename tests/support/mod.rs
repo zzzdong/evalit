@@ -315,17 +315,10 @@ pub fn run_cases(cases: &[ScriptCase]) {
 }
 
 /// 按顺序执行一组「脚本 → 期望值」的用例（支持指定环境）。
-pub fn run_cases_with_env(
-    cases: &[(&'static str, &'static str, Expect)],
-    env: Environment,
-) {
+pub fn run_cases_with_env(cases: &[(&'static str, &'static str, Expect)], env: Environment) {
     for (name, script, expect) in cases {
         let value = evalit::Interpreter::eval(script, env.clone())
-            .unwrap_or_else(|err| {
-                panic!(
-                    "failed to evaluate script `{name}`:\n{script}\n{err:?}"
-                )
-            })
+            .unwrap_or_else(|err| panic!("failed to evaluate script `{name}`:\n{script}\n{err:?}"))
             .unwrap_or(OwnedValue::Null);
         assert_expect(name, &value, expect);
     }

@@ -72,14 +72,11 @@ fn a_script_can_mutate_a_struct_and_the_host_reads_it_back() {
 
     // 读取宿主对象：每个 VM 物化独立一份，脚本修改后由 run_blocking_serde 读回。
     let env = Environment::new().with_serde("user", user.clone());
-    let back: User = Script::compile(
-        "user.name = \"Bob\"; user.id = 2; return user;",
-        env,
-    )
-    .expect("compile")
-    .run_blocking_serde()
-    .expect("run")
-    .expect("script returns a value");
+    let back: User = Script::compile("user.name = \"Bob\"; user.id = 2; return user;", env)
+        .expect("compile")
+        .run_blocking_serde()
+        .expect("run")
+        .expect("script returns a value");
     assert_eq!(back.name, "Bob");
     assert_eq!(back.id, 2);
 }

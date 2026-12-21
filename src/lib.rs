@@ -76,8 +76,8 @@ pub use interpreter::{Interpreter, eval, eval_async};
 pub use script::Script;
 
 pub use runtime::{
-    Environment, HostAwaitable, HostContext, NativeFunctionObject, Null, Object, OwnedValue,
-    Limits, PollBudget, Resolver, RuntimeError, VM, Value,
+    Environment, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,
+    OwnedValue, PollBudget, Resolver, RuntimeError, VM, Value,
 };
 pub use runtime::{FromValue, HostObject, ToValue};
 #[cfg(feature = "serde")]

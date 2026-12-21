@@ -189,9 +189,7 @@ impl Script {
         self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
-        let value = vm
-            .run()
-            .map_err(Error::from)?;
+        let value = vm.run().map_err(Error::from)?;
         value
             .map(|value| T::from_value(&value).map_err(Error::from))
             .transpose()
@@ -202,10 +200,7 @@ impl Script {
         self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
-        let value = vm
-            .run_async_value()
-            .await
-            .map_err(Error::from)?;
+        let value = vm.run_async_value().await.map_err(Error::from)?;
         value
             .map(|value| T::from_value(&value).map_err(Error::from))
             .transpose()
@@ -219,9 +214,7 @@ impl Script {
         self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
-        let value = vm
-            .run()
-            .map_err(Error::from)?;
+        let value = vm.run().map_err(Error::from)?;
         value
             .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
             .transpose()
@@ -233,10 +226,7 @@ impl Script {
         self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
-        let value = vm
-            .run_async_value()
-            .await
-            .map_err(Error::from)?;
+        let value = vm.run_async_value().await.map_err(Error::from)?;
         value
             .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
             .transpose()

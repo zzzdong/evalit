@@ -70,11 +70,7 @@ pub fn parse_file(input: &str) -> Result<Program> {
     parse_program(pair)
 }
 
-pub(crate) fn parse_expression_input(input: &str) -> Result<ExpressionNode> {
-    let pairs = PestParser::parse(Rule::expression, input)?;
-    parse_expression_pairs(pairs)
-}
-
+#[cfg(test)]
 pub(crate) fn parse_statement_input(input: &str) -> Result<StatementNode> {
     let pair = PestParser::parse(Rule::statement, input)
         .unwrap()

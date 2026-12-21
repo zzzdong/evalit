@@ -232,7 +232,9 @@ impl VM {
         match self.poll_run_value(&mut cx, PollBudget::steps(usize::MAX)) {
             Poll::Ready(result) => result,
             Poll::Pending => Err(RuntimeError::CannotSuspend {
-                message: "script is waiting on a pending host awaitable; use run_async() or poll_run()".into(),
+                message:
+                    "script is waiting on a pending host awaitable; use run_async() or poll_run()"
+                        .into(),
             }),
         }
     }
@@ -299,11 +301,11 @@ impl VM {
                 "VM has already completed; create a new VM/Session for another run",
             )));
         }
-        if !self.prepared {
-            if let Err(err) = self.ensure_prepared() {
-                self.completed = true;
-                return Poll::Ready(Err(err));
-            }
+        if !self.prepared
+            && let Err(err) = self.ensure_prepared()
+        {
+            self.completed = true;
+            return Poll::Ready(Err(err));
         }
 
         let mut executed = 0usize;
@@ -638,9 +640,7 @@ impl VM {
 
     /// 在堆上分配一个枚举变体实例。
     pub fn new_enum(&mut self, tag: Arc<str>, fields: Vec<Value>) -> Value {
-        let object = self
-            .heap
-            .alloc(Object::Enum(EnumObject::new(tag, fields)));
+        let object = self.heap.alloc(Object::Enum(EnumObject::new(tag, fields)));
         Value::Object(object)
     }
 
@@ -729,24 +729,24 @@ impl VM {
             return Ok(());
         }
         self.next_guard_check = self.guard_steps.saturating_add(GUARD_CHECK_INTERVAL);
-        if let Some(limit) = self.step_limit {
-            if self.guard_steps > limit {
-                return Err(RuntimeError::limit_exceeded(
-                    "step",
-                    format!(
-                        "step limit {limit} exceeded ({} steps executed)",
-                        self.guard_steps
-                    ),
-                ));
-            }
+        if let Some(limit) = self.step_limit
+            && self.guard_steps > limit
+        {
+            return Err(RuntimeError::limit_exceeded(
+                "step",
+                format!(
+                    "step limit {limit} exceeded ({} steps executed)",
+                    self.guard_steps
+                ),
+            ));
         }
-        if let Some(deadline) = self.deadline {
-            if Instant::now() >= deadline {
-                return Err(RuntimeError::limit_exceeded(
-                    "timeout",
-                    "execution time limit exceeded",
-                ));
-            }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(RuntimeError::limit_exceeded(
+                "timeout",
+                "execution time limit exceeded",
+            ));
         }
         if let Some(limit) = self.memory_limit_bytes {
             let used = self.heap_live_bytes();
@@ -780,10 +780,10 @@ impl VM {
             account_value(value, &mut bytes, &mut worklist, &mut visited);
         }
         for frame in &self.state.frames {
-            if let Some(gc) = frame.closure {
-                if visited.insert(gc) {
-                    worklist.push(gc);
-                }
+            if let Some(gc) = frame.closure
+                && visited.insert(gc)
+            {
+                worklist.push(gc);
             }
         }
         account_value(
@@ -1533,7 +1533,9 @@ impl VM {
                 }
                 let gc = self
                     .heap
-                    .alloc(Object::Function(super::object::FunctionObject::new(func_id)));
+                    .alloc(Object::Function(super::object::FunctionObject::new(
+                        func_id,
+                    )));
                 self.function_cache.insert(func_id, gc);
                 Ok(Value::Object(gc))
             }
@@ -1653,7 +1655,7 @@ impl VM {
             (Value::Float(a), Value::Float(b)) => {
                 a.partial_cmp(b).ok_or(RuntimeError::invalid_operation(
                     crate::bytecode::OperateKind::Compare,
-                    format!("cannot compare NaN"),
+                    "cannot compare NaN".to_string(),
                 ))
             }
             (Value::Int(a), Value::Float(b)) => {
@@ -1661,14 +1663,14 @@ impl VM {
                     .partial_cmp(b)
                     .ok_or(RuntimeError::invalid_operation(
                         crate::bytecode::OperateKind::Compare,
-                        format!("cannot compare NaN"),
+                        "cannot compare NaN".to_string(),
                     ))
             }
             (Value::Float(a), Value::Int(b)) => {
                 a.partial_cmp(&(*b as f64))
                     .ok_or(RuntimeError::invalid_operation(
                         crate::bytecode::OperateKind::Compare,
-                        format!("cannot compare NaN"),
+                        "cannot compare NaN".to_string(),
                     ))
             }
             (Value::String(a), Value::String(b)) => Ok(a.as_ref().cmp(b.as_ref())),
@@ -1692,7 +1694,8 @@ impl VM {
                 if Gc::ptr_eq(a, b) {
                     return Ok(true);
                 }
-                let pair: Option<(Arc<str>, Vec<Value>, Arc<str>, Vec<Value>)> = {
+                type EnumPair = (Arc<str>, Vec<Value>, Arc<str>, Vec<Value>);
+                let pair: Option<EnumPair> = {
                     let left = a.borrow();
                     let right = b.borrow();
                     match (&*left, &*right) {
@@ -1746,10 +1749,10 @@ impl Trace for VMRoots<'_> {
         }
         // 环境变量（仅物化后的 `Value` 可能持有 Gc；Owned 不含 Gc）
         for var in self.env.symbols.values() {
-            if let EnvVariable::Value(v) = var {
-                if let Value::Object(gc) = v {
-                    gc.trace(worklist);
-                }
+            if let EnvVariable::Value(v) = var
+                && let Value::Object(gc) = v
+            {
+                gc.trace(worklist);
             }
         }
         // 内建回调等同步重入期间用 `VM::root` 钉住的对象。

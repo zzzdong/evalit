@@ -11,7 +11,7 @@
 |---|---|
 | `cargo build` | 构建库与默认 target，CI 第一步。 |
 | `cargo test` | 默认测试：lib 单测 + 全部测试组件。 |
-| `cargo test --lib` | 纯函数单测：`src/unit_tests.rs` 及 `parser.rs` / `regalloc.rs` / `vm.rs` / `ast/interpreter.rs` 内的模块内测试。 |
+| `cargo test --lib` | 纯函数单测：`src/unit_tests.rs` 及 `parser.rs` / `regalloc.rs` / `vm.rs` 内的模块内测试。 |
 | `cargo test --test smoke` | 冒烟组件，秒级，改动后第一道关卡。 |
 | `cargo test --test feature` | 特性组件：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入。 |
 | `cargo test --test system` | 系统组件：编译器 → Module → VM → 宿主全链路，含标准库、宿主对象、serde、网关、栈预算。 |
@@ -27,7 +27,7 @@
 | `EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden` | 重新生成 `tests/golden/bytecode/` 下 8 份快照；普通运行前取消该环境变量。 |
 | `./tools/run-tests.sh`（或 `tools/run-tests.ps1`） | 按「先快后慢」跑全部组件，任一失败立即停下；`--list` 只列组件。 |
 | `cargo fmt` / `cargo fmt -- --check` | 格式化 / 校验格式。 |
-| `cargo clippy --lib --tests` | 静态检查，CI 步骤之一。 |
+| `cargo clippy --all-targets -- -D warnings` | 静态检查（含 examples/benches），CI 步骤之一。 |
 | `cargo bench --bench vm_benchmark` | criterion 基准（`harness = false`，criterion 0.8）。 |
 | `cargo run --example verify -- <脚本> [--dump]` | 字节码验证 CLI：编译并静态验证，失败时退出码非零。 |
 
@@ -291,7 +291,7 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 |---|---|---|---|
 | 冒烟 | `smoke` | `tests/smoke/` | 核心功能面是否还在，秒级 |
 | 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 |
-| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `stack_usage` |
+| 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `sandbox` / `stack_usage` |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier` |
 | 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |
@@ -310,8 +310,10 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 - 文本文件以 **LF** 行尾存储；Windows 上 git 自动换行转换会让工作区显示为 CRLF，提交时再
   转回 LF，因此新写文件用 LF（编辑已被转换的现有文件时保持工作区行尾，避免整文件 diff 噪声）。
   golden `.txt` 同为 LF，测试读取时会归一化行尾。
-- CI（`.github/workflows/rust.yml`）有 `cargo build`、`cargo clippy --lib --tests`、分层
-  `cargo test --test <组件>`、`cargo test --lib`、`cargo test --features serde --all-targets`、
-  `cargo test --no-default-features`、基线比较、golden 与栈预算检查；没有 fmt / bench 步骤。
+- CI（`.github/workflows/rust.yml`）有 `cargo build`、`cargo fmt -- --check`、
+  `cargo clippy --all-targets -- -D warnings`、分层 `cargo test --test <组件>`、`cargo test --lib`、
+  `cargo test --features serde --all-targets`、`cargo test --no-default-features`、
+  `tests/system/gc_roots.rs` 的 debug + release GC stress、基线比较、golden 与栈预算检查；
+  没有 bench 步骤（benchmark 手动运行）。
 - `Cargo.lock` 已纳入版本控制，依赖变更需一并提交。
 - 用户偏好「修复好一处，提交一次代码」；提交无需 push。

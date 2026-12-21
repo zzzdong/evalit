@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::runtime::{Object, RuntimeError, Value, vm::VM};
 use crate::runtime::gc::Gc;
+use crate::runtime::{Object, RuntimeError, Value, vm::VM};
 
 const MAX_JSON_DEPTH: usize = 128;
 

@@ -147,7 +147,6 @@ fn stmt_ok(stmt: &StatementNode, depth: usize) -> DepthResult {
     let child = depth + 1;
     match &stmt.node {
         Statement::Empty | Statement::Break | Statement::Continue => Ok(()),
-        Statement::Block(block) => block_ok(block, depth),
         Statement::Item(item) => item_ok(item, child),
         Statement::Let(let_stmt) => {
             type_opt_ok(&let_stmt.ty, child)?;
@@ -273,10 +272,6 @@ fn expr_ok(expr: &ExpressionNode, depth: usize) -> DepthResult {
         Expression::Closure(closure) => {
             params_ok(&closure.params, child)?;
             block_ok(&closure.body, depth)
-        }
-        Expression::Range(range) => {
-            opt_box_expr_ok(range.begin.as_deref(), child)?;
-            opt_box_expr_ok(range.end.as_deref(), child)
         }
         Expression::Slice(slice) => {
             expr_ok(&slice.object, child)?;

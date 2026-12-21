@@ -184,10 +184,9 @@ fn a_host_value_that_needs_the_heap_is_materialized_late() {
 /// 在 VM 堆上重新物化；脚本后续修改原值不会影响宿主，反之亦然。
 #[test]
 fn host_object_boundary_exchanges_owned_snapshots() {
-    let echo =
-        HostObject::new("Echo", 0i64).method("echo", |_g: &mut i64, args: &[OwnedValue]| {
-            Ok(args.first().cloned().unwrap_or(OwnedValue::Null))
-        });
+    let echo = HostObject::new("Echo", 0i64).method("echo", |_g: &mut i64, args: &[OwnedValue]| {
+        Ok(args.first().cloned().unwrap_or(OwnedValue::Null))
+    });
     let mut env = Environment::new();
     env.insert_host_object("echo", echo);
     let value = Interpreter::eval(

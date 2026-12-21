@@ -1,6 +1,6 @@
 # evalit P0/P1 改造计划
 
-> 状态：**执行中**。P0-A/B/C/F 已完成，P0-D/E/G 大部分完成；P0-H 与 P1 待办。逐项记录见 `docs/REFACTOR-LOG.md`。
+> 状态：**P0 完成**（P0-A/B/C/F/H 已完成；P0-D/E/G 的剩余项分别并入 P1-C/P1-H）。P1 待办。逐项记录见 `docs/REFACTOR-LOG.md`。
 >
 > 关联：`AGENTS.md`（架构事实）、`docs/ASYNC-DESIGN.md`（async 目标设计）、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/TODO.md`。
 
@@ -42,9 +42,9 @@
 | **P0-C** | GC root 完整性 | `Enumerator` 改具体可 Trace 状态；数组 `map/filter/find/find_index/for_each/every/some/reduce` root 快照元素/中间结果；HostObject 不能存放裸 `Value` 或提供安全 host root；清理相关 UAF | 新增 GC stress 回归全部通过；无 `Gc use after free`/generation mismatch；现有 GC 单测保持通过 |
 | **P0-D** | 编译器 P0 修复 | 删除 regalloc `None => registers[0]` 兜底；`load_args` 逐操作数处理，修复 ≥17 操作数错误编译；统一名字解析（局部优先、命名函数闭包/自递归/函数身份）；闭包参数解析；`if/while/for` 结构体字面量歧义 | 17 实参返回 15；遮蔽函数返回 50；捕获函数调用正确或明确编译错误；多参数闭包与 `if x {}` 可编译；golden 按预期更新 |
 | **P0-E** | Panic/abort 与编译 DoS | stdlib/builtin 输入校验（merge、pad、format、last_index_of、abs、数字格式等）；JSON/serde 深度+环检测；native 回调递归深度上限；编译输入大小/深度限制与兜底错误转换；脚本级坏输入 fuzz 语料 | 已知 panic 脚本全部返回 `Err`；2MB 栈回调用例不再 abort；JSON 环返回错误；编译深嵌套返回 `CompileError` |
-| **P0-F** | 资源沙箱与能力边界 | 显式 `Limits`/配置；内存按真实容量计费（容器/字符串/Chunk/迭代器快照等）；step 全局化（`pcall`/`call_value` 不重置）；惰性 Range 迭代；`Environment::empty`/builtin allowlist；移除 `VM::new` 隐式读取环境变量；awaitable 状态内存/上限策略 | 64KB 下数组/字符串/range 触发 `LimitExceeded`；pcall 不绕过 step；await 等待超时由 host 测试覆盖；能力白名单可禁用 print 等 |
+| **P0-F** | 资源沙箱与能力边界 | 显式 `Limits`/配置；内存按可达对象真实字节计费（容器容量/字符串/迭代器快照/Slot 等）；step 全局化（`pcall`/`call_value` 不重置）；惰性 Range 迭代；`Environment::empty`/builtin allowlist；移除 `VM::new` 隐式读取环境变量；awaitable 状态由 host 管理生命周期 | 64KB 下数组/字符串触发 `LimitExceeded`；range 惰性迭代不占内存；pcall 不绕过 step；await 等待超时由 host 测试覆盖；能力白名单可禁用 print 等 |
 | **P0-G** | 错误边界 | `Script::run_*` 保留原 `RuntimeError` 分类；结构化 `LimitExceeded`/取消/awaitable 错误；`Thrown(OwnedValue)`；`Error` 实现 `Display + std::error::Error`；`CompileError` 访问器 | `Script` 与 `run_*_as` 错误行为一致；类型分类不再被 `Internal(Debug)` 抹平；错误测试覆盖 |
-| **P0-H** | P0 回归与 CI gate | 新增以上全部回归；GC stress CI 作业；release/No-default-features；clippy 清理并加 `-D warnings`；基线/README/工具预算修正 | P0 复现用例全部转正；`EVALIT_GC_STRESS=1` 专题通过；CI gate 生效 |
+| **P0-H** | P0 回归与 CI gate | 新增以上全部回归；GC stress CI 作业（`tests/system/gc_roots.rs` debug + release）；No-default-features；fmt + clippy 清理并加 `-D warnings`；基线/README/工具预算修正 | P0 复现用例全部转正；GC stress 回归在 debug 与 release 通过；CI gate 生效 |
 
 ### P0-A/P0-B 的不可分割性
 

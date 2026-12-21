@@ -21,7 +21,6 @@ mod null;
 mod range;
 mod structobject;
 mod tableobject;
-mod tuple;
 
 pub use enumobject::EnumObject;
 pub use function::{Callable, Function};
@@ -550,14 +549,19 @@ pub struct Enumerator {
 /// 无上界 range。
 #[derive(Debug)]
 enum EnumeratorState {
-    Snapshot { values: Vec<Value>, index: usize },
+    Snapshot {
+        values: Vec<Value>,
+        index: usize,
+    },
     Range {
         next: i64,
         end: i64,
         inclusive: bool,
         finished: bool,
     },
-    RangeFrom { next: i64 },
+    RangeFrom {
+        next: i64,
+    },
 }
 
 impl Enumerator {

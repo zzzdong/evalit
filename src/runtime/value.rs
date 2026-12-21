@@ -20,8 +20,9 @@ use super::object::{Enumerator, Object, StringObject};
 use crate::RuntimeError;
 use crate::bytecode::{Constant, OperateKind, Primitive};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum Value {
+    #[default]
     Null,
     Bool(bool),
     Int(i64),
@@ -295,6 +296,10 @@ impl PartialEq<crate::runtime::object::Null> for Value {
 
 impl Value {
     /// 长度：字符串按字符数，数组/映射/表/元组按元素数。
+    ///
+    /// 长度计算对非容器类型会失败（`Result`），因此不提供 `is_empty()`；
+    /// 调用方需要判空时用 `len()? == 0`。
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> Result<i64, RuntimeError> {
         match self {
             Value::String(text) => Ok(text.chars().count() as i64),
@@ -415,16 +420,6 @@ impl Value {
         }
     }
 }
-
-// 为了支持在 VM 栈中存储，实现 Default
-impl Default for Value {
-    fn default() -> Self {
-        Value::Null
-    }
-}
-
-/// 类型别名：ValueRef 现在是 Value 的别名，保持与现有代码的兼容性
-pub type ValueRef = Value;
 
 #[cfg(test)]
 mod tests {

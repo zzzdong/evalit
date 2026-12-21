@@ -185,8 +185,8 @@ async fn awaitables_stored_in_containers_survive_gc() {
 /// 同步入口遇到未完成的 awaitable 必须报错，而不是挂死或静默返回。
 #[test]
 fn the_sync_entry_reports_pending_awaitables() {
-    let err = Interpreter::eval("return never().await;", never_ready_env())
-        .expect_err("should fail");
+    let err =
+        Interpreter::eval("return never().await;", never_ready_env()).expect_err("should fail");
     assert!(
         matches!(err, Error::Runtime(RuntimeError::CannotSuspend { .. })),
         "unexpected error: {err:?}"
@@ -204,13 +204,10 @@ async fn a_ready_awaitable_can_be_awaited_inside_a_native_callback() {
     let mut env = Environment::new();
     env.define_async_host("now", |cx: &mut HostContext| Ok(cx.resolved(7i64)));
 
-    let value = Interpreter::eval_async(
-        "return [1].map(|_| { return now().await + 1; })[0];",
-        env,
-    )
-    .await
-    .expect("script should evaluate")
-    .expect("value");
+    let value = Interpreter::eval_async("return [1].map(|_| { return now().await + 1; })[0];", env)
+        .await
+        .expect("script should evaluate")
+        .expect("value");
     assert_eq!(value, 8i64);
 }
 
@@ -261,7 +258,10 @@ fn poll_run_respects_budget_and_self_wakes() {
         }
     };
     assert_eq!(result.expect("run").expect("value"), 499500i64);
-    assert!(polls > 1, "a long script should exhaust the budget at least once");
+    assert!(
+        polls > 1,
+        "a long script should exhaust the budget at least once"
+    );
     assert!(
         counter.0.load(Ordering::SeqCst) > 0,
         "budget exhaustion must self-wake the host executor"
@@ -331,7 +331,10 @@ async fn awaitables_are_opaque_and_not_serializable() {
     let err = Interpreter::eval_async("return json_stringify(make());", env)
         .await
         .expect_err("awaitable cannot be serialized");
-    assert!(matches!(err, Error::Runtime(_)), "unexpected error: {err:?}");
+    assert!(
+        matches!(err, Error::Runtime(_)),
+        "unexpected error: {err:?}"
+    );
 }
 
 /// host 异步函数的参数个数错误要在同步进入闭包前被拒绝。

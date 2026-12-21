@@ -58,6 +58,7 @@ impl Span {
         self.start == 0 && self.start == self.end
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.start == self.end
     }
@@ -99,7 +100,6 @@ pub enum Statement {
     Empty,
     Break,
     Continue,
-    Block(BlockStatement),
     Item(ItemStatement),
     Let(LetStatement),
     For(ForStatement),
@@ -238,7 +238,6 @@ pub enum Expression {
     Map(MapExpression),
     Table(TableExpression),
     Closure(ClosureExpression),
-    Range(RangeExpression),
     Slice(SliceExpression),
     Assign(AssignExpression),
     Call(CallExpression),
@@ -474,25 +473,9 @@ pub struct PrefixExpression {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum PostfixOp {
-    Await,
-    Try,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PostfixExpression {
-    pub op: PostfixOp,
-    pub lhs: Box<ExpressionNode>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct IdentifierExpression(pub AstNode<String>);
 
 impl IdentifierExpression {
-    pub fn new(name: String, span: Span) -> Self {
-        IdentifierExpression(AstNode::new(name, span))
-    }
-
     pub fn name(&self) -> &str {
         self.0.node().as_str()
     }

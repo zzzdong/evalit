@@ -91,9 +91,17 @@ fn core_cases() -> Vec<ScriptCase> {
         ScriptCase::new("global_max", "return max(3, 7);", Expect::Int(7)),
         ScriptCase::new("global_min", "return min(3, 7);", Expect::Int(3)),
         ScriptCase::new("global_abs", "return abs(-5);", Expect::Int(5)),
-        ScriptCase::new("global_type_of", r#"return type_of(42);"#, Expect::Str("int")),
+        ScriptCase::new(
+            "global_type_of",
+            r#"return type_of(42);"#,
+            Expect::Str("int"),
+        ),
         ScriptCase::new("global_is_int", "return is_int(42);", Expect::Bool(true)),
-        ScriptCase::new("global_to_string", r#"return to_string(42);"#, Expect::Str("42")),
+        ScriptCase::new(
+            "global_to_string",
+            r#"return to_string(42);"#,
+            Expect::Str("42"),
+        ),
         // --- 新增标准库方法冒烟 ---
         ScriptCase::new(
             "array_push_pop",
@@ -304,8 +312,10 @@ fn new_stdlib_functions_are_callable() {
             "stdlib function `{name}` ({script}) must not error, got {result:?}"
         );
         let value = result.unwrap().unwrap_or(OwnedValue::Null);
-        assert!(!matches!(value, OwnedValue::Null) || name == "print" || name == "println",
-            "stdlib function `{name}` ({script}) should not return null unexpectedly, got {value:?}");
+        assert!(
+            !matches!(value, OwnedValue::Null) || name == "print" || name == "println",
+            "stdlib function `{name}` ({script}) should not return null unexpectedly, got {value:?}"
+        );
     }
 }
 
@@ -320,24 +330,57 @@ fn new_stdlib_methods_are_callable() {
         ("string slice", r#"return "hello".slice(1, 4);"#),
         ("string substring", r#"return "hello".substring(1, 4);"#),
         ("string index_of", r#"return "hello".index_of("l");"#),
-        ("string last_index_of", r#"return "hello".last_index_of("l");"#),
+        (
+            "string last_index_of",
+            r#"return "hello".last_index_of("l");"#,
+        ),
         ("string includes", r#"return "hello".includes("ell");"#),
-        ("string replace_all", r#"return "aaa".replace_all("a", "b");"#),
+        (
+            "string replace_all",
+            r#"return "aaa".replace_all("a", "b");"#,
+        ),
         ("string to_string", r#"return 42.to_string();"#),
         ("array join", r#"return [1, 2, 3].join();"#),
         ("array concat", r#"return [1, 2].concat([3, 4]);"#),
-        ("array filter", r#"fn e(x) { return x > 1; } return [1, 2, 3].filter(e);"#),
-        ("array map", r#"fn d(x) { return x * 2; } return [1, 2, 3].map(d);"#),
-        ("array for_each", r#"let s = [0]; fn add(x) { s[0] = s[0] + x; } [1, 2, 3].for_each(add); return s[0];"#),
-        ("array reverse", "let a = [1, 2, 3]; a.reverse(); return a[0];"),
+        (
+            "array filter",
+            r#"fn e(x) { return x > 1; } return [1, 2, 3].filter(e);"#,
+        ),
+        (
+            "array map",
+            r#"fn d(x) { return x * 2; } return [1, 2, 3].map(d);"#,
+        ),
+        (
+            "array for_each",
+            r#"let s = [0]; fn add(x) { s[0] = s[0] + x; } [1, 2, 3].for_each(add); return s[0];"#,
+        ),
+        (
+            "array reverse",
+            "let a = [1, 2, 3]; a.reverse(); return a[0];",
+        ),
         ("array sort", "let a = [3, 1, 2]; a.sort(); return a[0];"),
         ("array shift", "let a = [1, 2, 3]; return a.shift();"),
-        ("array unshift", "let a = [1, 2]; a.unshift(0); return a[0];"),
-        ("array splice", "let a = [1, 2, 3, 4]; return a.splice(1, 2)[0];"),
+        (
+            "array unshift",
+            "let a = [1, 2]; a.unshift(0); return a[0];",
+        ),
+        (
+            "array splice",
+            "let a = [1, 2, 3, 4]; return a.splice(1, 2)[0];",
+        ),
         ("array fill", "let a = [1, 2, 3]; a.fill(0); return a[0];"),
-        ("array every", r#"fn e(x) { return x > 0; } return [1, 2, 3].every(e);"#),
-        ("array some", r#"fn e(x) { return x > 2; } return [1, 2, 3].some(e);"#),
-        ("array reduce", r#"fn add(acc, x) { return acc + x; } return [1, 2, 3].reduce(add, 0);"#),
+        (
+            "array every",
+            r#"fn e(x) { return x > 0; } return [1, 2, 3].every(e);"#,
+        ),
+        (
+            "array some",
+            r#"fn e(x) { return x > 2; } return [1, 2, 3].some(e);"#,
+        ),
+        (
+            "array reduce",
+            r#"fn add(acc, x) { return acc + x; } return [1, 2, 3].reduce(add, 0);"#,
+        ),
         ("array entries", r#"return ["a", "b"].entries();"#),
         ("array keys", r#"return ["a", "b"].keys();"#),
         ("array values", r#"return ["a", "b"].values();"#),
@@ -345,7 +388,10 @@ fn new_stdlib_methods_are_callable() {
         ("number is_integer", "return (42).is_integer();"),
         ("number is_finite", "return (1.0).is_finite();"),
         ("number sign", "return (-5).sign();"),
-        ("map merge", r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#),
+        (
+            "map merge",
+            r#"let m1 = {"a": 1}; let m2 = {"b": 2}; m1.merge(m2); return m1["b"];"#,
+        ),
         ("json parse", r#"return json_parse("{\"a\": 1}").a;"#),
         ("json stringify", r#"return json_stringify([1, 2]);"#),
     ];

@@ -94,10 +94,7 @@ impl Interpreter {
     ///
     /// 生产环境推荐改用 [`Script::compile`] + [`Script::run_blocking`]，
     /// 避免重复编译并可挂执行护栏。
-    pub fn eval<'s>(
-        script: &'s str,
-        env: Environment,
-    ) -> Result<Option<OwnedValue>, Error<'s>> {
+    pub fn eval<'s>(script: &'s str, env: Environment) -> Result<Option<OwnedValue>, Error<'s>> {
         let module = Compiler::new().compile(script, &env)?;
 
         let mut vm = VM::new(module, env);

@@ -22,19 +22,20 @@ pub enum EnvVariable {
 /// 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM
 /// 构造时才诞生。因此需要堆分配的值（数组、map、宿主对象）不能提前算好，
 /// 只能延迟到 VM 就绪之后再物化。
+/// 延迟物化工厂：VM 就绪后把宿主数据转换成脚本 `Value`。
+pub type HostValueFactory =
+    Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DeferredValue {
     /// 该值提供的方法名（宿主对象用）：编译期据此判断方法名是否合法。
     host_methods: Vec<String>,
     /// 物化工厂：拿到 VM 后算出真正的值。
-    factory: Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync>,
+    factory: HostValueFactory,
 }
 
 impl DeferredValue {
-    pub fn new(
-        host_methods: Vec<String>,
-        factory: Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync>,
-    ) -> Self {
+    pub fn new(host_methods: Vec<String>, factory: HostValueFactory) -> Self {
         DeferredValue {
             host_methods,
             factory,
@@ -47,9 +48,7 @@ impl DeferredValue {
     }
 
     /// 物化工厂：拿到 VM 后算出真正的值。
-    pub(crate) fn factory(
-        &self,
-    ) -> &Arc<dyn Fn(&mut crate::runtime::VM) -> Result<Value, RuntimeError> + Send + Sync> {
+    pub(crate) fn factory(&self) -> &HostValueFactory {
         &self.factory
     }
 }
@@ -129,11 +128,7 @@ impl Environment {
         self.native_functions.keys()
     }
 
-    pub fn with_variable(
-        mut self,
-        name: impl ToString,
-        value: impl Into<OwnedValue>,
-    ) -> Self {
+    pub fn with_variable(mut self, name: impl ToString, value: impl Into<OwnedValue>) -> Self {
         self.insert(name, value);
         self
     }
@@ -141,7 +136,7 @@ impl Environment {
     pub fn with_function<Args: 'static>(
         mut self,
         name: impl ToString,
-        callable: impl super::Callable<Args> + Send + Sync + 'static,
+        callable: impl super::Callable<Args> + 'static,
     ) -> Self {
         self.define_function(name, callable);
         self
@@ -272,7 +267,7 @@ impl Environment {
     pub fn define_function<Args: 'static>(
         &mut self,
         name: impl ToString,
-        callable: impl super::Callable<Args> + Send + Sync + 'static,
+        callable: impl super::Callable<Args> + 'static,
     ) {
         let name_str = name.to_string();
         let boxed: Arc<dyn Function> = Arc::new(callable.into_function());
@@ -316,7 +311,7 @@ impl Environment {
     pub fn define_async_host<Args: 'static>(
         &mut self,
         name: impl ToString,
-        callable: impl super::AsyncHostCallable<Args> + Send + Sync + 'static,
+        callable: impl super::AsyncHostCallable<Args> + 'static,
     ) {
         let name_str = name.to_string();
         let boxed: Arc<dyn super::AsyncHostFunction> =
@@ -331,7 +326,7 @@ impl Environment {
     pub fn with_async_host<Args: 'static>(
         mut self,
         name: impl ToString,
-        callable: impl super::AsyncHostCallable<Args> + Send + Sync + 'static,
+        callable: impl super::AsyncHostCallable<Args> + 'static,
     ) -> Self {
         self.define_async_host(name, callable);
         self

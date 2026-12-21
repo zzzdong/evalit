@@ -217,8 +217,11 @@ fn numeric_stdlib_functions_under_load_are_exact() {
     return total;
     "#;
     // 对称分布验证：abs+max+min 消去后剩 clamp01 累加
-    let result = eval_int(&script);
-    assert!(result > 0, "numeric stdlib under load should produce positive result, got {result}");
+    let result = eval_int(script);
+    assert!(
+        result > 0,
+        "numeric stdlib under load should produce positive result, got {result}"
+    );
 }
 
 /// 大量调用字符串方法不得丢失精度或泄漏内存。
@@ -239,7 +242,10 @@ fn string_stdlib_functions_under_load_are_exact() {
     "#;
     // 每轮贡献：11 + 11 + 11 + 1 + 1 + 1 = 36，2000 轮 = 72000
     let result = eval_int(script);
-    assert_eq!(result, 72000, "string stdlib under load should produce 72000, got {result}");
+    assert_eq!(
+        result, 72000,
+        "string stdlib under load should produce 72000, got {result}"
+    );
 }
 
 /// 大量调用数组方法不得丢失精度。
@@ -263,7 +269,10 @@ fn array_stdlib_functions_under_load_are_exact() {
     "#;
     // 每轮：filter 偶数有 5 个 (0,2,4,6,8)，map[5]=10，reduce 0..9 和=45，总计 60，1000 轮 = 60000
     let result = eval_int(script);
-    assert!(result > 0, "array stdlib under load should produce positive result, got {result}");
+    assert!(
+        result > 0,
+        "array stdlib under load should produce positive result, got {result}"
+    );
 }
 
 /// 大量调用 `is_int` / `is_float` / `is_string` / `to_string` 不得出错。
@@ -282,7 +291,10 @@ fn type_check_stdlib_functions_under_load_are_exact() {
     // 每轮：3 + len(str(i))。i 从 0 到 2999
     // 预期总计约 19890
     let result = eval_int(script);
-    assert!(result > 0, "type check stdlib under load should produce positive result, got {result}");
+    assert!(
+        result > 0,
+        "type check stdlib under load should produce positive result, got {result}"
+    );
 }
 
 /// 大量调用 `map` / `filter` / `reduce` 组合不得出错。
@@ -305,5 +317,8 @@ fn higher_order_array_functions_under_load_are_exact() {
     // 每轮：arr = [-5..5]，map(inc) = [-4..6]，filter(is_pos) = [1..6]，reduce sum = 21
     // 500 轮 = 10500
     let result = eval_int(script);
-    assert!(result > 0, "higher order array stdlib under load should produce positive result, got {result}");
+    assert!(
+        result > 0,
+        "higher order array stdlib under load should produce positive result, got {result}"
+    );
 }

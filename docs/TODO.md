@@ -52,8 +52,8 @@
 - [x] 单测 / 集成测护栏改为显式 `Limits` / `with_*` 配置（`VM::new` 不再读取
       `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
       `tests/system/gc_roots.rs`。
-- [ ] 刷新 `docs/test-baseline.jsonl`：当前快照为 2026-12-15 的 309 条，用例已扩充到 448 条；
-      比较器忽略新增用例，因此不构成 CI 回退，但基线数字应与 README 通过率同步。
+- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-21 生成，505 条用例（全部通过）；
+      比较器把「基线通过但当前被删除」的测试视为回退。
 
 ## 约定
 

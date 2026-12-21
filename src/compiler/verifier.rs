@@ -247,10 +247,10 @@ impl<'a> Verifier<'a> {
                 }
             }
             Opcode::CallEx => {
-                if let Operand::Symbol(function) = operands[0] {
-                    if !self.module.symtab.contains_key(&FunctionId::new(function)) {
-                        return Err(VerifyError::UnknownFunction { pc, function });
-                    }
+                if let Operand::Symbol(function) = operands[0]
+                    && !self.module.symtab.contains_key(&FunctionId::new(function))
+                {
+                    return Err(VerifyError::UnknownFunction { pc, function });
                 }
             }
             _ => {}
@@ -264,14 +264,13 @@ impl<'a> Verifier<'a> {
             .ranges
             .iter()
             .find(|(start, end)| pc >= *start && pc < *end)
+            && (target < start || target >= end)
         {
-            if target < start || target >= end {
-                return Err(VerifyError::JumpTargetOutOfBounds {
-                    pc,
-                    target: target as isize,
-                    len: self.module.instructions.len(),
-                });
-            }
+            return Err(VerifyError::JumpTargetOutOfBounds {
+                pc,
+                target: target as isize,
+                len: self.module.instructions.len(),
+            });
         }
         Ok(())
     }

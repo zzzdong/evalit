@@ -1045,9 +1045,7 @@ impl Serialize for Value {
             Value::Float(f) => serializer.serialize_f64(*f),
             Value::Char(c) => serializer.serialize_char(*c),
             Value::String(s) => serializer.serialize_str(s.as_ref()),
-            Value::HostAwaitable(_) => {
-                Err(ser::Error::custom("an awaitable cannot be serialized"))
-            }
+            Value::HostAwaitable(_) => Err(ser::Error::custom("an awaitable cannot be serialized")),
             Value::Object(gc) => {
                 let _guard = enter(*gc).map_err(ser::Error::custom)?;
                 let obj = gc.borrow();
@@ -1101,7 +1099,6 @@ impl Serialize for Value {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // OwnedValue 的 serde 序列化（跨 VM 边界的 JSON / 宿主侧读取）
 // ---------------------------------------------------------------------------
@@ -1151,7 +1148,9 @@ impl Serialize for OwnedValue {
                 }
                 map.end()
             }
-            OwnedValue::Enum { .. } => Err(ser::Error::custom("an enum value cannot be serialized")),
+            OwnedValue::Enum { .. } => {
+                Err(ser::Error::custom("an enum value cannot be serialized"))
+            }
             OwnedValue::HostObject(host) => Err(ser::Error::custom(format!(
                 "a host object ({}) cannot be serialized",
                 host.type_name()
@@ -1163,6 +1162,7 @@ impl Serialize for OwnedValue {
 impl OwnedValue {
     /// owned 值 → `serde_json::Value`（JSON 边界）。
     pub fn to_json(&self) -> Result<serde_json::Value, RuntimeError> {
-        serde_json::to_value(self).map_err(|err| RuntimeError::internal(format!("json error: {err}")))
+        serde_json::to_value(self)
+            .map_err(|err| RuntimeError::internal(format!("json error: {err}")))
     }
 }

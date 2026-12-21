@@ -226,8 +226,8 @@ impl std::fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ErrorKind::Parse(error) => write!(f, "Parse error: {error}"),
-            ErrorKind::Type(error) => write!(f, "Type error: {error:?}"),
-            ErrorKind::Semantic(error) => write!(f, "Semantic error: {error:?}"),
+            ErrorKind::Type(error) => write!(f, "Type error: {error}"),
+            ErrorKind::Semantic(error) => write!(f, "Semantic error: {error}"),
             ErrorKind::Verify(msg) => write!(f, "Verify error: {msg}"),
             ErrorKind::Limit(msg) => write!(f, "Limit error: {msg}"),
         }

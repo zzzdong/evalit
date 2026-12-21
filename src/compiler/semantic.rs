@@ -10,10 +10,6 @@ pub struct SemanticError {
 }
 
 impl SemanticError {
-    pub fn new(span: Span, kind: ErrKind) -> SemanticError {
-        SemanticError { span, kind }
-    }
-
     pub fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -50,6 +46,27 @@ pub enum ErrKind {
 impl ErrKind {
     pub fn with_span(self, span: Span) -> SemanticError {
         SemanticError { span, kind: self }
+    }
+}
+
+impl std::fmt::Display for ErrKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ErrKind::UndefinedVariable(name) => write!(f, "undefined variable `{name}`"),
+            ErrKind::UndefinedType(name) => write!(f, "undefined type `{name}`"),
+            ErrKind::UnknownMethod(name) => write!(f, "unknown method `{name}`"),
+            ErrKind::UnknownVariant(name) => write!(f, "unknown variant `{name}`"),
+            ErrKind::InvalidPattern(detail) => write!(f, "invalid pattern: {detail}"),
+            ErrKind::BreakOutsideLoop => write!(f, "`break` outside loop"),
+            ErrKind::ContinueOutsideLoop => write!(f, "`continue` outside loop"),
+            ErrKind::Unsupported(what) => write!(f, "unsupported feature: {what}"),
+        }
+    }
+}
+
+impl std::fmt::Display for SemanticError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)
     }
 }
 
@@ -104,7 +121,6 @@ impl<'a> SemanticAnalyzer<'a> {
             Statement::Repeat(repeat_stmt) => self.analyze_repeat_statement(repeat_stmt),
             Statement::For(for_stmt) => self.analyze_for_statement(for_stmt),
             Statement::Return(return_stmt) => self.analyze_return_statement(return_stmt, span),
-            Statement::Block(block) => self.analyze_block(block),
             Statement::Break => self.analyze_break_statement(span),
             Statement::Continue => self.analyze_continue_statement(span),
             Statement::Empty => Ok(()),
@@ -336,7 +352,6 @@ impl<'a> SemanticAnalyzer<'a> {
             Expression::PropertyGet(expr) => self.analyze_property_get_expression(expr),
             Expression::PropertySet(expr) => self.analyze_property_set_expression(expr),
             Expression::Assign(expr) => self.analyze_assign_expression(expr),
-            Expression::Range(expr) => self.analyze_range_expression(expr),
             Expression::Slice(expr) => self.analyze_slice_expression(expr),
             Expression::Try(expr) => self.analyze_try_expression(expr),
             Expression::Await(expr) => self.analyze_await_expression(expr),

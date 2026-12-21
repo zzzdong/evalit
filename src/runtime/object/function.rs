@@ -1,41 +1,6 @@
-use std::fmt;
 use std::marker::PhantomData;
 
-use crate::{RuntimeError, Value, bytecode::FunctionId};
-
-#[derive(Debug, Clone, Copy)]
-pub struct UserFunction(FunctionId);
-
-impl UserFunction {
-    pub fn new(id: FunctionId) -> Self {
-        Self(id)
-    }
-
-    pub fn id(&self) -> FunctionId {
-        self.0
-    }
-}
-
-/// NativeFunction - 用于宿主函数注册
-pub struct NativeFunction {
-    pub name: String,
-    pub func: Box<dyn Function + Send + Sync + 'static>,
-}
-
-impl NativeFunction {
-    pub fn new(name: impl ToString, func: Box<dyn Function + Send + Sync + 'static>) -> Self {
-        Self {
-            name: name.to_string(),
-            func,
-        }
-    }
-}
-
-impl fmt::Debug for NativeFunction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<NativeFunction`{}`>", self.name)
-    }
-}
+use crate::{RuntimeError, Value};
 
 /// Function trait for external functions.
 ///

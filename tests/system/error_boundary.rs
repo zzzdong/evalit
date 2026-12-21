@@ -207,14 +207,11 @@ fn oversized_or_deeply_nested_sources_are_rejected_without_stack_overflow() {
                 "else if false { x = 1; }".repeat(1000)
             ),
         ),
-        (
-            "oversized source",
-            {
-                let mut src = String::from("return 1;");
-                src.push_str(&" ".repeat(1024 * 1024));
-                src
-            },
-        ),
+        ("oversized source", {
+            let mut src = String::from("return 1;");
+            src.push_str(&" ".repeat(1024 * 1024));
+            src
+        }),
     ];
     let handle = thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
@@ -229,7 +226,9 @@ fn oversized_or_deeply_nested_sources_are_rejected_without_stack_overflow() {
                 .collect::<Vec<_>>()
         })
         .expect("thread should spawn");
-    let results = handle.join().expect("compilation must not abort the process");
+    let results = handle
+        .join()
+        .expect("compilation must not abort the process");
     for (name, text) in results {
         let text = text.unwrap_or_else(|| panic!("{name} must be rejected by compile limits"));
         assert!(

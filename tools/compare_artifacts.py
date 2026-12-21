@@ -7,9 +7,9 @@
 
 输出：
     - 状态互换列表：同一 test_id 在两个文件中状态不同
-    - 回退列表：baseline 为 passed，current 为 failed
+    - 回退列表：baseline 为 passed，current 为 failed/skipped，或测试被删除
     - 提升列表：baseline 为 failed/skipped，current 为 passed
-    非零退出码表示有回退。
+    非零退出码表示有回退（删除基线中已通过的测试也算回退）。
 """
 
 import json
@@ -54,7 +54,22 @@ def compare(baseline: Dict[str, dict], current: Dict[str, dict]) -> Tuple[List[d
             # 新增测试，不视为回退或提升
             continue
         if b is not None and c is None:
-            # 测试被移除，不视为回退
+            # 基线中已通过的测试被删除属于回归：不能靠删测试让 CI 变绿。
+            if b["status"] == "passed":
+                switches.append({
+                    "test_id": test_id,
+                    "baseline_status": b["status"],
+                    "current_status": "missing",
+                    "baseline_error": b.get("error", ""),
+                    "current_error": "test removed from current artifact",
+                })
+                regressions.append({
+                    "test_id": test_id,
+                    "baseline_status": b["status"],
+                    "current_status": "missing",
+                    "baseline_error": b.get("error", ""),
+                    "current_error": "test removed from current artifact",
+                })
             continue
 
         b_status = b["status"]
@@ -114,7 +129,7 @@ def main():
                 print(f"    current error: {s['current_error']}")
 
     if regressions:
-        print("\n=== 回退列表（baseline passed -> current failed/skipped）===")
+        print("\n=== 回退列表（baseline passed -> current failed/skipped/missing）===")
         for r in regressions:
             print(f"  {r['test_id']}: {r['baseline_status']} -> {r['current_status']}")
             if r["current_error"]:

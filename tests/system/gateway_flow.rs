@@ -14,17 +14,14 @@ async fn gateway_handler_flow() {
 
     env.insert_host_object(
         "greeter",
-        HostObject::new("Greeter", 1i64).method(
-            "greet",
-            |_g: &mut i64, args: &[OwnedValue]| {
-                let who = args
-                    .first()
-                    .and_then(|v| v.as_string())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "world".to_string());
-                Ok(format!("Hello, {who}!").into())
-            },
-        ),
+        HostObject::new("Greeter", 1i64).method("greet", |_g: &mut i64, args: &[OwnedValue]| {
+            let who = args
+                .first()
+                .and_then(|v| v.as_string())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "world".to_string());
+            Ok(format!("Hello, {who}!").into())
+        }),
     );
 
     env.define_async_host("sleep_ms", |cx: &mut HostContext, ms: i64| {

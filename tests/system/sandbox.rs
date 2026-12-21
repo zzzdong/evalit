@@ -40,7 +40,12 @@ fn builtin_allowlist_exposes_only_requested_functions() {
     assert_eq!(eval_value("assert(true); return 1;", env.clone()), 1i64);
 
     // 未列入白名单的能力在编译期就不可见。
-    for script in ["print(1);", "return pcall(len, [1]);", "return abs(-1);", "panic(1);"] {
+    for script in [
+        "print(1);",
+        "return pcall(len, [1]);",
+        "return abs(-1);",
+        "panic(1);",
+    ] {
         let err = Interpreter::eval(script, env.clone()).expect_err("must be rejected");
         assert!(
             matches!(err, evalit::Error::Compile(_)),

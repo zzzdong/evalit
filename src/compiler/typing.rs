@@ -23,6 +23,26 @@ impl TypeError {
     }
 }
 
+impl std::fmt::Display for ErrKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ErrKind::Message(message) => write!(f, "{message}"),
+            ErrKind::UnresovledType(name) => write!(f, "unresolved type `{name}`"),
+            ErrKind::DuplicateName(name) => write!(f, "duplicate name `{name}`"),
+            ErrKind::TypeMismatch { expected, actual } => {
+                write!(f, "type mismatch: expected {expected:?}, got {actual:?}")
+            }
+            ErrKind::NonExhaustiveMatch(detail) => write!(f, "non-exhaustive match: {detail}"),
+        }
+    }
+}
+
+impl std::fmt::Display for TypeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)
+    }
+}
+
 impl From<ErrKind> for TypeError {
     fn from(value: ErrKind) -> Self {
         TypeError {
@@ -70,23 +90,12 @@ pub enum Type {
 }
 
 impl Type {
-    pub fn is_any(&self) -> bool {
-        matches!(self, Type::Any)
-    }
-    pub fn is_boolean(&self) -> bool {
-        matches!(self, Type::Boolean)
-    }
-
     pub fn is_numeric(&self) -> bool {
         matches!(self, Type::Byte | Type::Integer | Type::Float)
     }
 
     pub fn is_string(&self) -> bool {
         matches!(self, Type::String)
-    }
-
-    pub fn is_array(&self) -> bool {
-        matches!(self, Type::Array)
     }
 }
 
@@ -159,26 +168,8 @@ impl TypeContext {
         self.functions.values().map(|func| &**func)
     }
 
-    pub fn type_is_defined(&self, name: &str) -> bool {
-        self.name_to_id.contains_key(name) || self.functions.contains_key(name)
-    }
-
     pub fn get_type_id(&self, name: &str) -> Option<TypeId> {
         self.name_to_id.get(name).copied()
-    }
-
-    pub fn get_type(&self, name: &str) -> Option<Type> {
-        match self.name_to_id.get(name) {
-            Some(id) => match self.type_defs.get(id) {
-                Some(TypeDef::Struct(_)) => Some(Type::Struct(*id)),
-                Some(TypeDef::Enum(_)) => Some(Type::Enum(*id)),
-                None => panic!("Type not found"),
-            },
-            None => self
-                .functions
-                .get(name)
-                .map(|func| Type::Function(func.clone())),
-        }
     }
 
     pub fn get_type_def(&self, name: &str) -> Option<&TypeDef> {
@@ -468,7 +459,7 @@ impl<'a> TypeChecker<'a> {
             self.symbols.insert(name.to_string(), Type::Any);
         }
         // insert function type
-        for (_name, func) in self.type_cx.functions.iter() {
+        for func in self.type_cx.functions.values() {
             self.symbols
                 .insert(func.name.clone(), Type::Function(func.clone()));
         }
@@ -482,7 +473,6 @@ impl<'a> TypeChecker<'a> {
     fn check_statement(&mut self, stmt: &StatementNode) -> Result<(), TypeError> {
         match &stmt.node {
             Statement::Let(let_stmt) => self.check_let_statement(let_stmt),
-            Statement::Block(block) => self.check_block_statement(block),
             Statement::If(if_stmt) => self.check_if_statement(if_stmt),
             Statement::While(while_stmt) => self.check_while_statement(while_stmt),
             Statement::Repeat(repeat_stmt) => self.check_repeat_statement(repeat_stmt),
@@ -699,7 +689,6 @@ impl<'a> TypeChecker<'a> {
             Expression::Map(_map) => Ok(Type::Any), // 暂定Map类型为Any
             Expression::Table(table) => self.check_table(table),
             Expression::Closure(closure) => self.check_closure(closure),
-            Expression::Range(_range) => Ok(Type::Any), // 暂定Range类型为Any
             Expression::Slice(slice) => self.check_slice(slice),
             Expression::Assign(assign) => self.check_assign(assign),
             Expression::IndexGet(index) => self.check_index_get(index),
@@ -973,11 +962,11 @@ impl<'a> TypeChecker<'a> {
                     let mut tail_type = Type::Any;
                     let len = block.0.len();
                     for (index, statement) in block.0.iter().enumerate() {
-                        if index + 1 == len {
-                            if let Statement::Expression(expr) = &statement.node {
-                                tail_type = self.check_expression(expr)?;
-                                break;
-                            }
+                        if index + 1 == len
+                            && let Statement::Expression(expr) = &statement.node
+                        {
+                            tail_type = self.check_expression(expr)?;
+                            break;
                         }
                         self.check_statement(statement)?;
                     }

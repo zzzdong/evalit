@@ -275,3 +275,36 @@
     结果才计入堆预算），与 ASYNC-DESIGN 的 host 调度模型一致；内存计费是**近似值**（BTreeMap 节点
     按固定开销估算、分配器块大小未计入），对 64KB 级沙箱预算足够保守；`Chunk` 固定槽数组不计入
     （否则 64KB 上限在空 VM 就失败），只按存活对象的 `Slot` 计费。
+
+- P0-H：P0 回归、CI gate、clippy 清理与基线/文档工具修正（P0 里程碑收尾）。
+  - **clippy/fmt 清零**：`cargo fmt` 全仓格式化；`cargo clippy --all-targets -- -D warnings`
+    零告警（含 examples；auto-fix 处理 collapsible_if / needless_borrow 等 60+ 处）。
+  - **死代码清理**：删除未编译的旧参考解释器 `src/compiler/ast/interpreter.rs`、重复且未使用的
+    `runtime/object/tuple.rs` 与 `runtime/object/function.rs` 中的 `UserFunction`/`NativeFunction`；
+    移除 parser 永不产生的 `Statement::Block`、`Expression::Range`、`PostfixOp`/`PostfixExpression`
+    及 `ValueRef`、`BuiltinMethod::name`、`MirConstant::as_f64`、未用 typing helpers；
+    `Span::is_empty` 收为 `#[cfg(test)]`；`Gc::from_raw` 移除；`Slot` 提升为 `pub(crate)` 修复
+    private-interface；复杂类型抽成 `PendingPatch` / `HostValueFactory` / `EnumPair` 别名；
+    `check_value_use` 加 `too_many_arguments` 说明性 allow。
+  - **编译错误可读性**（P0-G 遗留）：为 `typing::ErrKind`/`TypeError` 与
+    `semantic::ErrKind`/`SemanticError` 实现 `Display`；`ErrorKind::Display` 改用 `{error}`
+    而不是 `{error:?}`，`CompileError::detail()` 不再输出 Debug 结构。
+  - **CI gate**：`.github/workflows/rust.yml` 增加 `cargo fmt -- --check`、
+    `cargo clippy --all-targets -- -D warnings`、`tests/system/gc_roots.rs` 的 debug 与
+    `--release` GC stress 步骤；保留 golden / serde / no-default-features / 基线 / 栈预算。
+    CI 不再设置 `EVALIT_STEP_LIMIT` 等 env（护栏由测试显式 `Limits` 配置）。
+  - **基线与文档数字**：重新生成 `docs/test-baseline.jsonl`（505 条用例，全部 passed；
+    2026-12-21）；README 通过率更新为 505/505；`tools/gen_doc_numbers.sh` 修复百分比计算
+    （旧实现把 Python f-string 变量名当字面量，恒输出 0.00%）并去掉硬编码旧预算文案；
+    `tools/compare_artifacts.py` 把「基线中 passed 但当前被删除」的测试判为回退（退出码非零）。
+  - **文档同步**：`AGENTS.md`（命令、CI、GC/护栏、测试组件、删除旧解释器引用）、
+    `docs/GC-DESIGN.md`、`docs/TODO.md`、`docs/ASYNC-DESIGN.md`、`docs/AOT-CRANELIFT-DRAFT.md`、
+    `docs/REFACTOR-PLAN.md`（P0 状态完成、P0-F/P0-H 验收更新）。
+  - 验证：`cargo fmt -- --check`；`cargo clippy --all-targets -- -D warnings`；
+    `cargo test --all-targets --no-fail-fast`（lib 162 / smoke 13 / feature 147 / correctness 32 /
+    regression 24 / system 103 / performance 24+2 ignored）；`cargo test --no-default-features`；
+    `cargo test --doc`；`cargo test --release --test system gc_roots`；
+    `EVALIT_ARTIFACT=1 bash tools/run-tests.sh all,lib` → 505 passed、比较器无回退。
+  - 偏差：旧 `src/compiler/ast/interpreter.rs` 删除后 `AGENTS.md` 不再声称存在该模块测试；
+    `Error::source()`/runtime 源码位置/调用栈仍归 P1-C；Miri/fuzz/ASan/MSRV/benchmark 拆分归 P1-H；
+    `Value` 的 `is_empty` 以 allow 注释说明（len 返回 `Result`，不提供 bool 判空）。

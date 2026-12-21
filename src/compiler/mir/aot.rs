@@ -140,16 +140,9 @@ pub fn validate_aot_subset(module: &MirModule, caps: AotCapabilities) -> Result<
 /// 实现 `compile`：`MirModule → CLIF → object`，复用 `validate_aot_subset` 做
 /// 能力门槛；GC root slots、错误返回 ABI 与 `tick` 护栏按 `docs/AOT-CRANELIFT-DRAFT.md`
 /// 设计接入。
+#[derive(Default)]
 pub struct CraneliftBackend {
     pub capabilities: AotCapabilities,
-}
-
-impl Default for CraneliftBackend {
-    fn default() -> Self {
-        Self {
-            capabilities: AotCapabilities::default(),
-        }
-    }
 }
 
 impl AotBackend for CraneliftBackend {

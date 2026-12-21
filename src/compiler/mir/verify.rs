@@ -454,6 +454,7 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_value_use(
     function_id: u32,
     block: &MirBlock,
@@ -598,7 +599,7 @@ fn compute_dominators(
             }
             let mut new_set = new_set.unwrap_or_default();
             new_set.insert(block_id);
-            if &new_set != &dominators[&block_id] {
+            if new_set != dominators[&block_id] {
                 dominators.insert(block_id, new_set);
                 changed = true;
             }

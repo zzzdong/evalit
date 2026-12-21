@@ -318,16 +318,18 @@ impl<T: HostArg> HostArg for Option<T> {
 
 impl<T: HostArg> HostArg for Vec<T> {
     fn from_host_arg(value: &Value) -> Result<Self, RuntimeError> {
-        let items = value.as_array().ok_or_else(|| RuntimeError::invalid_type::<Vec<T>>(value))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| RuntimeError::invalid_type::<Vec<T>>(value))?;
         items.iter().map(T::from_host_arg).collect()
     }
 }
 
 impl<T: HostArg> HostArg for std::collections::BTreeMap<String, T> {
     fn from_host_arg(value: &Value) -> Result<Self, RuntimeError> {
-        let entries = value
-            .as_map()
-            .ok_or_else(|| RuntimeError::invalid_type::<std::collections::BTreeMap<String, T>>(value))?;
+        let entries = value.as_map().ok_or_else(|| {
+            RuntimeError::invalid_type::<std::collections::BTreeMap<String, T>>(value)
+        })?;
         entries
             .iter()
             .map(|(key, item)| Ok((key.clone(), T::from_host_arg(item)?)))
@@ -337,9 +339,9 @@ impl<T: HostArg> HostArg for std::collections::BTreeMap<String, T> {
 
 impl<T: HostArg> HostArg for std::collections::HashMap<String, T> {
     fn from_host_arg(value: &Value) -> Result<Self, RuntimeError> {
-        let entries = value
-            .as_map()
-            .ok_or_else(|| RuntimeError::invalid_type::<std::collections::HashMap<String, T>>(value))?;
+        let entries = value.as_map().ok_or_else(|| {
+            RuntimeError::invalid_type::<std::collections::HashMap<String, T>>(value)
+        })?;
         entries
             .iter()
             .map(|(key, item)| Ok((key.clone(), T::from_host_arg(item)?)))
@@ -349,11 +351,8 @@ impl<T: HostArg> HostArg for std::collections::HashMap<String, T> {
 
 /// host 异步函数对象（类型擦除后由 `NativeFunctionObject::AsyncHost` 持有）。
 pub trait AsyncHostFunction: Send + Sync + 'static {
-    fn call(
-        &self,
-        cx: &mut HostContext<'_>,
-        args: &[Value],
-    ) -> Result<HostAwaitable, RuntimeError>;
+    fn call(&self, cx: &mut HostContext<'_>, args: &[Value])
+    -> Result<HostAwaitable, RuntimeError>;
 }
 
 /// 异步宿主函数的调用约定：`Args` 区分参数形态。
@@ -361,11 +360,8 @@ pub trait AsyncHostFunction: Send + Sync + 'static {
 /// 闭包形态：`Fn(&mut HostContext, A, B, ...) -> impl IntoAwaitableResult`，
 /// 每个参数类型实现 [`HostArg`]（owned 数据，不接收裸 `Value`）。
 pub trait AsyncHostCallable<Args>: Send + Sync + Sized + 'static {
-    fn call(
-        &self,
-        cx: &mut HostContext<'_>,
-        args: &[Value],
-    ) -> Result<HostAwaitable, RuntimeError>;
+    fn call(&self, cx: &mut HostContext<'_>, args: &[Value])
+    -> Result<HostAwaitable, RuntimeError>;
 
     fn into_async_host_function(self) -> IntoAsyncHostFunction<Self, Args> {
         IntoAsyncHostFunction {

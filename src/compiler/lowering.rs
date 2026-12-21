@@ -137,9 +137,6 @@ impl<'a> ASTLower<'a> {
             Statement::Continue => {
                 self.lower_continue_stmt();
             }
-            Statement::Block(block_stmt) => {
-                self.lower_block(block_stmt);
-            }
             Statement::Empty => {} // _ => unimplemented!("{:?}", statement),
         }
     }
@@ -684,7 +681,9 @@ impl<'a> ASTLower<'a> {
             && !captures.is_empty()
         {
             let self_closure = func_lower.builder.load_current_closure();
-            func_lower.symbols.insert(fn_name, Variable::new(self_closure));
+            func_lower
+                .symbols
+                .insert(fn_name, Variable::new(self_closure));
         }
 
         for (index, (capture_name, _)) in captures.iter().enumerate() {

@@ -87,27 +87,27 @@ impl MirPass for ConstFold {
                     MirInstKind::Binary { op, dst, lhs, rhs } => {
                         let lhs_value = operand_constant(lhs, &env, constants);
                         let rhs_value = operand_constant(rhs, &env, constants);
-                        if let (Some(lhs_value), Some(rhs_value)) = (lhs_value, rhs_value) {
-                            if let Some(result) = fold_binary(*op, &lhs_value, &rhs_value) {
-                                let new_id = intern_constant(constants, result);
-                                env.insert(*dst, constants[new_id.as_usize()].clone());
-                                new_kind = Some(MirInstKind::LoadConst {
-                                    dst: *dst,
-                                    constant: new_id,
-                                });
-                            }
+                        if let (Some(lhs_value), Some(rhs_value)) = (lhs_value, rhs_value)
+                            && let Some(result) = fold_binary(*op, &lhs_value, &rhs_value)
+                        {
+                            let new_id = intern_constant(constants, result);
+                            env.insert(*dst, constants[new_id.as_usize()].clone());
+                            new_kind = Some(MirInstKind::LoadConst {
+                                dst: *dst,
+                                constant: new_id,
+                            });
                         }
                     }
                     MirInstKind::Unary { op, dst, src } => {
-                        if let Some(value) = operand_constant(src, &env, constants) {
-                            if let Some(result) = fold_unary(*op, &value) {
-                                let new_id = intern_constant(constants, result);
-                                env.insert(*dst, constants[new_id.as_usize()].clone());
-                                new_kind = Some(MirInstKind::LoadConst {
-                                    dst: *dst,
-                                    constant: new_id,
-                                });
-                            }
+                        if let Some(value) = operand_constant(src, &env, constants)
+                            && let Some(result) = fold_unary(*op, &value)
+                        {
+                            let new_id = intern_constant(constants, result);
+                            env.insert(*dst, constants[new_id.as_usize()].clone());
+                            new_kind = Some(MirInstKind::LoadConst {
+                                dst: *dst,
+                                constant: new_id,
+                            });
                         }
                     }
                     _ => {}

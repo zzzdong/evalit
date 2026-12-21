@@ -1,7 +1,7 @@
 use evalit::{Environment, eval};
 
 fn main() {
-    let mut env = Environment::new();
+    let env = Environment::new();
 
     let script = r#"
     let sum = 0;

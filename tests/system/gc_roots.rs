@@ -164,8 +164,11 @@ fn owned_environment_materialization_survives_gc_stress() {
             OwnedValue::from(3i64),
         ],
     );
-    let module = compile("let total = 0; for x in items { total += x; } return total;", &env)
-        .expect("compile");
+    let module = compile(
+        "let total = 0; for x in items { total += x; } return total;",
+        &env,
+    )
+    .expect("compile");
     let mut vm = VM::new(module, env).with_gc_stress(true);
     assert_eq!(vm.run_blocking().expect("run").expect("value"), 6i64);
 }

@@ -107,11 +107,6 @@ impl BuiltinMethod {
     pub fn from_usize(index: usize) -> Option<Self> {
         BUILTIN_METHODS.get(index).map(|entry| entry.method)
     }
-
-    /// 方法名。
-    pub fn name(self) -> &'static str {
-        BUILTIN_METHODS[self.as_usize()].name
-    }
 }
 
 /// 内建方法表项。
@@ -991,7 +986,8 @@ fn call_pad_start(
     let target_len = args[0]
         .as_int()
         .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
-    let pad = args.get(1)
+    let pad = args
+        .get(1)
         .and_then(|v| v.as_string())
         .map(|s| s.as_ref().to_string())
         .unwrap_or_else(|| " ".to_string());
@@ -1012,7 +1008,8 @@ fn call_pad_end(
     let target_len = args[0]
         .as_int()
         .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
-    let pad = args.get(1)
+    let pad = args
+        .get(1)
         .and_then(|v| v.as_string())
         .map(|s| s.as_ref().to_string())
         .unwrap_or_else(|| " ".to_string());
@@ -1024,12 +1021,7 @@ fn call_pad_end(
 const MAX_PAD_TARGET_CHARS: usize = 1_000_000;
 
 /// 按字符数补齐字符串；负长度、空填充串与超长目标返回错误而不是 panic/OOM。
-fn pad_text(
-    text: &str,
-    target_len: i64,
-    pad: &str,
-    start: bool,
-) -> Result<String, RuntimeError> {
+fn pad_text(text: &str, target_len: i64, pad: &str, start: bool) -> Result<String, RuntimeError> {
     let target_len = usize::try_from(target_len).map_err(|_| {
         RuntimeError::invalid_operation(
             crate::bytecode::OperateKind::Call,
@@ -1082,7 +1074,11 @@ fn call_slice(
     if let Some(text) = string_text(&receiver, |t| t.to_string()) {
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len() as i64;
-        let start = if begin < 0 { (len + begin).max(0) } else { begin.min(len) } as usize;
+        let start = if begin < 0 {
+            (len + begin).max(0)
+        } else {
+            begin.min(len)
+        } as usize;
         let end_idx = match end {
             Some(e) => {
                 let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
@@ -1104,7 +1100,11 @@ fn call_slice(
             match &*obj {
                 Object::Array(arr) => {
                     let len = arr.len() as i64;
-                    let start = if begin < 0 { (len + begin).max(0) } else { begin.min(len) } as usize;
+                    let start = if begin < 0 {
+                        (len + begin).max(0)
+                    } else {
+                        begin.min(len)
+                    } as usize;
                     let end_idx = match end {
                         Some(e) => {
                             let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
@@ -1146,7 +1146,13 @@ fn call_substring(
         let len = chars.len() as i64;
         let mut start = if begin < 0 { 0 } else { begin.min(len) };
         let mut end_idx = match end {
-            Some(e) => if e < 0 { 0 } else { e.min(len) },
+            Some(e) => {
+                if e < 0 {
+                    0
+                } else {
+                    e.min(len)
+                }
+            }
             None => len,
         };
         if start > end_idx {
@@ -1181,7 +1187,9 @@ fn call_index_of(
             return Ok(Value::Int(-1));
         }
         for i in from_idx..chars.len() {
-            if i + search_chars.len() <= chars.len() && chars[i..i + search_chars.len()] == search_chars[..] {
+            if i + search_chars.len() <= chars.len()
+                && chars[i..i + search_chars.len()] == search_chars[..]
+            {
                 return Ok(Value::Int(i as i64));
             }
         }
@@ -1237,7 +1245,8 @@ fn call_last_index_of(
         let mut from_idx = if from < 0 { len as i64 + from } else { from };
         from_idx = from_idx.min(len as i64 - 1).max(0);
         for i in (0..=from_idx as usize).rev() {
-            if i + search_chars.len() <= len && chars[i..i + search_chars.len()] == search_chars[..] {
+            if i + search_chars.len() <= len && chars[i..i + search_chars.len()] == search_chars[..]
+            {
                 return Ok(Value::Int(i as i64));
             }
         }
@@ -1369,7 +1378,8 @@ fn call_join(
     let spec = &SPEC_JOIN;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let sep = args.get(0)
+    let sep = args
+        .first()
         .and_then(|v| v.as_string())
         .map(|s| s.as_ref().to_string())
         .unwrap_or_else(|| ",".to_string());
@@ -1379,8 +1389,10 @@ fn call_join(
             let obj = gc.borrow();
             match &*obj {
                 Object::Array(arr) => {
-                    let parts: Vec<String> = arr.as_slice().iter().map(|v| {
-                        match v {
+                    let parts: Vec<String> = arr
+                        .as_slice()
+                        .iter()
+                        .map(|v| match v {
                             Value::String(s) => s.as_ref().to_string(),
                             Value::Null => "null".to_string(),
                             Value::Bool(b) => b.to_string(),
@@ -1389,8 +1401,8 @@ fn call_join(
                             Value::Char(c) => c.to_string(),
                             Value::Object(_) => format!("{v}"),
                             Value::HostAwaitable(_) => "<awaitable>".to_string(),
-                        }
-                    }).collect();
+                        })
+                        .collect();
                     Ok(Value::String(Arc::from(parts.join(sep.as_str()))))
                 }
                 _ => Err(wrong_receiver(type_name, "Array")),
@@ -1452,7 +1464,6 @@ fn call_concat(
     Ok(result)
 }
 
-
 /// 把数组回调期间需要保活的快照元素与回调对象钉成 GC 根。
 ///
 /// `vm.call_value` 可能触发 GC；回调里可以清空接收者，因此快照元素不能只靠
@@ -1479,9 +1490,10 @@ fn call_find(
     let spec = &SPEC_FIND;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1515,9 +1527,10 @@ fn call_find_index(
     let spec = &SPEC_FIND_INDEX;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1551,9 +1564,10 @@ fn call_filter(
     let spec = &SPEC_FILTER;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1602,9 +1616,10 @@ fn call_map(
     let spec = &SPEC_MAP;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1656,9 +1671,10 @@ fn call_for_each(
     let spec = &SPEC_FOR_EACH;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1720,7 +1736,7 @@ fn call_sort(
             let mut obj = gc.borrow_mut();
             match &mut *obj {
                 Object::Array(arr) => {
-                    arr.sort_by(|a, b| value_cmp(a, b));
+                    arr.sort_by(value_cmp);
                     Ok(Value::Null)
                 }
                 _ => Err(wrong_receiver(type_name, "Array")),
@@ -1735,7 +1751,9 @@ fn value_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y).unwrap_or(Ordering::Less),
-        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Greater),
+        (Value::Float(x), Value::Int(y)) => {
+            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Greater)
+        }
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         (Value::String(x), Value::String(y)) => x.as_ref().cmp(y.as_ref()),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -1815,10 +1833,21 @@ fn call_splice(
                             .as_int()
                             .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
                         let len = arr.len() as i64;
-                        let start_idx = if start < 0 { (len + start).max(0) } else { start.min(len) } as usize;
+                        let start_idx = if start < 0 {
+                            (len + start).max(0)
+                        } else {
+                            start.min(len)
+                        } as usize;
 
-                        let delete_count = args.get(1).and_then(|v| v.as_int()).unwrap_or(len - start_idx as i64);
-                        let mut delete_count = if delete_count < 0 { 0 } else { delete_count as usize };
+                        let delete_count = args
+                            .get(1)
+                            .and_then(|v| v.as_int())
+                            .unwrap_or(len - start_idx as i64);
+                        let mut delete_count = if delete_count < 0 {
+                            0
+                        } else {
+                            delete_count as usize
+                        };
                         if start_idx + delete_count > arr.len() {
                             delete_count = arr.len() - start_idx;
                         }
@@ -1866,7 +1895,11 @@ fn call_fill(
             match &mut *obj {
                 Object::Array(arr) => {
                     let len = arr.len() as i64;
-                    let start_idx = if start < 0 { (len + start).max(0) } else { start.min(len) } as usize;
+                    let start_idx = if start < 0 {
+                        (len + start).max(0)
+                    } else {
+                        start.min(len)
+                    } as usize;
                     let end_idx = match end {
                         Some(e) => {
                             let e = if e < 0 { (len + e).max(0) } else { e.min(len) };
@@ -1898,9 +1931,10 @@ fn call_every(
     let spec = &SPEC_EVERY;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -1938,9 +1972,10 @@ fn call_some(
     let spec = &SPEC_SOME;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let predicate = args.first().cloned().ok_or_else(|| {
-        RuntimeError::invalid_argument_count(1, 0)
-    })?;
+    let predicate = args
+        .first()
+        .cloned()
+        .ok_or_else(|| RuntimeError::invalid_argument_count(1, 0))?;
 
     let elements = match &receiver {
         Value::Object(gc) => {
@@ -2005,7 +2040,10 @@ fn call_reduce(
         roots.push(root);
     }
     for (i, elem) in elements.iter().enumerate().skip(start_idx) {
-        acc = vm.call_value(predicate.clone(), &[acc, elem.clone(), Value::Int(i as i64)])?;
+        acc = vm.call_value(
+            predicate.clone(),
+            &[acc, elem.clone(), Value::Int(i as i64)],
+        )?;
         if let Some(root) = vm.root(&acc) {
             roots.push(root);
         }
@@ -2026,19 +2064,26 @@ fn call_entries(
             let obj = gc.borrow();
             match &*obj {
                 Object::Array(arr) => {
-                    let entries: Vec<Value> = arr.as_slice().iter().enumerate()
+                    let entries: Vec<Value> = arr
+                        .as_slice()
+                        .iter()
+                        .enumerate()
                         .map(|(i, v)| vm.new_array(vec![Value::Int(i as i64), v.clone()]))
                         .collect();
                     Ok(vm.new_array(entries))
                 }
                 Object::Map(map) => {
-                    let entries: Vec<Value> = map.entries()
-                        .map(|(k, v)| vm.new_array(vec![Value::String(Arc::from(k.as_str())), v.clone()]))
+                    let entries: Vec<Value> = map
+                        .entries()
+                        .map(|(k, v)| {
+                            vm.new_array(vec![Value::String(Arc::from(k.as_str())), v.clone()])
+                        })
                         .collect();
                     Ok(vm.new_array(entries))
                 }
                 Object::Table(table) => {
-                    let entries: Vec<Value> = table.value_entries()
+                    let entries: Vec<Value> = table
+                        .value_entries()
                         .into_iter()
                         .map(|(k, v)| vm.new_array(vec![k, v]))
                         .collect();
@@ -2074,7 +2119,8 @@ fn call_keys(
                     Ok(vm.new_array(keys))
                 }
                 Object::Map(map) => {
-                    let keys: Vec<Value> = map.entries()
+                    let keys: Vec<Value> = map
+                        .entries()
                         .map(|(k, _)| Value::String(Arc::from(k.as_str())))
                         .collect();
                     Ok(vm.new_array(keys))
@@ -2155,7 +2201,10 @@ fn call_to_fixed(
             let zeros = "0".repeat(fraction_digits);
             Ok(Value::String(Arc::from(format!("{i}.{zeros}"))))
         }
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}", fraction_digits = fraction_digits)))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!(
+            "{f:.fraction_digits$}",
+            fraction_digits = fraction_digits
+        )))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2169,14 +2218,18 @@ fn call_to_exponential(
     let spec = &SPEC_TO_EXPONENTIAL;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let fraction_digits = args.get(0).and_then(|v| v.as_int()).unwrap_or(0);
+    let fraction_digits = args.first().and_then(|v| v.as_int()).unwrap_or(0);
     let fraction_digits = format_digits(fraction_digits)?;
 
     match receiver {
-        Value::Int(i) => {
-            Ok(Value::String(Arc::from(format!("{i:.fraction_digits$}e0", fraction_digits = fraction_digits))))
-        }
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$}e", fraction_digits = fraction_digits)))),
+        Value::Int(i) => Ok(Value::String(Arc::from(format!(
+            "{i:.fraction_digits$}e0",
+            fraction_digits = fraction_digits
+        )))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!(
+            "{f:.fraction_digits$}e",
+            fraction_digits = fraction_digits
+        )))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2196,8 +2249,14 @@ fn call_to_precision(
     let precision = format_digits(precision)?;
 
     match receiver {
-        Value::Int(i) => Ok(Value::String(Arc::from(format!("{i:.precision$}", precision = precision)))),
-        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.precision$}", precision = precision)))),
+        Value::Int(i) => Ok(Value::String(Arc::from(format!(
+            "{i:.precision$}",
+            precision = precision
+        )))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!(
+            "{f:.precision$}",
+            precision = precision
+        )))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2212,11 +2271,21 @@ fn format_digits(digits: i64) -> Result<usize, RuntimeError> {
     Ok(digits as usize)
 }
 
-fn call_is_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+fn call_is_integer(
+    _vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
     Ok(Value::Bool(matches!(receiver, Value::Int(_))))
 }
 
-fn call_is_finite(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+fn call_is_finite(
+    _vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
     match receiver {
         Value::Int(_) => Ok(Value::Bool(true)),
         Value::Float(f) => Ok(Value::Bool(f.is_finite())),
@@ -2224,7 +2293,12 @@ fn call_is_finite(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Modu
     }
 }
 
-fn call_is_nan(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+fn call_is_nan(
+    _vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
     match receiver {
         Value::Int(_) => Ok(Value::Bool(false)),
         Value::Float(f) => Ok(Value::Bool(f.is_nan())),
@@ -2232,15 +2306,27 @@ fn call_is_nan(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module)
     }
 }
 
-fn call_is_safe_integer(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+fn call_is_safe_integer(
+    _vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
     match receiver {
         Value::Int(_) => Ok(Value::Bool(true)),
-        Value::Float(f) => Ok(Value::Bool(f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)),
+        Value::Float(f) => Ok(Value::Bool(
+            f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64,
+        )),
         _ => Ok(Value::Bool(false)),
     }
 }
 
-fn call_sign(_vm: &mut VM, receiver: Value, _args: &[Value], _module: &Module) -> Result<Value, RuntimeError> {
+fn call_sign(
+    _vm: &mut VM,
+    receiver: Value,
+    _args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
     match receiver {
         Value::Int(i) => Ok(Value::Int(i.signum())),
         Value::Float(f) => Ok(Value::Int(f.signum() as i64)),
@@ -2354,21 +2440,28 @@ static SPEC_CHARS: NativeSpec = NativeSpec::function("chars", call_chars as Nati
 // ---- 新增方法的 spec ----
 
 static SPEC_CHAR_AT: NativeSpec = NativeSpec::function("char_at", call_char_at as NativeCall, 1);
-static SPEC_CHAR_CODE_AT: NativeSpec = NativeSpec::function("char_code_at", call_char_code_at as NativeCall, 1);
-static SPEC_PAD_START: NativeSpec = NativeSpec::function("pad_start", call_pad_start as NativeCall, 0);
+static SPEC_CHAR_CODE_AT: NativeSpec =
+    NativeSpec::function("char_code_at", call_char_code_at as NativeCall, 1);
+static SPEC_PAD_START: NativeSpec =
+    NativeSpec::function("pad_start", call_pad_start as NativeCall, 0);
 static SPEC_PAD_END: NativeSpec = NativeSpec::function("pad_end", call_pad_end as NativeCall, 0);
 static SPEC_SLICE: NativeSpec = NativeSpec::function("slice", call_slice as NativeCall, 0);
-static SPEC_SUBSTRING: NativeSpec = NativeSpec::function("substring", call_substring as NativeCall, 0);
+static SPEC_SUBSTRING: NativeSpec =
+    NativeSpec::function("substring", call_substring as NativeCall, 0);
 static SPEC_INDEX_OF: NativeSpec = NativeSpec::function("index_of", call_index_of as NativeCall, 0);
-static SPEC_LAST_INDEX_OF: NativeSpec = NativeSpec::function("last_index_of", call_last_index_of as NativeCall, 0);
+static SPEC_LAST_INDEX_OF: NativeSpec =
+    NativeSpec::function("last_index_of", call_last_index_of as NativeCall, 0);
 static SPEC_INCLUDES: NativeSpec = NativeSpec::function("includes", call_includes as NativeCall, 1);
-static SPEC_REPLACE_ALL: NativeSpec = NativeSpec::function("replace_all", call_replace_all as NativeCall, 2);
-static SPEC_TO_STRING_METHOD: NativeSpec = NativeSpec::function("to_string", call_to_string_method as NativeCall, 0);
+static SPEC_REPLACE_ALL: NativeSpec =
+    NativeSpec::function("replace_all", call_replace_all as NativeCall, 2);
+static SPEC_TO_STRING_METHOD: NativeSpec =
+    NativeSpec::function("to_string", call_to_string_method as NativeCall, 0);
 
 static SPEC_JOIN: NativeSpec = NativeSpec::function("join", call_join as NativeCall, 0);
 static SPEC_CONCAT: NativeSpec = NativeSpec::function("concat", call_concat as NativeCall, 0);
 static SPEC_FIND: NativeSpec = NativeSpec::function("find", call_find as NativeCall, 1);
-static SPEC_FIND_INDEX: NativeSpec = NativeSpec::function("find_index", call_find_index as NativeCall, 1);
+static SPEC_FIND_INDEX: NativeSpec =
+    NativeSpec::function("find_index", call_find_index as NativeCall, 1);
 static SPEC_FILTER: NativeSpec = NativeSpec::function("filter", call_filter as NativeCall, 1);
 static SPEC_MAP: NativeSpec = NativeSpec::function("map", call_map as NativeCall, 1);
 static SPEC_FOR_EACH: NativeSpec = NativeSpec::function("for_each", call_for_each as NativeCall, 1);
@@ -2386,12 +2479,17 @@ static SPEC_KEYS: NativeSpec = NativeSpec::function("keys", call_keys as NativeC
 static SPEC_VALUES: NativeSpec = NativeSpec::function("values", call_values as NativeCall, 0);
 
 static SPEC_TO_FIXED: NativeSpec = NativeSpec::function("to_fixed", call_to_fixed as NativeCall, 1);
-static SPEC_TO_EXPONENTIAL: NativeSpec = NativeSpec::function("to_exponential", call_to_exponential as NativeCall, 0);
-static SPEC_TO_PRECISION: NativeSpec = NativeSpec::function("to_precision", call_to_precision as NativeCall, 1);
-static SPEC_IS_INTEGER: NativeSpec = NativeSpec::function("is_integer", call_is_integer as NativeCall, 0);
-static SPEC_IS_FINITE: NativeSpec = NativeSpec::function("is_finite", call_is_finite as NativeCall, 0);
+static SPEC_TO_EXPONENTIAL: NativeSpec =
+    NativeSpec::function("to_exponential", call_to_exponential as NativeCall, 0);
+static SPEC_TO_PRECISION: NativeSpec =
+    NativeSpec::function("to_precision", call_to_precision as NativeCall, 1);
+static SPEC_IS_INTEGER: NativeSpec =
+    NativeSpec::function("is_integer", call_is_integer as NativeCall, 0);
+static SPEC_IS_FINITE: NativeSpec =
+    NativeSpec::function("is_finite", call_is_finite as NativeCall, 0);
 static SPEC_IS_NAN: NativeSpec = NativeSpec::function("is_nan", call_is_nan as NativeCall, 0);
-static SPEC_IS_SAFE_INTEGER: NativeSpec = NativeSpec::function("is_safe_integer", call_is_safe_integer as NativeCall, 0);
+static SPEC_IS_SAFE_INTEGER: NativeSpec =
+    NativeSpec::function("is_safe_integer", call_is_safe_integer as NativeCall, 0);
 static SPEC_SIGN: NativeSpec = NativeSpec::function("sign", call_sign as NativeCall, 0);
 
 static SPEC_MERGE: NativeSpec = NativeSpec::function("merge", call_merge as NativeCall, 1);

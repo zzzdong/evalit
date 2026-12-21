@@ -511,9 +511,7 @@ fn multiple_captures_preserve_capture_order() {
         let f = || { return x * 10 + y; };
         return f();
         "#;
-    let value = Interpreter::eval(script, env)
-        .expect("run")
-        .expect("value");
+    let value = Interpreter::eval(script, env).expect("run").expect("value");
     assert_eq!(value, 25i64, "captures must keep discovery order");
 
     let env = Environment::new();
@@ -523,9 +521,7 @@ fn multiple_captures_preserve_capture_order() {
         let f = || { return arr.len() + k; };
         return f();
         "#;
-    let value = Interpreter::eval(script, env)
-        .expect("run")
-        .expect("value");
+    let value = Interpreter::eval(script, env).expect("run").expect("value");
     assert_eq!(value, 13i64);
 }
 
@@ -541,9 +537,7 @@ fn callback_closure_multiple_captures_preserve_order() {
         let mapped = arr.map(|x| { return x * factor + arr.len(); });
         return mapped[0] * 100 + mapped[2];
         "#;
-    let value = Interpreter::eval(script, env)
-        .expect("run")
-        .expect("value");
+    let value = Interpreter::eval(script, env).expect("run").expect("value");
     // mapped = [13, 23, 33]；13*100 + 33 = 1333。
     assert_eq!(value, 1333i64);
 
@@ -555,9 +549,7 @@ fn callback_closure_multiple_captures_preserve_order() {
         arr.for_each(|x| { log.push(x * 2); });
         return log[0] * 10 + log[1];
         "#;
-    let value = Interpreter::eval(script, env)
-        .expect("run")
-        .expect("value");
+    let value = Interpreter::eval(script, env).expect("run").expect("value");
     assert_eq!(value, 90i64);
 }
 
@@ -574,8 +566,6 @@ fn three_captures_preserve_order() {
         let f = || { return arr.len() * a + b; };
         return f();
         "#;
-    let value = Interpreter::eval(script, env)
-        .expect("run")
-        .expect("value");
+    let value = Interpreter::eval(script, env).expect("run").expect("value");
     assert_eq!(value, 405i64);
 }

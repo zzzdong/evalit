@@ -65,10 +65,10 @@ impl CfgSimplify {
         for block in func.blocks.iter_mut() {
             let mut bool_consts: BTreeMap<MirValueId, bool> = BTreeMap::new();
             for inst in &block.insts {
-                if let MirInstKind::LoadConst { dst, constant } = &inst.kind {
-                    if let Some(MirConstant::Bool(b)) = constants.get(constant.as_usize()) {
-                        bool_consts.insert(*dst, *b);
-                    }
+                if let MirInstKind::LoadConst { dst, constant } = &inst.kind
+                    && let Some(MirConstant::Bool(b)) = constants.get(constant.as_usize())
+                {
+                    bool_consts.insert(*dst, *b);
                 }
             }
             if let MirTerminator::BrIf {
@@ -78,23 +78,21 @@ impl CfgSimplify {
                 true_args,
                 false_args,
             } = &block.terminator
+                && let MirOperand::Value(cond_value) = cond
+                && let Some(&b) = bool_consts.get(cond_value)
             {
-                if let MirOperand::Value(cond_value) = cond {
-                    if let Some(&b) = bool_consts.get(cond_value) {
-                        block.terminator = if b {
-                            MirTerminator::Jump {
-                                target: *true_block,
-                                args: true_args.clone(),
-                            }
-                        } else {
-                            MirTerminator::Jump {
-                                target: *false_block,
-                                args: false_args.clone(),
-                            }
-                        };
-                        changed = true;
+                block.terminator = if b {
+                    MirTerminator::Jump {
+                        target: *true_block,
+                        args: true_args.clone(),
                     }
-                }
+                } else {
+                    MirTerminator::Jump {
+                        target: *false_block,
+                        args: false_args.clone(),
+                    }
+                };
+                changed = true;
             }
         }
 

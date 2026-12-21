@@ -268,11 +268,29 @@ fn global_sqrt() {
 
 #[test]
 fn global_type_of_and_is_() {
-    assert_eq!(eval("return type_of(42);").as_string().unwrap().as_ref(), "int");
-    assert_eq!(eval("return type_of(3.14);").as_string().unwrap().as_ref(), "float");
-    assert_eq!(eval("return type_of(\"hi\");").as_string().unwrap().as_ref(), "string");
-    assert_eq!(eval("return type_of(true);").as_string().unwrap().as_ref(), "bool");
-    assert_eq!(eval("return type_of(null);").as_string().unwrap().as_ref(), "null");
+    assert_eq!(
+        eval("return type_of(42);").as_string().unwrap().as_ref(),
+        "int"
+    );
+    assert_eq!(
+        eval("return type_of(3.14);").as_string().unwrap().as_ref(),
+        "float"
+    );
+    assert_eq!(
+        eval("return type_of(\"hi\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "string"
+    );
+    assert_eq!(
+        eval("return type_of(true);").as_string().unwrap().as_ref(),
+        "bool"
+    );
+    assert_eq!(
+        eval("return type_of(null);").as_string().unwrap().as_ref(),
+        "null"
+    );
 
     assert!(eval_bool("return is_null(null);"));
     assert!(!eval_bool("return is_null(0);"));
@@ -298,9 +316,24 @@ fn global_to_() {
     assert!(eval_bool("return to_bool(1);"));
     assert!(!eval_bool("return to_bool(0);"));
     assert!(eval_bool("return to_bool(\"x\");"));
-    assert_eq!(eval("return to_string(42);").as_string().unwrap().as_ref(), "42");
-    assert_eq!(eval("return to_string(true);").as_string().unwrap().as_ref(), "true");
-    assert_eq!(eval("return to_string(null);").as_string().unwrap().as_ref(), "null");
+    assert_eq!(
+        eval("return to_string(42);").as_string().unwrap().as_ref(),
+        "42"
+    );
+    assert_eq!(
+        eval("return to_string(true);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "true"
+    );
+    assert_eq!(
+        eval("return to_string(null);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "null"
+    );
 }
 
 #[test]
@@ -331,23 +364,89 @@ fn string_char_at_and_char_code_at() {
 
 #[test]
 fn string_pad_start_and_pad_end() {
-    assert_eq!(eval("return \"5\".pad_start(2, \"0\");").as_string().unwrap().as_ref(), "05");
-    assert_eq!(eval("return \"5\".pad_start(1, \"0\");").as_string().unwrap().as_ref(), "5");
-    assert_eq!(eval("return \"5\".pad_end(2, \"0\");").as_string().unwrap().as_ref(), "50");
-    assert_eq!(eval("return \"5\".pad_end(1, \"0\");").as_string().unwrap().as_ref(), "5");
+    assert_eq!(
+        eval("return \"5\".pad_start(2, \"0\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "05"
+    );
+    assert_eq!(
+        eval("return \"5\".pad_start(1, \"0\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "5"
+    );
+    assert_eq!(
+        eval("return \"5\".pad_end(2, \"0\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "50"
+    );
+    assert_eq!(
+        eval("return \"5\".pad_end(1, \"0\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "5"
+    );
     // 默认空格填充
-    assert_eq!(eval("return \"5\".pad_start(3);").as_string().unwrap().as_ref(), "  5");
-    assert_eq!(eval("return \"5\".pad_end(3);").as_string().unwrap().as_ref(), "5  ");
+    assert_eq!(
+        eval("return \"5\".pad_start(3);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "  5"
+    );
+    assert_eq!(
+        eval("return \"5\".pad_end(3);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "5  "
+    );
 }
 
 #[test]
 fn string_slice_and_substring() {
-    assert_eq!(eval("return \"hello\".slice(1, 4);").as_string().unwrap().as_ref(), "ell");
-    assert_eq!(eval("return \"hello\".slice(1);").as_string().unwrap().as_ref(), "ello");
-    assert_eq!(eval("return \"hello\".slice(-3);").as_string().unwrap().as_ref(), "llo");
-    assert_eq!(eval("return \"hello\".substring(1, 4);").as_string().unwrap().as_ref(), "ell");
+    assert_eq!(
+        eval("return \"hello\".slice(1, 4);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "ell"
+    );
+    assert_eq!(
+        eval("return \"hello\".slice(1);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "ello"
+    );
+    assert_eq!(
+        eval("return \"hello\".slice(-3);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "llo"
+    );
+    assert_eq!(
+        eval("return \"hello\".substring(1, 4);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "ell"
+    );
     // substring 负数当作 0，且交换参数
-    assert_eq!(eval("return \"hello\".substring(4, 1);").as_string().unwrap().as_ref(), "ell");
+    assert_eq!(
+        eval("return \"hello\".substring(4, 1);")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "ell"
+    );
 }
 
 #[test]
@@ -359,14 +458,23 @@ fn string_index_of_and_last_index_of() {
     assert_eq!(eval_int("return \"hello\".last_index_of(\"x\");"), -1);
     // 数组 index_of
     assert_eq!(eval_int("return [\"a\", \"b\", \"c\"].index_of(\"b\");"), 1);
-    assert_eq!(eval_int("return [\"a\", \"b\", \"c\"].index_of(\"z\");"), -1);
+    assert_eq!(
+        eval_int("return [\"a\", \"b\", \"c\"].index_of(\"z\");"),
+        -1
+    );
 }
 
 #[test]
 fn string_includes_and_replace_all() {
     assert!(eval_bool("return \"hello\".includes(\"ell\");"));
     assert!(!eval_bool("return \"hello\".includes(\"xyz\");"));
-    assert_eq!(eval("return \"aaa\".replace_all(\"a\", \"b\");").as_string().unwrap().as_ref(), "bbb");
+    assert_eq!(
+        eval("return \"aaa\".replace_all(\"a\", \"b\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "bbb"
+    );
     // 数组 includes
     assert!(eval_bool("return [\"a\", \"b\"].includes(\"b\");"));
     assert!(!eval_bool("return [\"a\", \"b\"].includes(\"z\");"));
@@ -374,9 +482,24 @@ fn string_includes_and_replace_all() {
 
 #[test]
 fn string_to_string_method() {
-    assert_eq!(eval("return 42.to_string();").as_string().unwrap().as_ref(), "42");
-    assert_eq!(eval("return true.to_string();").as_string().unwrap().as_ref(), "true");
-    assert_eq!(eval("return \"hi\".to_string();").as_string().unwrap().as_ref(), "hi");
+    assert_eq!(
+        eval("return 42.to_string();").as_string().unwrap().as_ref(),
+        "42"
+    );
+    assert_eq!(
+        eval("return true.to_string();")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "true"
+    );
+    assert_eq!(
+        eval("return \"hi\".to_string();")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "hi"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -385,8 +508,20 @@ fn string_to_string_method() {
 
 #[test]
 fn array_join_and_concat() {
-    assert_eq!(eval("return [1, 2, 3].join();").as_string().unwrap().as_ref(), "1,2,3");
-    assert_eq!(eval("return [1, 2, 3].join(\"-\");").as_string().unwrap().as_ref(), "1-2-3");
+    assert_eq!(
+        eval("return [1, 2, 3].join();")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "1,2,3"
+    );
+    assert_eq!(
+        eval("return [1, 2, 3].join(\"-\");")
+            .as_string()
+            .unwrap()
+            .as_ref(),
+        "1-2-3"
+    );
 }
 
 #[test]
@@ -422,22 +557,22 @@ fn array_filter_and_map() {
         fn even(x) { return x % 2 == 0; }
         return type_of([1, 2, 3, 4].filter(even));
     "#;
-    assert_eq!(eval(&script).as_string().unwrap().as_ref(), "array");
+    assert_eq!(eval(script).as_string().unwrap().as_ref(), "array");
     let script = r#"
         fn even(x) { return x % 2 == 0; }
         return [1, 2, 3, 4].filter(even).len();
     "#;
-    assert_eq!(eval_int(&script), 2);
+    assert_eq!(eval_int(script), 2);
     let script = r#"
         fn double(x) { return x * 2; }
         return [1, 2, 3].map(double).len();
     "#;
-    assert_eq!(eval_int(&script), 3);
+    assert_eq!(eval_int(script), 3);
     let script = r#"
         fn double(x) { return x * 2; }
         return [1, 2, 3].map(double)[1];
     "#;
-    assert_eq!(eval_int(&script), 4);
+    assert_eq!(eval_int(script), 4);
 }
 
 #[test]
@@ -448,20 +583,20 @@ fn array_splice_and_fill() {
         a.fill(0);
         return a[0];
     "#;
-    assert_eq!(eval_int(&script), 0);
+    assert_eq!(eval_int(script), 0);
 
     let script = r#"
         let a = [1, 2, 3, 4, 5];
         a.fill(0, 1, 3);
         return a[1];
     "#;
-    assert_eq!(eval_int(&script), 0);
+    assert_eq!(eval_int(script), 0);
     let script = r#"
         let a = [1, 2, 3, 4, 5];
         a.fill(0, 1, 3);
         return a[3];
     "#;
-    assert_eq!(eval_int(&script), 4);
+    assert_eq!(eval_int(script), 4);
 }
 
 #[test]
@@ -470,22 +605,22 @@ fn array_every_and_some() {
         fn even(x) { return x % 2 == 0; }
         return [2, 4, 6].every(even);
     "#;
-    assert!(eval_bool(&script));
+    assert!(eval_bool(script));
     let script = r#"
         fn even(x) { return x % 2 == 0; }
         return [1, 2, 3].every(even);
     "#;
-    assert!(!eval_bool(&script));
+    assert!(!eval_bool(script));
     let script = r#"
         fn even(x) { return x % 2 == 0; }
         return [1, 3, 5].some(even);
     "#;
-    assert!(!eval_bool(&script));
+    assert!(!eval_bool(script));
     let script = r#"
         fn even(x) { return x % 2 == 0; }
         return [1, 2, 3].some(even);
     "#;
-    assert!(eval_bool(&script));
+    assert!(eval_bool(script));
     assert!(eval_bool("return [].every(|x| { return true; });"));
 }
 
@@ -495,13 +630,13 @@ fn array_reduce() {
         fn add(acc, x) { return acc + x; }
         return [1, 2, 3, 4].reduce(add, 0);
     "#;
-    assert_eq!(eval_int(&script), 10);
+    assert_eq!(eval_int(script), 10);
     // 无初始值时用第一个元素
     let script = r#"
         fn add(acc, x) { return acc + x; }
         return [1, 2, 3].reduce(add);
     "#;
-    assert_eq!(eval_int(&script), 6);
+    assert_eq!(eval_int(script), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -611,7 +746,11 @@ fn global_json_errors() {
 fn native_method_bad_inputs_return_errors_instead_of_panicking() {
     // 自合并会同时借用接收者，必须正常完成而不是 RefCell panic。
     assert!(
-        Interpreter::eval("let m = {}; m.merge(m); return m.len();", Environment::new()).is_ok()
+        Interpreter::eval(
+            "let m = {}; m.merge(m); return m.len();",
+            Environment::new()
+        )
+        .is_ok()
     );
     let value = Interpreter::eval("return [].last_index_of(\"a\");", Environment::new())
         .expect("empty array last_index_of should return a value");

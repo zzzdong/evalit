@@ -28,7 +28,10 @@ fn step_limit_stops_a_runaway_loop() {
     match result {
         Err(RuntimeError::LimitExceeded { resource, message }) => {
             assert_eq!(resource, "step");
-            assert!(message.contains("step limit"), "unexpected message: {message}");
+            assert!(
+                message.contains("step limit"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("expected the step limit to trigger, got {other:?}"),
     }
@@ -77,7 +80,10 @@ fn memory_limit_stops_a_runaway_allocation() {
     match result {
         Err(RuntimeError::LimitExceeded { resource, message }) => {
             assert_eq!(resource, "memory");
-            assert!(message.contains("memory limit"), "unexpected message: {message}");
+            assert!(
+                message.contains("memory limit"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("expected the memory limit to trigger, got {other:?}"),
     }
@@ -91,10 +97,7 @@ fn guardrails_do_not_fire_on_normal_scripts() {
         &Environment::new(),
     )
     .expect("must compile");
-    assert_eq!(
-        run_module(module, Environment::new()).unwrap(),
-        5050i64
-    );
+    assert_eq!(run_module(module, Environment::new()).unwrap(), 5050i64);
 }
 
 /// 耗时预算：一次典型负载必须在预算内跑完。
@@ -184,7 +187,10 @@ fn memory_limit_counts_string_growth() {
     match result {
         Err(RuntimeError::LimitExceeded { resource, message }) => {
             assert_eq!(resource, "memory");
-            assert!(message.contains("memory limit"), "unexpected message: {message}");
+            assert!(
+                message.contains("memory limit"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("expected the memory limit to trigger, got {other:?}"),
     }
@@ -208,7 +214,10 @@ fn memory_limit_counts_array_capacity_growth() {
     match result {
         Err(RuntimeError::LimitExceeded { resource, message }) => {
             assert_eq!(resource, "memory");
-            assert!(message.contains("memory limit"), "unexpected message: {message}");
+            assert!(
+                message.contains("memory limit"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("expected the memory limit to trigger, got {other:?}"),
     }
@@ -287,7 +296,10 @@ fn pcall_cannot_bypass_the_global_step_limit() {
     match result {
         Err(RuntimeError::LimitExceeded { resource, message }) => {
             assert_eq!(resource, "step");
-            assert!(message.contains("step limit"), "unexpected message: {message}");
+            assert!(
+                message.contains("step limit"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("pcall should not bypass the step limit, got {other:?}"),
     }
@@ -308,8 +320,11 @@ fn explicit_limits_apply_through_script_and_vm() {
         other => panic!("expected step LimitExceeded, got {other:?}"),
     }
 
-    let module = compile("let a = []; for i in 0..100000 { a.push(i); } return a.len();", &Environment::new())
-        .expect("must compile");
+    let module = compile(
+        "let a = []; for i in 0..100000 { a.push(i); } return a.len();",
+        &Environment::new(),
+    )
+    .expect("must compile");
     let result = {
         let mut vm = evalit::VM::new(module, Environment::new())
             .with_limits(Limits::new().with_memory_limit(64 * 1024));

@@ -52,6 +52,9 @@ fn mir_constant_to_primitive(constant: &MirConstant) -> Result<Primitive, String
     }
 }
 
+/// 待回填跳转偏移的延迟 patch。
+type PendingPatch = Box<dyn Fn(&mut MirCodegen)>;
+
 /// MIR 直接消费的 bytecode 后端。
 pub struct MirCodegen {
     reg_alloc: RegAlloc,
@@ -61,7 +64,7 @@ pub struct MirCodegen {
     /// 本条 IR 指令已经生成的操作数寄存器，分配器驱逐时必须跳过。
     locked: Vec<Register>,
     /// 待回填的跳转偏移闭包（目标块可能尚未生成，须延后 patch）。
-    patches: Vec<Box<dyn Fn(&mut Self)>>,
+    patches: Vec<PendingPatch>,
     /// pc → MIR 文本调试信息（用于 Module::Display）。
     debug: BTreeMap<usize, String>,
 }
@@ -706,11 +709,7 @@ impl MirCodegen {
     ///
     /// 不能先把所有实参都生成到寄存器再统一 Push：参数列表较长时会让
     /// 大量操作数同时占用寄存器。
-    fn push_args(
-        &mut self,
-        args: &[MirOperand],
-        ctx: &MirCodegenCtx<'_>,
-    ) -> Result<(), String> {
+    fn push_args(&mut self, args: &[MirOperand], ctx: &MirCodegenCtx<'_>) -> Result<(), String> {
         for arg in args.iter().rev() {
             let op = self.gen_operand(arg, ctx)?;
             self.codes.push(Bytecode::single(Opcode::Push, op));

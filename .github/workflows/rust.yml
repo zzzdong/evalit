@@ -22,8 +22,11 @@ jobs:
     - name: Build
       run: cargo build
 
-    - name: Clippy (lib + tests)
-      run: cargo clippy --lib --tests
+    - name: Format check
+      run: cargo fmt -- --check
+
+    - name: Clippy (all targets, deny warnings)
+      run: cargo clippy --all-targets -- -D warnings
 
     # 用 run-tests.sh 一次性跑全部组件，
     # 内置 cargo test 输出解析 → artifact.jsonl。
@@ -45,6 +48,14 @@ jobs:
     # 关闭默认 feature 后的同步路径，必须同样全绿。
     - name: Run tests with no default features
       run: cargo test --no-default-features
+
+    # GC root 回归集：每条指令边界强制 GC + 回调清空接收者，确定性炸 rooting bug。
+    - name: GC stress rooting regressions
+      run: cargo test --test system gc_roots
+
+    # 护栏与 GC 回归在 release 优化构建下也要通过。
+    - name: Release GC stress regressions
+      run: cargo test --release --test system gc_roots
 
     # 异步入口要能在 tokio 工作线程（2MB 栈）上跑：
     # 脚本引擎的栈占用不能超过这个预算。
