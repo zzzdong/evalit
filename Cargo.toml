@@ -17,8 +17,8 @@ keywords = ["interpreter", "scripting"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = []
-# serde 支持：让 Rust 的数据 struct 能双向转换成脚本值。
+default = ["serde"]
+# serde 支持：让 Rust 的数据 struct 能双向转换成脚本值（默认开启）。
 # serde_json 是标准库 json_parse / json_stringify 的依赖，因此始终启用。
 serde = ["dep:serde"]
 

@@ -8,7 +8,7 @@
 | --- | --- |
 | `cargo build` | 构建库与默认 target，也是 CI 的第一步。 |
 | `cargo test` | CI 的默认测试步骤，覆盖 lib 单测与全部测试组件。 |
-| `cargo test --no-default-features` | CI 的一步。不开任何 feature 时的同步路径；`serde` 是唯一的可选 feature（数据桥接）。 |
+| `cargo test --no-default-features` | CI 的一步。关闭默认开启的 `serde` feature，验证同步路径仍可用。 |
 | `cargo test --all-targets --no-fail-fast` | 本地全量回归，跨所有测试 target。 |
 | `cargo test --features serde --all-targets` | 带 serde 桥接的全量回归（数据 struct ↔ 脚本值）。 |
 | `cargo test --lib` | 分模块纯函数单测：`src/unit_tests.rs` 以及 `parser.rs`、`regalloc.rs`、`vm.rs`、`ast/interpreter.rs` 内的模块内测试。 |
@@ -54,7 +54,7 @@
 
 ### 入口与编译产物
 
-`evalit` 是自有脚本语法的 toy 解释器（edition 2024，无默认 feature；可选 feature 只有 `serde`）。`src/lib.rs` 是唯一对外出口：`Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、`VM`/`Environment`/`Value`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物、挂护栏、或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`/`define_function`/`with_function` 注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，`define_async_function` 注册异步宿主函数，`remove_as::<T>()` 取回。
+`evalit` 是自有脚本语法的 toy 解释器（edition 2024，默认开启 `serde` feature；可用 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：`Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、`VM`/`Environment`/`Value`/`Object`/`Null`/`HostObject`、`ToValue`/`FromValue`、`Error`/`RuntimeError`。`Interpreter::eval` 与 `eval::<T>` 内部完成 `Compiler::compile` → `Arc<Module>` → `VM::new(...).run()`；需要复用编译产物、挂护栏、或把执行放到别的线程时用 `Script`。`Environment` 通过 `insert`/`with_variable`/`define_function`/`with_function` 注入宿主值与 native 函数，`insert_host`/`insert_host_object` 注入需要堆的宿主值与宿主对象，`define_async_function` 注册异步宿主函数，`remove_as::<T>()` 取回。
 
 README.md 的示例已过时：它用 `Interpreter::eval_script`、`Evaluator`，且没有导入 `Environment`。以 `src/lib.rs` 的导出和 `examples/eval.rs` 为准，不要照抄 README 片段。README 的 syntax 章节（primitive type、variable、expression/operator、control flow、fn item）仍是语言语法的有效索引。
 

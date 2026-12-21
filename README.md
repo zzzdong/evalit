@@ -37,8 +37,9 @@ fn main() {
 
 集成分两层：**数据**用 serde 桥接（字段映射），**行为**用宿主对象（方法与共享数据）。
 
-开启 `serde` feature 后，任意 `Serialize` / `DeserializeOwned` 的数据 struct 都能双向转换，
-且转换**直通脚本堆**，不经过 `serde_json::Value` 中转：
+`serde` feature 默认开启（可用 `--no-default-features` 关闭）。任意 `Serialize` /
+`DeserializeOwned` 的数据 struct 都能双向转换，且转换**直通脚本堆**，
+不经过 `serde_json::Value` 中转：
 
 ```rust
 use evalit::{Environment, Script};
