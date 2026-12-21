@@ -8,7 +8,9 @@
 use std::sync::Arc;
 use std::thread;
 
-use evalit::{Environment, Error, Module, RuntimeError, Script, Value, compile};
+use evalit::{
+    CompileErrorKind, Environment, Error, Module, RuntimeError, Script, Value, compile,
+};
 
 use crate::support::{expect_compile_error, run_module};
 
@@ -251,4 +253,65 @@ fn brackets_in_strings_and_comments_do_not_count_toward_nesting_limit() {
             &script[..script.len().min(60)]
         );
     }
+}
+
+/// `CompileError` 对外提供稳定分类、行列号与出错片段；`Display` 可读且保留
+/// 既有定位信息（`Error on ...`、`line:`、`col:`）。
+#[test]
+fn compile_error_exposes_structured_accessors() {
+    let env = Environment::new();
+
+    let err = compile("let a = 1;\nlet b = ;", &env).unwrap_err();
+    assert_eq!(err.kind(), CompileErrorKind::Parse);
+    assert_eq!(err.line(), 2);
+    assert_eq!(err.col(), 9);
+    assert!(err.span_text().chars().count() <= 1);
+    let text = err.to_string();
+    assert!(text.contains("line: 2"), "{text}");
+    assert!(text.contains("col: 9"), "{text}");
+    assert!(
+        err.detail().starts_with("Parse error"),
+        "unexpected detail: {}",
+        err.detail()
+    );
+
+    let err = compile("let x = 1 + true; return x;", &env).unwrap_err();
+    assert_eq!(err.kind(), CompileErrorKind::Type, "{}", err.detail());
+
+    let err = compile("return missing_symbol;", &env).unwrap_err();
+    assert_eq!(err.kind(), CompileErrorKind::Semantic, "{}", err.detail());
+    assert!(
+        err.detail().contains("missing_symbol"),
+        "unexpected detail: {}",
+        err.detail()
+    );
+
+    let mut big = String::from("return 1;");
+    big.push_str(&" ".repeat(1024 * 1024));
+    let err = compile(&big, &env).unwrap_err();
+    assert_eq!(err.kind(), CompileErrorKind::Limit);
+    assert!(
+        err.detail().to_lowercase().contains("limit"),
+        "unexpected detail: {}",
+        err.detail()
+    );
+}
+
+/// `Error` 实现 `Display` 与 `std::error::Error`，可自然参与 `?` 与
+/// `Box<dyn Error>` 传播；编译错误与运行时错误都保留可读消息。
+#[test]
+fn error_implements_display_and_std_error() {
+    fn compile_and_run() -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        let script = Script::compile("return 1 / 0;", Environment::new())?;
+        Ok(script.run_blocking()?)
+    }
+    let err = compile_and_run().unwrap_err();
+    assert!(err.to_string().contains("Overflow"), "{err}");
+
+    let err: Box<dyn std::error::Error> =
+        Box::new(compile("return missing_symbol;", &Environment::new()).unwrap_err());
+    assert!(err.to_string().contains("missing_symbol"), "{err}");
+
+    let err: Box<dyn std::error::Error> = Box::new(Error::Runtime(RuntimeError::Overflow));
+    assert_eq!(err.to_string(), "Overflow");
 }

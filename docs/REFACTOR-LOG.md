@@ -115,3 +115,21 @@
     1000 个 `!`/`-` 前缀）从「可用」收紧为编译错误；这是有意的静态资源上限。
     嵌套块注释 4000 层仍由 pest 返回 ParseError（`stack limit reached`），仍是可捕获的
     `CompileError`，未单独加词法上限。
+
+- P0-G（部分）：`Error` 实现 `Display + std::error::Error`，`CompileError` 暴露结构化访问器。
+  - `CompileError` 新增 `kind() -> CompileErrorKind`（`Parse`/`Type`/`Semantic`/`Verify`/
+    `Limit`，稳定分类，不暴露内部错误结构）、`line()`、`col()`、`span_text()`、
+    `detail()`；`CompileError::new` 收为 `pub(crate)`。
+  - `CompileError` 的 `Display` 从 `Error on {}@{:?}, detail: {:?}` 改为可读格式：
+    有出错片段时 `Error on {span} at line: {line}, col: {col}: {kind}`，无片段时
+    `Compile error at line: {line}, col: {col}: {kind}`；保留既有 `Error on` /
+    `line:` / `col:` 定位信息。
+  - `Error` 实现 `Display` 与 `std::error::Error`，可自然参与 `?` 与 `Box<dyn Error>`；
+    `lib.rs` 导出 `CompileError`、`CompileErrorKind`。
+  - 新增 `compile_error_exposes_structured_accessors` 与
+    `error_implements_display_and_std_error`。
+  - 验证：`cargo test --all-targets --no-fail-fast` 全绿（含 smoke 对错误文本的断言）。
+  - 偏差：`Error::source()` 暂未返回内部错误（`CompileError<'i>` 借用源码，无法作为
+    `'static` trait object 返回；运行时错误可返回但为保持一致暂留默认 `None`），
+    待 P1-C 让编译错误持有源码/行表后统一；`Type`/`Semantic` 的 `detail` 仍用内部
+    结构的 Debug 文本，P1-C 再统一格式化。`Thrown(OwnedValue)` 依赖 P0-A，仍待办。

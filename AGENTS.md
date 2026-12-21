@@ -240,6 +240,10 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
 AOT 同样只预留 `src/compiler/mir/aot.rs` 与 `src/bytecode.rs::Module` 注释里的 `eh_regions`
 侧表入口。除非用户改口，不要动手实现这两块。
 
+`CompileError` 对外暴露 `kind()`（`CompileErrorKind`：parse / type / semantic / verify / limit）、
+`line()`、`col()`、`span_text()`、`detail()`；`Error` 实现 `Display + std::error::Error`，
+`Script::run_blocking` / `Script::run` 原样透传 `RuntimeError`（不包成 `Internal`）。
+
 **编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
 词法括号嵌套深度（`(` `[` `{`，跳过字符串/字符/注释）≤ 128、解析后 AST 深度 ≤ 256。
 解析前的检查用于防止 pest 在 debug 构建下的大栈帧绕过其原生栈守卫把 2MB 线程打爆；

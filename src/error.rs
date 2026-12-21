@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::{compiler::CompileError, runtime::RuntimeError};
 
 #[derive(Debug)]
@@ -17,3 +19,14 @@ impl From<RuntimeError> for Error<'_> {
         Error::Runtime(error)
     }
 }
+
+impl fmt::Display for Error<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Compile(error) => write!(f, "{error}"),
+            Error::Runtime(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error<'_> {}

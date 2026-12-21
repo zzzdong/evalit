@@ -62,8 +62,37 @@ pub struct CompileError<'i> {
     line_col: LineCol,
 }
 
+/// 编译错误的对外稳定分类（不暴露内部 `ParseError` / `TypeError` 结构）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileErrorKind {
+    Parse,
+    Type,
+    Semantic,
+    Verify,
+    Limit,
+}
+
+impl CompileErrorKind {
+    /// 小写分类名，便于日志与结构化匹配。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CompileErrorKind::Parse => "parse",
+            CompileErrorKind::Type => "type",
+            CompileErrorKind::Semantic => "semantic",
+            CompileErrorKind::Verify => "verify",
+            CompileErrorKind::Limit => "limit",
+        }
+    }
+}
+
+impl std::fmt::Display for CompileErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl<'i> CompileError<'i> {
-    pub fn new(input: &'i str, error: ErrorKind) -> Self {
+    pub(crate) fn new(input: &'i str, error: ErrorKind) -> Self {
         let line_col = error.line_col(input).unwrap_or(LineCol { line: 0, col: 0 });
         let error_span = error.span();
         let span = span_text(input, error_span.start, error_span.end);
@@ -72,6 +101,37 @@ impl<'i> CompileError<'i> {
             span,
             line_col,
         }
+    }
+
+    /// 编译错误的稳定分类。
+    pub fn kind(&self) -> CompileErrorKind {
+        match &self.kind {
+            ErrorKind::Parse(_) => CompileErrorKind::Parse,
+            ErrorKind::Type(_) => CompileErrorKind::Type,
+            ErrorKind::Semantic(_) => CompileErrorKind::Semantic,
+            ErrorKind::Verify(_) => CompileErrorKind::Verify,
+            ErrorKind::Limit(_) => CompileErrorKind::Limit,
+        }
+    }
+
+    /// 1-based 行号。
+    pub fn line(&self) -> usize {
+        self.line_col.line
+    }
+
+    /// 1-based 列号。
+    pub fn col(&self) -> usize {
+        self.line_col.col
+    }
+
+    /// 出错的源码片段；无具体位置（如资源上限错误）时为空串。
+    pub fn span_text(&self) -> &'i str {
+        self.span
+    }
+
+    /// 不含位置信息的错误详情，适合日志 / 前端展示。
+    pub fn detail(&self) -> String {
+        self.kind.to_string()
     }
 }
 
@@ -93,11 +153,19 @@ fn span_text(input: &str, start: usize, end: usize) -> &str {
 
 impl<'i> std::fmt::Display for CompileError<'i> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Error on {}@{:?}, detail: {:?}",
-            self.span, self.line_col, self.kind
-        )
+        if self.span.is_empty() {
+            write!(
+                f,
+                "Compile error at line: {}, col: {}: {}",
+                self.line_col.line, self.line_col.col, self.kind
+            )
+        } else {
+            write!(
+                f,
+                "Error on {} at line: {}, col: {}: {}",
+                self.span, self.line_col.line, self.line_col.col, self.kind
+            )
+        }
     }
 }
 

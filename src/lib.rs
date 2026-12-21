@@ -69,7 +69,7 @@ mod runtime;
 mod script;
 
 pub use bytecode::{Bytecode, Constant, FunctionId, Module, Opcode, Operand, Primitive, Register};
-pub use compiler::{Compiler, VerifyError, compile, verify};
+pub use compiler::{CompileError, CompileErrorKind, Compiler, VerifyError, compile, verify};
 pub use error::Error;
 pub use interpreter::{Interpreter, eval, eval_async};
 pub use script::Script;
