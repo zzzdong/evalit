@@ -23,14 +23,14 @@
 //! let user = HostObject::new("User", User { name: "Alice".into(), age: 30 })
 //!     .field_rw(
 //!         "name",
-//!         |u: &User| Value::from(u.name.clone()),
-//!         |u: &mut User, v: Value| {
+//!         |u: &User| u.name.clone(),
+//!         |u: &mut User, v: OwnedValue| {
 //!             u.name = v.as_string().map(|s| s.to_string()).unwrap_or_default();
 //!             true
 //!         },
 //!     )
 //!     .method("greet", |u: &mut User, _args| {
-//!         Ok(Value::from(format!("Hi {}", u.name)))
+//!         Ok(format!("Hi {}", u.name).into())
 //!     });
 //!
 //! env.insert_host_object("user", user);
@@ -48,17 +48,20 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::RuntimeError;
-use crate::runtime::Value;
+use crate::runtime::OwnedValue;
 
-/// 宿主方法：接收宿主对象（可变）与脚本实参。
+/// 宿主方法：接收宿主对象（可变）与脚本实参（owned 数据）。
+///
+/// 参数与返回值都是 [`OwnedValue`]（不含 `Gc`），因此宿主数据 / 方法不会
+/// 持有属于某个 VM 的堆句柄；VM 在调用边界上负责物化与快照。
 pub type HostMethod =
-    Arc<dyn Fn(&mut dyn Any, &[Value]) -> Result<Value, RuntimeError> + Send + Sync>;
+    Arc<dyn Fn(&mut dyn Any, &[OwnedValue]) -> Result<OwnedValue, RuntimeError> + Send + Sync>;
 
-/// 宿主字段的读取器：拿到宿主数据，返回脚本可见的值。
-type HostFieldGetter = Arc<dyn Fn(&dyn Any) -> Option<Value> + Send + Sync>;
+/// 宿主字段的读取器：拿到宿主数据，返回 owned 数据值。
+type HostFieldGetter = Arc<dyn Fn(&dyn Any) -> Option<OwnedValue> + Send + Sync>;
 
-/// 宿主字段的写入器：把脚本的值写回宿主数据。返回 `false` 表示不接受该值。
-type HostFieldSetter = Arc<dyn Fn(&mut dyn Any, Value) -> bool + Send + Sync>;
+/// 宿主字段的写入器：把脚本的 owned 值写回宿主数据。返回 `false` 表示不接受该值。
+type HostFieldSetter = Arc<dyn Fn(&mut dyn Any, OwnedValue) -> bool + Send + Sync>;
 
 /// 宿主字段：读取器（必需）与写入器（可选）。
 #[derive(Clone)]
@@ -126,17 +129,20 @@ impl HostObject {
         guard.downcast_mut::<T>().map(f)
     }
 
-    /// 注册一个**只读**字段。
-    pub fn field<T, G>(mut self, name: &str, get: G) -> Self
+    /// 注册一个**只读**字段；getter 返回可转成 [`OwnedValue`] 的 owned 数据。
+    pub fn field<T, G, V>(mut self, name: &str, get: G) -> Self
     where
         T: Send + 'static,
-        G: Fn(&T) -> Value + Send + Sync + 'static,
+        G: Fn(&T) -> V + Send + Sync + 'static,
+        V: Into<OwnedValue>,
     {
         let get = Arc::new(get);
         self.fields.insert(
             name.to_string(),
             HostField {
-                get: Arc::new(move |any| any.downcast_ref::<T>().map(|typed| get(typed))),
+                get: Arc::new(move |any| {
+                    any.downcast_ref::<T>().map(|typed| get(typed).into())
+                }),
                 set: None,
             },
         );
@@ -146,18 +152,21 @@ impl HostObject {
     /// 注册一个**可读写**字段。
     ///
     /// 写入器返回 `false` 表示「这个字段不接受该值」，此时脚本赋值会报错。
-    pub fn field_rw<T, G, S>(mut self, name: &str, get: G, set: S) -> Self
+    pub fn field_rw<T, G, V, S>(mut self, name: &str, get: G, set: S) -> Self
     where
         T: Send + 'static,
-        G: Fn(&T) -> Value + Send + Sync + 'static,
-        S: Fn(&mut T, Value) -> bool + Send + Sync + 'static,
+        G: Fn(&T) -> V + Send + Sync + 'static,
+        V: Into<OwnedValue>,
+        S: Fn(&mut T, OwnedValue) -> bool + Send + Sync + 'static,
     {
         let get = Arc::new(get);
         let set = Arc::new(set);
         self.fields.insert(
             name.to_string(),
             HostField {
-                get: Arc::new(move |any| any.downcast_ref::<T>().map(|typed| get(typed))),
+                get: Arc::new(move |any| {
+                    any.downcast_ref::<T>().map(|typed| get(typed).into())
+                }),
                 set: Some(Arc::new(move |any, value| match any.downcast_mut::<T>() {
                     Some(typed) => set(typed, value),
                     None => false,
@@ -169,12 +178,15 @@ impl HostObject {
 
     /// 注册一个方法。
     ///
-    /// 方法签名是 `Fn(&mut T, &[Value]) -> Result<Value, RuntimeError>`：
-    /// 第一个参数是宿主数据（可变），第二个是脚本实参。
+    /// 方法签名是 `Fn(&mut T, &[OwnedValue]) -> Result<OwnedValue, RuntimeError>`：
+    /// 第一个参数是宿主数据（可变），第二个是 owned 脚本实参。
     pub fn method<T, F>(mut self, name: &str, method: F) -> Self
     where
         T: Send + 'static,
-        F: Fn(&mut T, &[Value]) -> Result<Value, RuntimeError> + Send + Sync + 'static,
+        F: Fn(&mut T, &[OwnedValue]) -> Result<OwnedValue, RuntimeError>
+            + Send
+            + Sync
+            + 'static,
     {
         let method = Arc::new(method);
         self.methods.insert(
@@ -197,15 +209,15 @@ impl HostObject {
         self.fields.keys().map(|s| s.as_str())
     }
 
-    /// 读取字段。
-    pub fn get_field(&self, name: &str) -> Option<Value> {
+    /// 读取字段（owned 数据）。
+    pub fn get_field(&self, name: &str) -> Option<OwnedValue> {
         let field = self.fields.get(name)?;
         let guard = self.lock();
         (field.get)(&**guard)
     }
 
     /// 写入字段；没有写入器或类型不匹配时返回 `false`。
-    pub fn set_field(&mut self, name: &str, value: Value) -> bool {
+    pub fn set_field(&mut self, name: &str, value: OwnedValue) -> bool {
         let Some(field) = self.fields.get(name) else {
             return false;
         };
@@ -216,8 +228,12 @@ impl HostObject {
         set(&mut **guard, value)
     }
 
-    /// 调用方法。
-    pub fn call_method(&mut self, name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+    /// 调用方法（实参与返回值都是 owned 数据）。
+    pub fn call_method(
+        &mut self,
+        name: &str,
+        args: &[OwnedValue],
+    ) -> Result<OwnedValue, RuntimeError> {
         let method = self
             .methods
             .get(name)

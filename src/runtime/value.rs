@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use super::awaitable::HostAwaitable;
 use super::gc::Gc;
-use super::object::{Object, StringObject};
+use super::object::{Enumerator, Object, StringObject};
 use crate::RuntimeError;
 use crate::bytecode::{Constant, OperateKind, Primitive};
 
@@ -387,14 +387,13 @@ impl Value {
         }
     }
 
-    /// 委派到底层 Object 的 make_iterator。
-    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value> + Send>, RuntimeError> {
+    /// 委派到底层 Object 的 make_iterator；返回可 Trace 的迭代器快照。
+    pub fn make_iterator(&self) -> Result<Enumerator, RuntimeError> {
         match self {
             Value::Object(gc) => gc.borrow().make_iterator(),
-            Value::String(text) => {
-                let chars: Vec<Value> = text.chars().map(Value::Char).collect();
-                Ok(Box::new(chars.into_iter()))
-            }
+            Value::String(text) => Ok(Enumerator::from_values(
+                text.chars().map(Value::Char).collect(),
+            )),
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeIterator,
                 format!("not iterable: {self:?}"),

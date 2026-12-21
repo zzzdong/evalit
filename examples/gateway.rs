@@ -29,7 +29,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
-use evalit::{Environment, HostObject, Script, Value};
+use evalit::{Environment, HostObject, OwnedValue, Script};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::service::service_fn;
@@ -187,13 +187,13 @@ async fn run_script(payload: EvalRequest) -> Result<serde_json::Value, String> {
                 prefix: "Hello".into(),
             },
         )
-        .method("greet", |greeter: &mut Greeter, args: &[Value]| {
+        .method("greet", |greeter: &mut Greeter, args: &[OwnedValue]| {
             let who = args
                 .first()
                 .and_then(|v| v.as_string())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "world".to_string());
-            Ok(Value::from(format!("{}, {who}!", greeter.prefix)))
+            Ok(format!("{}, {who}!", greeter.prefix).into())
         }),
     );
 

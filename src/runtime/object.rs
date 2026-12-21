@@ -485,30 +485,76 @@ impl Trace for StringObject {
 
 /// 枚举器/迭代器对象。
 pub struct Enumerator {
-    /// 迭代器必须是 `Send`：`Object` 要能跨线程移动（脚本引擎跑在 tokio 上时，
-    /// 宿主 future 可能在别的线程完成，结果值要送回持有堆的那一侧）。
-    iter: Box<dyn Iterator<Item = Value> + Send>,
+    /// 迭代器状态必须是**可 Trace 的具体数据**：`for x in arr { arr.clear(); ... }`
+    /// 时迭代器持有的是快照；若快照值不参与 GC Trace，清空接收者后下一次 GC 会
+    /// 回收快照里的对象，后续迭代读到悬垂 `Gc`。
+    state: EnumeratorState,
+}
+
+/// 迭代器状态：有限快照（值需要 GC root）或无限整数 range（不持有 Gc）。
+#[derive(Debug)]
+enum EnumeratorState {
+    Snapshot { values: Vec<Value>, index: usize },
+    RangeFrom { next: i64 },
 }
 
 impl Enumerator {
-    pub fn new(iter: Box<dyn Iterator<Item = Value> + Send>) -> Self {
-        Self { iter }
+    /// 由快照值构造；快照里的对象会随 Enumerator 一起被 Trace。
+    pub fn from_values(values: Vec<Value>) -> Self {
+        Self {
+            state: EnumeratorState::Snapshot { values, index: 0 },
+        }
+    }
+
+    /// 无上界整数 range：`begin..`，不持有 `Gc`，由外层循环 break 或步数护栏终止。
+    pub fn range_from(begin: i64) -> Self {
+        Self {
+            state: EnumeratorState::RangeFrom { next: begin },
+        }
     }
 
     pub fn next(&mut self) -> Option<Value> {
-        self.iter.next()
+        match &mut self.state {
+            EnumeratorState::Snapshot { values, index } => {
+                let value = values.get(*index).cloned();
+                if value.is_some() {
+                    *index += 1;
+                }
+                value
+            }
+            EnumeratorState::RangeFrom { next } => {
+                let current = *next;
+                *next = next.saturating_add(1);
+                Some(Value::Int(current))
+            }
+        }
     }
 }
 
 impl fmt::Debug for Enumerator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Enumerator").finish()
+        match &self.state {
+            EnumeratorState::Snapshot { values, index } => f
+                .debug_struct("Enumerator")
+                .field("remaining", &values.len().saturating_sub(*index))
+                .finish(),
+            EnumeratorState::RangeFrom { next } => f
+                .debug_struct("Enumerator")
+                .field("range_from", next)
+                .finish(),
+        }
     }
 }
 
 impl Trace for Enumerator {
-    fn trace(&self, _worklist: &mut Vec<Gc<Object>>) {
-        // 迭代器内部状态不可追踪（不持有 Gc）
+    fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+        if let EnumeratorState::Snapshot { values, .. } = &self.state {
+            for value in values {
+                if let Value::Object(gc) = value {
+                    gc.trace(worklist);
+                }
+            }
+        }
     }
 }
 
@@ -676,14 +722,11 @@ impl Object {
                 object: "Enum".to_string(),
                 property: property.to_string(),
             }),
-            // 宿主对象：字段直接落到宿主数据上（双向）。
-            Object::Host(host) => {
-                host.get_field(property)
-                    .ok_or_else(|| RuntimeError::MissingProperty {
-                        object: host.type_name().to_string(),
-                        property: property.to_string(),
-                    })
-            }
+            // 宿主对象的字段是 owned 数据，需要 VM 堆来物化；VM 在 PropGet
+            // 指令里特判 Object::Host 后再调用，这里直接调用 Value API 是错误。
+            Object::Host(_) => Err(RuntimeError::internal(
+                "host object property access requires VM context",
+            )),
             _ => Err(RuntimeError::MissingProperty {
                 object: "Object".to_string(),
                 property: property.to_string(),
@@ -706,17 +749,10 @@ impl Object {
                 object: "Enum".to_string(),
                 property: property.to_string(),
             }),
-            // 宿主对象：写入直接落到宿主数据上（双向）。
-            Object::Host(host) => {
-                if host.set_field(property, value) {
-                    Ok(())
-                } else {
-                    Err(RuntimeError::MissingPropertySetter {
-                        object: host.type_name().to_string(),
-                        property: property.to_string(),
-                    })
-                }
-            }
+            // 宿主对象写入同样需要 VM 做 Value → OwnedValue 快照；见 VM PropSet。
+            Object::Host(_) => Err(RuntimeError::internal(
+                "host object property access requires VM context",
+            )),
             _ => Err(RuntimeError::MissingPropertySetter {
                 object: "Object".to_string(),
                 property: property.to_string(),
@@ -724,29 +760,21 @@ impl Object {
         }
     }
 
-    pub fn make_iterator(&self) -> Result<Box<dyn Iterator<Item = Value> + Send>, RuntimeError> {
+    /// 构造可 Trace 的迭代器快照；快照里的对象由 Enumerator 自身保持 GC root。
+    pub fn make_iterator(&self) -> Result<Enumerator, RuntimeError> {
         match self {
-            Object::Array(arr) => {
-                let items: Vec<Value> = arr.iter().cloned().collect();
-                Ok(Box::new(items.into_iter()))
-            }
-            Object::String(s) => {
-                let chars: Vec<Value> = s.as_str().chars().map(Value::Char).collect();
-                Ok(Box::new(chars.into_iter()))
-            }
+            Object::Array(arr) => Ok(Enumerator::from_values(arr.iter().cloned().collect())),
+            Object::String(s) => Ok(Enumerator::from_values(
+                s.as_str().chars().map(Value::Char).collect(),
+            )),
             Object::Range(r) => match r {
-                Range::Normal { begin, end } => {
-                    let values: Vec<Value> = (*begin..*end).map(Value::Int).collect();
-                    Ok(Box::new(values.into_iter()))
-                }
-                Range::Inclusive { begin, end } => {
-                    let values: Vec<Value> = (*begin..=*end).map(Value::Int).collect();
-                    Ok(Box::new(values.into_iter()))
-                }
-                Range::From { begin } => {
-                    // 无上界范围：由外层循环主动 break 或 VM 步数护栏终止。
-                    Ok(Box::new((*begin..).map(Value::Int)))
-                }
+                Range::Normal { begin, end } => Ok(Enumerator::from_values(
+                    (*begin..*end).map(Value::Int).collect(),
+                )),
+                Range::Inclusive { begin, end } => Ok(Enumerator::from_values(
+                    (*begin..=*end).map(Value::Int).collect(),
+                )),
+                Range::From { begin } => Ok(Enumerator::range_from(*begin)),
                 _ => Err(RuntimeError::invalid_operation(
                     OperateKind::MakeIterator,
                     format!("range {r:?} is not iterable"),
@@ -759,12 +787,9 @@ impl Object {
                     .entries()
                     .map(|(key, _)| Value::String(Arc::from(key.as_str())))
                     .collect();
-                Ok(Box::new(keys.into_iter()))
+                Ok(Enumerator::from_values(keys))
             }
-            Object::Table(table) => {
-                let keys = table.keys();
-                Ok(Box::new(keys.into_iter()))
-            }
+            Object::Table(table) => Ok(Enumerator::from_values(table.keys())),
             _ => Err(RuntimeError::invalid_operation(
                 OperateKind::MakeIterator,
                 "not iterable",

@@ -207,3 +207,36 @@
     `HostArg` 目前覆盖常用 owned 类型，自定义类型需实现 `HostArg`；`VM::run` 与
     `VM::call_value` 仍是返回裸 `Value` 的低层接口；`pcall`/数组回调的 Rust 递归与 step
     计数局部化留待 P1-E/P0-F；`HostObject` 仍使用 `Value` 签名（P0-C）。
+
+- P0-C：GC root 完整性 + `HostObject` owned 边界（附带修复 P0-D 多捕获闭包顺序）。
+  - `Enumerator` 改为可 Trace 的具体状态（`Snapshot { values, index }` / `RangeFrom`），
+    `Object::make_iterator` / `Value::make_iterator` 直接返回 `Enumerator`；数组 / map / table /
+    string / range 快照里的对象由 Enumerator 自身保活。修复 `for x in a { a.clear(); ... }`
+    在 GC stress 下读取悬垂 `Gc`。
+  - 数组高阶方法 `map`/`filter`/`find`/`find_index`/`for_each`/`every`/`some`/`reduce`
+    通过 `root_callback_operands` 把快照元素与回调对象钉成 GC root；回调清空接收者后，
+    后续快照元素、`map` 中间结果、`reduce` 累加器均存活。
+  - `HostObject` 字段 getter/setter 与方法实参/返回值全部改为 `OwnedValue`（getter 泛型
+    `Into<OwnedValue>`，method 返回 `Result<OwnedValue, RuntimeError>`）；VM 在 `PropGet`/
+    `PropSet`/`call_host_method` 边界做快照与物化，并在调用宿主方法前 clone 出 `HostObject`
+    （Arc 共享数据）释放 GC 槽位借用，避免实参/返回值再次访问同一宿主对象时 `RefCell` 冲突。
+    宿主数据里不再能通过安全 API 拿到属于 VM 的 `Gc`；`Object::property_get/set` 对 `Host`
+    的直调返回内部错误（必须经 VM）。
+  - 修复 **多捕获闭包顺序颠倒**（P0-D 补充）：`MakeFuncObj` 在按栈弹出捕获值后又
+    `reverse()` 了一次，而 codegen 已按 `captures.iter().rev()` 逆序压栈（与 `MakeEnum`
+    约定一致），导致两个以上捕获互换。单捕获与交换律运算看不出来；`a.len() + t` /
+    `x * 10 + y` 才会暴露。删除多余 reverse 并新增 `multiple_captures_preserve_capture_order`、
+    `callback_closure_multiple_captures_preserve_order`、`three_captures_preserve_order`。
+  - `VM::with_gc_stress(bool)` 显式构建器（等价 `EVALIT_GC_STRESS=1`）；新增
+    `tests/system/gc_roots.rs`（8 条确定性 GC stress 回归：Enumerator、8 个数组回调、
+    owned 环境物化）。
+  - 测试 / 示例迁移：`host_interop`、`gateway_flow`、`examples/gateway` 的 HostObject 回调改
+    用 `OwnedValue`；新增 `host_object_boundary_exchanges_owned_snapshots` 验证实参快照与
+    getter 物化隔离。
+  - 验证：`cargo test --all-targets --no-fail-fast`（lib 162 / smoke 32 / feature 147 /
+    correctness 18 / regression 24+13 / system 98）、`cargo test --no-default-features`、
+    `EVALIT_GC_STRESS=1` 下的 feature 与 system 全绿。
+  - 偏差：`HostObject` 的公开签名破坏性变更（`Value` → `OwnedValue`）；`HostObject` 的
+    `data` 仍是任意 `dyn Any + Send` 宿主数据，`with_data` 可读写宿主自有数据，但安全 API
+    已不再向宿主回调传递 `Value`/`Gc`。`Value::Object(Object::Host)` 的
+    `property_get/set` 不再支持脱离 VM 的调用（仅 VM 指令路径可用）。

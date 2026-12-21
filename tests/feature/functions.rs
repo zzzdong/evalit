@@ -495,3 +495,87 @@ fn test_static_function_value_identity_is_stable() {
         .unwrap();
     assert_eq!(retval, true);
 }
+
+/// 多个捕获值必须按 `LoadCapture` 索引的正序绑定（与 `captures` 发现顺序一致）。
+///
+/// 原先 `MakeFuncObj` 在弹出捕获值后又 reverse 了一次，导致两个捕获互换；
+/// 交换律运算（加法）看不出来，`x - y` / 数组 + 标量这类非交换用法才会暴露。
+#[test]
+fn multiple_captures_preserve_capture_order() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let x = 2;
+        let y = 5;
+        let f = || { return x * 10 + y; };
+        return f();
+        "#;
+    let value = Interpreter::eval(script, env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(value, 25i64, "captures must keep discovery order");
+
+    let env = Environment::new();
+    let script = r#"
+        let arr = [1, 2, 3];
+        let k = 10;
+        let f = || { return arr.len() + k; };
+        return f();
+        "#;
+    let value = Interpreter::eval(script, env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(value, 13i64);
+}
+
+/// 回调闭包同时捕获数组与标量时，两个捕获不能互换（数组方法接收者 / 标量参数）。
+#[test]
+fn callback_closure_multiple_captures_preserve_order() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let arr = [1, 2, 3];
+        let factor = 10;
+        let mapped = arr.map(|x| { return x * factor + arr.len(); });
+        return mapped[0] * 100 + mapped[2];
+        "#;
+    let value = Interpreter::eval(script, env)
+        .expect("run")
+        .expect("value");
+    // mapped = [13, 23, 33]；13*100 + 33 = 1333。
+    assert_eq!(value, 1333i64);
+
+    // `for_each` 捕获两个容器并分别修改内容（闭包按值捕获，但容器内容共享）。
+    let env = Environment::new();
+    let script = r#"
+        let log = [];
+        let arr = [4, 5];
+        arr.for_each(|x| { log.push(x * 2); });
+        return log[0] * 10 + log[1];
+        "#;
+    let value = Interpreter::eval(script, env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(value, 90i64);
+}
+
+/// 三个及以上捕获值也要保持顺序（`arr.len()`、`a`、`b` 同时使用）。
+#[test]
+fn three_captures_preserve_order() {
+    init_logger();
+    let env = Environment::new();
+
+    let script = r#"
+        let arr = [1, 2, 3, 4];
+        let a = 100;
+        let b = 5;
+        let f = || { return arr.len() * a + b; };
+        return f();
+        "#;
+    let value = Interpreter::eval(script, env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(value, 405i64);
+}

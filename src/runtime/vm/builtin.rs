@@ -25,7 +25,7 @@ use crate::{
     runtime::{VM, Value, object::Object},
 };
 
-use super::{stdlib::expect_exact, native::{NativeCall, NativeSpec}};
+use super::native::{NativeCall, NativeSpec};
 use super::root::Root;
 
 /// 内建方法 id。
@@ -1452,6 +1452,24 @@ fn call_concat(
     Ok(result)
 }
 
+
+/// 把数组回调期间需要保活的快照元素与回调对象钉成 GC 根。
+///
+/// `vm.call_value` 可能触发 GC；回调里可以清空接收者，因此快照元素不能只靠
+/// “接收者还活着”来保活——`for x in a { a.clear(); }` 与高阶方法同理会 UAF。
+fn root_callback_operands(vm: &VM, predicate: &Value, elements: &[Value]) -> Vec<Root> {
+    let mut roots = Vec::new();
+    if let Some(root) = vm.root(predicate) {
+        roots.push(root);
+    }
+    for element in elements {
+        if let Some(root) = vm.root(element) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 fn call_find(
     vm: &mut VM,
     receiver: Value,
@@ -1478,6 +1496,7 @@ fn call_find(
 
     // 将 receiver 钉为 GC 根，避免 vm.call_value 触发 GC 时回收
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
         let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
@@ -1513,6 +1532,7 @@ fn call_find_index(
 
     // 将 receiver 钉为 GC 根
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
         let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
@@ -1548,6 +1568,7 @@ fn call_filter(
 
     // 将 receiver 和结果数组钉为 GC 根，避免 vm.call_value 触发 GC 时回收
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     let result = vm.new_array(Vec::new());
     let _result_root = vm.root(&result);
 
@@ -1598,6 +1619,7 @@ fn call_map(
 
     // 将 receiver 和结果数组钉为 GC 根
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     let result = vm.new_array(Vec::new());
     let _result_root = vm.root(&result);
 
@@ -1651,6 +1673,7 @@ fn call_for_each(
 
     // 将 receiver 钉为 GC 根
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
         vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
     }
@@ -1896,6 +1919,7 @@ fn call_every(
 
     // 将 receiver 钉为 GC 根
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
         let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if !result.is_truthy() {
@@ -1931,6 +1955,7 @@ fn call_some(
 
     // 将 receiver 钉为 GC 根
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     for (i, elem) in elements.iter().enumerate() {
         let result = vm.call_value(predicate.clone(), &[elem.clone(), Value::Int(i as i64)])?;
         if result.is_truthy() {
@@ -1974,6 +1999,7 @@ fn call_reduce(
     // 将 receiver 钉为 GC 根；累加器也可能来自回调返回的对象，
     // 在下一次回调触发 GC 前必须一直钉住。
     let _receiver_root = vm.root(&receiver);
+    let _callback_roots = root_callback_operands(vm, &predicate, &elements);
     let mut roots: Vec<Root> = Vec::new();
     if let Some(root) = vm.root(&acc) {
         roots.push(root);

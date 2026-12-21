@@ -227,7 +227,9 @@ rsp 且已做越界检查。调用方 cleanup 是 `SubC rsp -= argc`、逆序 `P
   `value_to_json`（`Value`）或 `OwnedValue::to_json`（宿主侧 owned 结果）。`to_value` /
   `from_value` 是低层 VM 绑定接口，宿主优先用 `insert_serde` / `run_blocking_serde`。
 - 宿主对象的数据放在 `Arc<Mutex<..>>` 里，因此可 `Clone`、克隆体共享同一份数据，
-  脚本改了字段宿主立刻能看到。
+  脚本改了字段宿主立刻能看到。字段 getter/setter 与方法实参 / 返回值都走 `OwnedValue`
+  （VM 在调用边界做快照 / 物化，宿主数据里不会出现属于某个 VM 的 `Gc`）；宿主读回修改用
+  `HostObject::with_data`。
 - 方法名在**编译期**校验：环境登记了宿主提供的方法名；运行期按**接收者**的方法表分派。
   字节码里方法键非负是内建方法 id（零名字分派），负数是宿主方法。
 - 环境在 VM **之前**就存在（编译期要先知道有哪些宿主变量名），而堆在 VM 构造时才诞生：

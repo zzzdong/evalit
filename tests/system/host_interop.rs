@@ -5,7 +5,7 @@
 //!   而且方法看到的是宿主那份数据（脚本改了字段，方法立刻能看到）。
 use std::sync::{Arc, Mutex};
 
-use evalit::{Environment, HostObject, Interpreter, Value};
+use evalit::{Environment, HostObject, Interpreter, OwnedValue, Value};
 
 /// 一个带方法的宿主类型。
 #[derive(Debug, Clone)]
@@ -25,8 +25,8 @@ fn user_object(user: User) -> HostObject {
     HostObject::new("User", user)
         .field_rw(
             "name",
-            |u: &User| Value::from(u.name.clone()),
-            |u: &mut User, v: Value| {
+            |u: &User| u.name.clone(),
+            |u: &mut User, v: OwnedValue| {
                 let Some(name) = v.as_string() else {
                     return false;
                 };
@@ -36,8 +36,8 @@ fn user_object(user: User) -> HostObject {
         )
         .field_rw(
             "age",
-            |u: &User| Value::from(u.age as i64),
-            |u: &mut User, v: Value| {
+            |u: &User| u.age as i64,
+            |u: &mut User, v: OwnedValue| {
                 let Some(age) = v.as_int() else {
                     return false;
                 };
@@ -45,8 +45,8 @@ fn user_object(user: User) -> HostObject {
                 true
             },
         )
-        .method("greet", |u: &mut User, _args: &[Value]| {
-            Ok(Value::from(u.greeting()))
+        .method("greet", |u: &mut User, _args: &[OwnedValue]| {
+            Ok(u.greeting().into())
         })
 }
 
@@ -102,8 +102,8 @@ fn writing_a_host_field_reaches_the_host_data() {
         HostObject::new("User", Arc::clone(&user))
             .field_rw(
                 "name",
-                |u: &Arc<Mutex<User>>| Value::from(u.lock().unwrap().name.clone()),
-                |u: &mut Arc<Mutex<User>>, v: Value| {
+                |u: &Arc<Mutex<User>>| u.lock().unwrap().name.clone(),
+                |u: &mut Arc<Mutex<User>>, v: OwnedValue| {
                     let Some(name) = v.as_string() else {
                         return false;
                     };
@@ -111,8 +111,8 @@ fn writing_a_host_field_reaches_the_host_data() {
                     true
                 },
             )
-            .method("greet", |u: &mut Arc<Mutex<User>>, _args: &[Value]| {
-                Ok(Value::from(u.lock().unwrap().greeting()))
+            .method("greet", |u: &mut Arc<Mutex<User>>, _args: &[OwnedValue]| {
+                Ok(u.lock().unwrap().greeting().into())
             }),
     );
 
@@ -178,4 +178,56 @@ fn a_host_value_that_needs_the_heap_is_materialized_late() {
         .expect("script should evaluate")
         .expect("script should return a value");
     assert_eq!(value.as_int(), Some(2));
+}
+
+/// 宿主对象与 VM 的边界只交换 owned 数据：实参 / setter 收到快照，getter / 返回值
+/// 在 VM 堆上重新物化；脚本后续修改原值不会影响宿主，反之亦然。
+#[test]
+fn host_object_boundary_exchanges_owned_snapshots() {
+    let echo =
+        HostObject::new("Echo", 0i64).method("echo", |_g: &mut i64, args: &[OwnedValue]| {
+            Ok(args.first().cloned().unwrap_or(OwnedValue::Null))
+        });
+    let mut env = Environment::new();
+    env.insert_host_object("echo", echo);
+    let value = Interpreter::eval(
+        "let a = [1, 2]; let b = echo.echo(a); a.push(3); return b.len() * 10 + a.len();",
+        env,
+    )
+    .expect("run")
+    .expect("value");
+    assert_eq!(value, 23i64);
+
+    let keeper = HostObject::new("Keeper", Vec::<i64>::new()).field_rw(
+        "items",
+        |k: &Vec<i64>| k.clone(),
+        |k: &mut Vec<i64>, v: OwnedValue| {
+            let Some(items) = v.as_array() else {
+                return false;
+            };
+            let mut out = Vec::new();
+            for item in items {
+                let Some(n) = item.as_int() else {
+                    return false;
+                };
+                out.push(n);
+            }
+            *k = out;
+            true
+        },
+    );
+    let handle = keeper.clone();
+    let mut env = Environment::new();
+    env.insert_host_object("keeper", keeper);
+    let value = Interpreter::eval(
+        "let a = [4, 5]; keeper.items = a; a.push(6); return keeper.items.len() * 10 + keeper.items[1];",
+        env,
+    )
+    .expect("run")
+    .expect("value");
+    assert_eq!(value, 25i64);
+    assert_eq!(
+        handle.with_data::<Vec<i64>, _>(|k| k.clone()),
+        Some(vec![4, 5])
+    );
 }

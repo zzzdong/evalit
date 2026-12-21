@@ -149,6 +149,13 @@ impl VM {
         self
     }
 
+    /// 显式开启 / 关闭 GC stress（每次分配边界都尝试回收），供测试 deterministically
+    /// 暴露 rooting 缺陷；等价于环境变量 `EVALIT_GC_STRESS=1`。
+    pub fn with_gc_stress(mut self, enabled: bool) -> Self {
+        self.gc_stress = enabled;
+        self
+    }
+
     /// **同步**执行 VM 并返回原始值（低层接口；调用方必须保持 VM 存活）。
     ///
     /// 脚本 `await` 未完成的 host awaitable 时返回 `CannotSuspend` 错误——
@@ -618,26 +625,40 @@ impl VM {
     }
 
     /// 调用宿主对象上的方法。
+    ///
+    /// 参数在边界上快照成 owned 数据，返回值再在 VM 堆上物化；宿主侧永远
+    /// 拿不到属于本 VM 的 `Gc`。先 clone 出 `HostObject`（Arc 共享数据）再
+    /// 释放 GC 槽位借用，避免参数/返回值里再次访问同一宿主对象时 `RefCell` 冲突。
     fn call_host_method(
         &mut self,
         receiver: Value,
         name: &str,
         args: &[Value],
     ) -> Result<Value, RuntimeError> {
-        let Value::Object(gc) = receiver else {
-            return Err(RuntimeError::invalid_operation(
-                crate::bytecode::OperateKind::PropertyCall,
-                format!("not callable: {receiver:?}"),
-            ));
+        let host = match &receiver {
+            Value::Object(gc) => match &*gc.borrow() {
+                Object::Host(host) => host.clone(),
+                other => {
+                    return Err(RuntimeError::MissingMethod {
+                        object: other.type_name().to_string(),
+                        method: name.to_string(),
+                    });
+                }
+            },
+            _ => {
+                return Err(RuntimeError::invalid_operation(
+                    crate::bytecode::OperateKind::PropertyCall,
+                    format!("not callable: {receiver:?}"),
+                ));
+            }
         };
-        let mut obj = gc.borrow_mut();
-        match &mut *obj {
-            Object::Host(host) => host.call_method(name, args),
-            other => Err(RuntimeError::MissingMethod {
-                object: other.type_name().to_string(),
-                method: name.to_string(),
-            }),
+        let mut owned_args = Vec::with_capacity(args.len());
+        for arg in args {
+            owned_args.push(arg.to_owned_value()?);
         }
+        let mut host = host;
+        let owned = host.call_method(name, &owned_args)?;
+        owned.to_value(self)
     }
 
     fn gc_collect(&mut self) {
@@ -1013,11 +1034,12 @@ impl VM {
                 if count < 0 {
                     return Err(RuntimeError::internal("negative capture count"));
                 }
+                // 栈约定与 MakeEnum 一致：codegen 按 captures.iter().rev() 逆序压栈，
+                // 因此这里按 pop 顺序收集即为 captures 的正序（capture 0 在最上面）。
                 let mut closure = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     closure.push(self.state.pop()?);
                 }
-                closure.reverse();
                 let function = super::object::FunctionObject::with_closure(func_id, closure);
                 let gc = self.heap.alloc(Object::Function(function));
                 self.set_value(operands[0], Value::Object(gc))?;
@@ -1166,14 +1188,50 @@ impl VM {
             Opcode::PropGet => {
                 let object = self.get_value(operands[1])?;
                 let prop = self.load_string(operands[2])?;
-                let value = object.property_get(&prop)?;
+                let host = match &object {
+                    Value::Object(gc) => match &*gc.borrow() {
+                        Object::Host(host) => Some(host.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let value = match host {
+                    Some(host) => match host.get_field(prop.as_ref()) {
+                        Some(owned) => owned.to_value(self)?,
+                        None => {
+                            return Err(RuntimeError::MissingProperty {
+                                object: host.type_name().to_string(),
+                                property: prop.to_string(),
+                            });
+                        }
+                    },
+                    None => object.property_get(&prop)?,
+                };
                 self.set_value(operands[0], value)?;
             }
             Opcode::PropSet => {
-                let mut object = self.get_value(operands[0])?;
+                let object = self.get_value(operands[0])?;
                 let prop = self.load_string(operands[1])?;
                 let value = self.get_value(operands[2])?;
-                object.property_set(&prop, value)?;
+                let host = match &object {
+                    Value::Object(gc) => match &*gc.borrow() {
+                        Object::Host(host) => Some(host.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(mut host) = host {
+                    let owned = value.to_owned_value()?;
+                    if !host.set_field(prop.as_ref(), owned) {
+                        return Err(RuntimeError::MissingPropertySetter {
+                            object: host.type_name().to_string(),
+                            property: prop.to_string(),
+                        });
+                    }
+                } else {
+                    let mut object = object;
+                    object.property_set(&prop, value)?;
+                }
             }
 
             // Range Operations
@@ -1219,7 +1277,7 @@ impl VM {
             Opcode::MakeIter => {
                 let obj = self.get_value(operands[1])?;
                 let iter = obj.make_iterator()?;
-                let enum_obj = self.heap.alloc(Object::Enumerator(Enumerator::new(iter)));
+                let enum_obj = self.heap.alloc(Object::Enumerator(iter));
                 self.set_value(operands[0], Value::Object(enum_obj))?;
             }
 
