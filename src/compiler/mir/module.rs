@@ -43,7 +43,7 @@ impl fmt::Display for MirConstant {
 impl From<&Constant> for MirConstant {
     fn from(constant: &Constant) -> Self {
         match constant {
-            Constant::String(s) => MirConstant::String(s.as_ref().clone()),
+            Constant::String(s) => MirConstant::String(s.to_string()),
         }
     }
 }

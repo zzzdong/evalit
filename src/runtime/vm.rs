@@ -1592,7 +1592,7 @@ impl VM {
                 let name = operands[1].as_immd();
                 let name = &self.program.constants[name as usize];
                 match name {
-                    Constant::String(name) => match self.env.get(name.as_str()) {
+                    Constant::String(name) => match self.env.get(name.as_ref()) {
                         Some(EnvVariable::Value(value)) => {
                             self.set_value(operands[0], value.clone())?;
                         }
@@ -2625,7 +2625,7 @@ impl VM {
         let const_id = operand.as_immd();
         let name = &self.program.constants[const_id as usize];
         match name {
-            Constant::String(name) => Ok(Arc::from(name.as_str())),
+            Constant::String(name) => Ok(name.clone()),
         }
     }
 

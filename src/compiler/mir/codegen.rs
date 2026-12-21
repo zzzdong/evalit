@@ -1012,7 +1012,7 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
     let mut const_map: BTreeMap<u32, ConstantId> = BTreeMap::new();
     for (index, constant) in module.constants.iter().enumerate() {
         if let MirConstant::String(s) = constant {
-            let value = Constant::String(Arc::new(s.clone()));
+            let value = Constant::String(Arc::from(s.as_str()));
             let const_id = match constants.iter().position(|c| c == &value) {
                 Some(existing) => ConstantId::new(existing as u32),
                 None => {

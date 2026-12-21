@@ -730,18 +730,20 @@ impl From<char> for Primitive {
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Hash)]
 pub enum Constant {
-    String(Arc<String>),
+    /// 常量字符串共享同一份不可变 `Arc<str>`，`load_const` 只克隆句柄，不再
+    /// 每次执行都分配新的字符串缓冲区。
+    String(Arc<str>),
 }
 
 impl From<&str> for Constant {
     fn from(value: &str) -> Self {
-        Constant::String(Arc::new(value.to_string()))
+        Constant::String(Arc::from(value))
     }
 }
 
 impl From<String> for Constant {
     fn from(value: String) -> Self {
-        Constant::String(Arc::new(value.to_string()))
+        Constant::String(Arc::from(value))
     }
 }
 
