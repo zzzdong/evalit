@@ -1,6 +1,6 @@
 //! 调用约定回归：返回值走通用寄存器 R0（类比 x86-64 RAX / AArch64 x0），
 //! 不再有专用 Rv 伪寄存器；R0 仍参与普通分配，调用点按 caller-clobbered 处理。
-use evalit::{Environment, Interpreter, Null, OwnedValue};
+use evalit::{Environment, Interpreter, Null, OwnedValue, Script, Session};
 
 fn run(script: &str) -> OwnedValue {
     Interpreter::eval(script, Environment::new())
@@ -173,4 +173,84 @@ fn callback_arity_adapts_to_declared_parameters() {
     // with_index = 10*0 + 20*1 + 30*2 = 80
     // 11*10000 + 32*1000 + 2*100 + 60*10 + 80 = 142880
     assert_eq!(value, 142_880i64);
+}
+
+/// 超过 8 个实参时：前 8 个走 R1..R8，其余按逆序压栈溢出；直接调用与函数值调用
+/// （CallEx）都必须保持实参顺序与栈平衡。
+#[test]
+fn script_calls_with_more_than_eight_arguments_use_register_and_overflow_slots() {
+    let script = r#"
+    fn sum12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) {
+        return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11;
+    }
+    let direct = sum12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    let f = sum12;
+    let indirect = f(12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+    return direct * 1000 + indirect;
+    "#;
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("overflow args should work")
+        .unwrap();
+    assert_eq!(value, 78_078i64);
+}
+
+/// `pcall` 的实参本身超过 8 个：CallNative 读取溢出实参，随后脚本回调帧再按
+/// 8 寄存器 + 溢出栈装载被调函数实参。
+#[test]
+fn pcall_with_more_than_eight_arguments() {
+    let script = r#"
+    fn sum10(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+        return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+    }
+    let r = pcall(sum10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    return r[0] == true && r[1] == 55;
+    "#;
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("pcall overflow args should work")
+        .unwrap();
+    assert_eq!(value, true);
+}
+
+/// 宿主原生函数（CallNative）同样通过 R1..R8 + 溢出栈收参。
+#[test]
+fn native_host_calls_with_more_than_eight_arguments() {
+    let env = Environment::new().with_function(
+        "sum10",
+        |a0: i64,
+         a1: i64,
+         a2: i64,
+         a3: i64,
+         a4: i64,
+         a5: i64,
+         a6: i64,
+         a7: i64,
+         a8: i64,
+         a9: i64| { a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 },
+    );
+    let value = Interpreter::eval("return sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);", env)
+        .expect("native overflow args should work")
+        .unwrap();
+    assert_eq!(value, 55i64);
+}
+
+/// 宿主 `Session::call_function` 经 `call_value -> invoke_script_sync` 重入脚本，
+/// 实参同样按寄存器 ABI 装载（含溢出栈）。
+#[test]
+fn session_call_function_with_more_than_eight_arguments() {
+    let script = Script::compile(
+        "fn sum10(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) {
+            return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+        }
+        return 0;",
+        Environment::new(),
+    )
+    .expect("compiles");
+    let mut session = Session::from_script(script).expect("valid session");
+    assert_eq!(
+        session.run_blocking().expect("main script"),
+        Some(OwnedValue::Int(0))
+    );
+    let args: Vec<OwnedValue> = (1..=10).map(OwnedValue::Int).collect();
+    let result = session.call_function("sum10", &args).expect("call sum10");
+    assert_eq!(result, OwnedValue::Int(55));
 }
