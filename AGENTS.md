@@ -347,10 +347,11 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   `HostAwaitable` 不持有 VM 指针，VM 销毁后 Resolver 仍可安全写终态；host future 只处理 owned
   数据，**不再需要 `vm.root`**。
 - **执行入口**：
-  - `VM::poll_run(&mut self, cx, PollBudget)` —— 宿主调度入口；每次最多执行 `budget.steps`
-    条脚本指令，预算耗尽 `cx.waker().wake_by_ref()` 后返回 `Pending`；等待未完成 awaitable 时
-    登记 `cx.waker()` 并返回 `Pending`（不 self-wake）；完成后返回 `Ready(Ok(Option<OwnedValue>))`，
-    之后再次 poll 报错。
+  - `VM::poll_run(&mut self, cx)` —— 宿主调度入口；仅在等待未完成 host awaitable 时登记
+    `cx.waker()` 并返回 `Pending`（不 self-wake）；完成后返回 `Ready(Ok(Option<OwnedValue>))`，
+    之后再次 poll 报错。**await-only yield**：`await` 是唯一让出点，没有指令预算/CPU 时间片；
+    无 await 的 CPU 执行在一次 poll 内跑到完成/错误。需要限制/取消纯 CPU 循环时用
+    `with_timeout` / `with_step_limit`，或把 CPU 密集脚本放到 `run_blocking` + `spawn_blocking`。
   - `VM::run_async()` / `Script::run()` / `Interpreter::eval_async` —— `poll_run` 的 `Future`
     包装，返回 `Option<OwnedValue>`。
   - `VM::run_blocking()` / `Script::run_blocking()` —— 同步循环，不 poll host future；遇到
@@ -375,8 +376,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 - **错误**：`InvalidAwaitable { got }`、`AwaitableConsumed`、`AwaitableCancelled`、
   `CannotSuspend { message }`；host `reject` 原样携带 owned `RuntimeError`（不含 `Gc`）。
 - **宿主驱动会话 `Session`**：拥有一个 VM + `Arc<Module>`；`Session::new(module, env)` 会先验证，
-  `Session::from_script(script)` 接管 `Script` 的模块/环境/护栏。`Session::poll(cx, PollBudget)` /
-  `run().await` / `run_blocking()` 驱动主脚本（跨多次 poll 保持状态）；`call_function(name, args)`
+  `Session::from_script(script)` 接管 `Script` 的模块/环境/护栏。`Session::poll(cx)` /
+  `run().await` / `run_blocking()` 驱动主脚本（仅在等待 host awaitable 时 `Pending`，跨多次 poll
+  保持状态）；`call_function(name, args)`
   按 `Module.function_names` 调用脚本具名函数（实参/返回值都是 `OwnedValue`，参数个数严格检查），
   `get_global` / `set_global` 读写宿主全局（`Environment` 变量，脚本 `load_env` 可见；函数型全局
   不能快照，返回错误）。**单活动约束**：`poll` 返回 `Pending` 期间（`is_pending()`）拒绝

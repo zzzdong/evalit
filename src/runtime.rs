@@ -26,7 +26,7 @@ pub use value::Value;
 pub use vm::VM;
 pub use vm::gc;
 pub use vm::native::NativeFunctionObject;
-pub use vm::{GcStats, Limits, PollBudget};
+pub use vm::{GcStats, Limits};
 
 /// 运行时调用栈的一帧（最内层在前）。
 #[derive(Debug, Clone, PartialEq, Eq)]

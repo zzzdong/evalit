@@ -36,38 +36,12 @@ use root::{Root, RootStack};
 
 pub const STACK_MAX: usize = 0x0FFF;
 const GUARD_CHECK_INTERVAL: u64 = 1024;
-/// `PollBudget::default()` 的指令预算。
-const DEFAULT_POLL_BUDGET: usize = 256;
 /// 同步回调（内建方法 / `pcall` 通过 `call_value` 重入脚本）的最大嵌套层数。
 ///
 /// 每一层重入都会在 Rust 栈上递归一次 `call_value -> invoke_script_sync ->
 /// run_sync_until_depth`；没有上限时脚本可以用 `[n].map(|x| rec(x - 1))` 在
 /// 2MB 的 tokio 工作线程上把 Rust 栈打爆（abort，而非可捕获错误）。
 const MAX_NATIVE_CALL_DEPTH: usize = 128;
-
-/// 一次 `poll_run` 最多执行的指令数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PollBudget {
-    /// 本次 poll 最多执行的脚本指令数（构造时保证至少为 1）。
-    pub steps: usize,
-}
-
-impl PollBudget {
-    /// 构造步数预算；0 会被提升为 1，避免永远不推进。
-    pub const fn steps(steps: usize) -> Self {
-        Self {
-            steps: if steps == 0 { 1 } else { steps },
-        }
-    }
-}
-
-impl Default for PollBudget {
-    fn default() -> Self {
-        Self {
-            steps: DEFAULT_POLL_BUDGET,
-        }
-    }
-}
 
 /// 显式执行预算：VM 不再隐式读取 `EVALIT_*` 环境变量，护栏必须由调用方
 /// 通过 `VM::with_limits` / `Script::with_limits` 或各 `with_*` 构建器配置。
@@ -354,7 +328,7 @@ impl VM {
     pub fn run(&mut self) -> Result<Option<Value>, RuntimeError> {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
-        match self.poll_run_value(&mut cx, PollBudget::steps(usize::MAX)) {
+        match self.poll_run_value(&mut cx) {
             Poll::Ready(result) => result,
             Poll::Pending => {
                 let pc = self.state.pc;
@@ -388,8 +362,7 @@ impl VM {
     /// 继续执行。返回的 future 是 `Send` 的（`VM` 是 `Send`），可以直接
     /// `tokio::spawn`。
     pub async fn run_async(&mut self) -> Result<Option<OwnedValue>, RuntimeError> {
-        let value =
-            std::future::poll_fn(|cx| self.poll_run_value(cx, PollBudget::default())).await?;
+        let value = std::future::poll_fn(|cx| self.poll_run_value(cx)).await?;
         match value {
             Some(value) => Ok(Some(value.to_owned_value()?)),
             None => Ok(None),
@@ -398,21 +371,23 @@ impl VM {
 
     /// 内部：异步执行并返回原始 `Value`，供 `run_*_as` / serde 在 VM 存活期间转换。
     pub(crate) async fn run_async_value(&mut self) -> Result<Option<Value>, RuntimeError> {
-        std::future::poll_fn(|cx| self.poll_run_value(cx, PollBudget::default())).await
+        std::future::poll_fn(|cx| self.poll_run_value(cx)).await
     }
 
-    /// 宿主调度入口：**有预算地**推进 VM 一次。
+    /// 宿主调度入口：推进 VM 一次。
     ///
     /// - 脚本完成：`Ready(Ok(Some(owned)))`；无返回值时 `Ready(Ok(None))`；
-    /// - 等待未完成 awaitable：登记 waker 后返回 `Pending`（无 self-wake）；
-    /// - 预算用尽：`cx.waker().wake_by_ref()` 后返回 `Pending`；
+    /// - 等待未完成 awaitable：登记 waker 后返回 `Pending`（不 self-wake）；
+    /// - 无 await 的 CPU 执行不在 poll 内主动让出：一次 poll 会执行到完成或
+    ///   返回错误；需要按 CPU 时间片抢占的宿主应改用同步入口
+    ///   （`run_blocking` + `spawn_blocking`）或给 VM 配置
+    ///   `with_timeout` / `with_step_limit`；
     /// - 完成后再次 poll：返回 `Ready(Err(Internal))`（调用方错误）。
     pub fn poll_run(
         &mut self,
         cx: &mut Context<'_>,
-        budget: PollBudget,
     ) -> Poll<Result<Option<OwnedValue>, RuntimeError>> {
-        match self.poll_run_value(cx, budget) {
+        match self.poll_run_value(cx) {
             Poll::Ready(Ok(Some(value))) => Poll::Ready(value.to_owned_value().map(Some)),
             Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
@@ -424,7 +399,6 @@ impl VM {
     fn poll_run_value(
         &mut self,
         cx: &mut Context<'_>,
-        budget: PollBudget,
     ) -> Poll<Result<Option<Value>, RuntimeError>> {
         if self.completed {
             return Poll::Ready(Err(RuntimeError::internal(
@@ -438,20 +412,12 @@ impl VM {
             return Poll::Ready(Err(err));
         }
 
-        let mut executed = 0usize;
         // 热循环把护栏计数放在局部变量：每条指令只做寄存器自增/比较，而不是
         // 对 self 做内存 RMW。只在检查点、可能重入宿主的调用点与返回路径同步
         // 回 self（run_sync_until_depth 读取 self 上的全局计数）。
         let mut guard_steps = self.guard_steps;
         let mut next_guard_check = self.next_guard_check;
         loop {
-            if executed >= budget.steps {
-                self.guard_steps = guard_steps;
-                self.next_guard_check = next_guard_check;
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-
             if self.gc_stress || self.heap.should_collect() {
                 self.gc_collect_inner();
             }
@@ -481,8 +447,6 @@ impl VM {
                 self.next_guard_check = next_guard_check;
                 return Poll::Ready(Ok(None));
             };
-            executed += 1;
-
             let Bytecode { opcode, operands } = inst;
             match opcode {
                 Opcode::Halt => {

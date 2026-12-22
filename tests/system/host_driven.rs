@@ -9,9 +9,7 @@ use std::{
     time::Duration,
 };
 
-use evalit::{
-    Environment, HostContext, OwnedValue, PollBudget, Resolver, RuntimeError, Script, Session,
-};
+use evalit::{Environment, HostContext, OwnedValue, Resolver, RuntimeError, Script, Session};
 
 /// 记录被唤醒次数的 waker；用于手动驱动（无 tokio）与锁外 wake 断言。
 struct CountingWake {
@@ -36,9 +34,10 @@ fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
     (waker, wakes)
 }
 
-/// 宿主持有同一个 `Session`，按小预算多次 poll 直到完成。
+/// await-only yield：无 await 的 CPU 脚本在 `Session::poll` 中一次跑完，不产生
+/// 预算 self-wake；只有等待 host awaitable 时才会 `Pending`（见下方手动驱动用例）。
 #[test]
-fn session_survives_budgeted_polls_and_completes() {
+fn session_poll_runs_cpu_script_to_completion_without_self_wake() {
     let script = Script::compile(
         "let sum = 0; for i in 0..100 { sum += i; } return sum;",
         Environment::new(),
@@ -48,22 +47,16 @@ fn session_survives_budgeted_polls_and_completes() {
     let (waker, wakes) = counting_waker();
     let mut cx = Context::from_waker(&waker);
 
-    let mut pending = 0usize;
-    let result = loop {
-        match session.poll(&mut cx, PollBudget::steps(7)) {
-            Poll::Ready(result) => break result.expect("script completes"),
-            Poll::Pending => {
-                pending += 1;
-                assert!(session.is_pending());
-            }
-        }
+    let result = match session.poll(&mut cx) {
+        Poll::Ready(result) => result.expect("script completes"),
+        Poll::Pending => panic!("CPU-only script must not yield Pending"),
     };
-    assert!(pending > 0, "small budget must yield Pending at least once");
     assert!(!session.is_pending());
     assert_eq!(result, Some(OwnedValue::Int(4950)));
-    assert!(
-        wakes.load(Ordering::SeqCst) > 0,
-        "budget exhaustion self-wakes"
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "poll must not self-wake without a pending awaitable"
     );
 }
 
@@ -194,7 +187,7 @@ fn manual_resolver_wakes_session_and_pending_poll_is_single_active() {
     let mut cx = Context::from_waker(&waker);
 
     // 等待中的 awaitable：登记 waker 并返回 Pending（不 self-wake）。
-    match session.poll(&mut cx, PollBudget::steps(100)) {
+    match session.poll(&mut cx) {
         Poll::Pending => {}
         other => panic!("expected Pending while awaiting host, got {other:?}"),
     }
@@ -229,7 +222,7 @@ fn manual_resolver_wakes_session_and_pending_poll_is_single_active() {
     );
     handle.join().expect("resolver thread");
 
-    let result = match session.poll(&mut cx, PollBudget::steps(100)) {
+    let result = match session.poll(&mut cx) {
         Poll::Ready(result) => result.expect("await completes"),
         Poll::Pending => panic!("resolved awaitable should not stay pending"),
     };
@@ -254,15 +247,12 @@ fn cancelling_pending_resolver_wakes_and_errors_with_trace() {
     let (waker, wakes) = counting_waker();
     let mut cx = Context::from_waker(&waker);
 
-    assert!(matches!(
-        session.poll(&mut cx, PollBudget::steps(100)),
-        Poll::Pending
-    ));
+    assert!(matches!(session.poll(&mut cx), Poll::Pending));
     let resolver = slot.lock().expect("slot").take().expect("resolver");
     resolver.cancel();
     assert!(wakes.load(Ordering::SeqCst) > 0, "cancel must wake waiters");
 
-    match session.poll(&mut cx, PollBudget::steps(100)) {
+    match session.poll(&mut cx) {
         Poll::Ready(Err(err)) => {
             assert!(matches!(err.inner(), RuntimeError::AwaitableCancelled));
             let trace = err.trace().expect("cancellation should carry a trace");

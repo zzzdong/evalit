@@ -1,15 +1,16 @@
 //! `Session`：宿主驱动的 VM 会话（P1-D）。
 //!
 //! 一个 `Session` 拥有一个 `VM`，宿主可以：
-//! - 用 [`Session::poll`] 按预算推进脚本（可跨多次 poll，挂起在 host awaitable）；
+//! - 用 [`Session::poll`] 推进脚本（只在等待 host awaitable 时返回 `Pending`）；
 //! - 用 [`Session::call_function`] 按名字调用脚本函数（返回 owned 结果）；
 //! - 用 [`Session::get_global`] / [`Session::set_global`] 读写宿主全局；
 //! - 用 [`Session::run_blocking`] / [`Session::run`] 一次性跑完。
 //!
 //! 单活动约束：同一时刻只有一个脚本执行上下文。`poll` 返回 `Pending` 期间
-//! （脚本在等待 host awaitable 或预算耗尽），`call_function` 会拒绝重入；
-//! 必须先把会话驱动到 `Ready`（或完成/出错）再调用脚本函数。`Session`
-//! 不拥有任务表、不做调度：唤醒与取消由 host 的 `Resolver` / executor 负责。
+//! （脚本在等待 host awaitable），`call_function` 会拒绝重入；必须先把会话
+//! 驱动到 `Ready`（或完成/出错）再调用脚本函数。`Session` 不拥有任务表、
+//! 不做调度，也不提供 CPU 时间片：`await` 是唯一让出点，唤醒与取消由 host 的
+//! `Resolver` / executor 负责。
 
 use std::{
     sync::Arc,
@@ -19,7 +20,6 @@ use std::{
 use crate::{
     Environment, OwnedValue, RuntimeError, Script, VM, VerifyError,
     bytecode::{Module, OperateKind},
-    runtime::PollBudget,
 };
 
 pub struct Session {
@@ -60,32 +60,20 @@ impl Session {
         })
     }
 
-    /// 宿主调度入口：有预算地推进脚本，语义与 [`VM::poll_run`] 一致。
+    /// 宿主调度入口：推进脚本，语义与 [`VM::poll_run`] 一致。
     ///
-    /// 返回 `Pending` 后可以继续 poll；`Ready` 之后会话完成（再 poll 报错，但
-    /// 仍可调用脚本函数 / 读写全局）。
-    pub fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        budget: PollBudget,
-    ) -> Poll<Result<Option<OwnedValue>, RuntimeError>> {
-        let result = self.vm.poll_run(cx, budget);
+    /// 只在等待未完成 host awaitable 时返回 `Pending`；无 await 的 CPU 执行
+    /// 会一次执行到完成/错误（不提供 CPU 时间片）。返回 `Pending` 后可以继续
+    /// poll；`Ready` 之后会话完成（再 poll 报错，但仍可调用脚本函数 / 读写全局）。
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<OwnedValue>, RuntimeError>> {
+        let result = self.vm.poll_run(cx);
         self.pending = matches!(result, Poll::Pending);
         result
     }
 
-    /// 在宿主 executor 上把会话跑到完成（内部用 `poll` + 默认预算）。
+    /// 在宿主 executor 上把会话跑到完成；仅在等待 host awaitable 时挂起。
     pub async fn run(&mut self) -> Result<Option<OwnedValue>, RuntimeError> {
-        let mut budget = PollBudget::default();
-        std::future::poll_fn(|cx| {
-            let result = self.poll(cx, budget);
-            // 预算耗尽时 poll 会 self-wake；保持默认预算即可。
-            if result.is_pending() {
-                budget = PollBudget::default();
-            }
-            result
-        })
-        .await
+        std::future::poll_fn(|cx| self.poll(cx)).await
     }
 
     /// 同步跑完；等待未完成的 host awaitable 时返回 `CannotSuspend`（带位置/栈）。
@@ -94,7 +82,7 @@ impl Session {
         self.vm.run_blocking()
     }
 
-    /// 会话当前是否挂起在 `Pending`（等待 host awaitable 或预算耗尽）。
+    /// 会话当前是否挂起在 `Pending`（仅等待 host awaitable）。
     pub fn is_pending(&self) -> bool {
         self.pending
     }

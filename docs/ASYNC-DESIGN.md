@@ -1,6 +1,6 @@
 # evalit Async 支持系统设计
 
-> 状态：**已实施（P0-B + P1-E，2026-12-21）**。旧的 VM 内置 `TaskTable`、`Value::Promise`、脚本 `spawn` 与内部调度器已删除；P1-E 已把 `pcall`/数组高阶方法/回调改成 VM 帧 + 续体驱动（旧 Rust 递归回调实现已删除）。本文描述的是当前实现遵循的契约。宿主同步调用边界（`Session::call_function`/`VM::call_value`）仍是同步入口，见第 9 节。
+> 状态：**已实施（P0-B + P1-E，2026-12-21；2026-12-22 起改为 await-only yield，移除 `PollBudget`）**。旧的 VM 内置 `TaskTable`、`Value::Promise`、脚本 `spawn` 与内部调度器已删除；P1-E 已把 `pcall`/数组高阶方法/回调改成 VM 帧 + 续体驱动（旧 Rust 递归回调实现已删除）。本文描述的是当前实现遵循的契约。宿主同步调用边界（`Session::call_function`/`VM::call_value`）仍是同步入口，见第 9 节。
 >
 > 关联文档：`AGENTS.md`、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/REFACTOR-PLAN.md`。
 
@@ -13,10 +13,10 @@
 3. **没有 `spawn`**：脚本不能创建任务，引擎内部也不做多任务调度。
 4. **host 拥有异步工作**：真实 Future/Task 由 host 调度，通过 `Resolver` 把结果交回引擎。
 5. **Resolver 模式**：host 异步函数返回一个 opaque awaitable，host 在任意线程/任务中 resolve/reject/cancel；VM 只负责挂起和恢复。
-6. **host 驱动 VM**：`VM` 暴露有预算的 `poll_run`，host 用 tokio 或自己的 executor 调度它；引擎不做嵌套 executor。
+6. **host 驱动 VM**：`VM` 暴露 `poll_run(cx)`，host 用 tokio 或自己的 executor 驱动它；`await` 是唯一让出点，VM 不提供 CPU 时间片；引擎不做嵌套 executor。
 7. **单执行上下文**：一个 VM 同一时刻只有一个脚本执行状态；需要并行脚本时由 host 创建多个 VM/Session。
 
-**非目标**：脚本 Promise、脚本任务抢占、任务公平性、任务表、脚本 `spawn`、Promise 组合器、引擎内置 executor、自动依赖 tokio、跨 VM 异步句柄。
+**非目标**：脚本 Promise、脚本任务抢占、任务公平性、CPU 时间片/无 await 时的主动让出、任务表、脚本 `spawn`、Promise 组合器、引擎内置 executor、自动依赖 tokio、跨 VM 异步句柄。
 
 ## 2. 术语
 
@@ -26,7 +26,7 @@
 | `Resolver` | host 持有的控制端；`resolve` / `reject` / `cancel` 一次 awaitable |
 | `OwnedValue` | VM 无关的 owned 数据值，用于跨 VM/host 线程边界传递结果 |
 | `HostContext` | host 函数在 VM 线程上拿到的上下文，可创建 awaitable、访问 VM 能力 |
-| `poll_run` | 宿主调度的 VM 单次推进入口，有指令预算，返回 `Ready` 或 `Pending` |
+| `poll_run` | 宿主调度的 VM 单次推进入口；执行到完成或等待未完成 host awaitable 时返回 `Ready` / `Pending`，无指令预算 |
 | `Session` | 宿主持有并可多次驱动 VM 的会话；一个 Session 同一时刻只有一个活动脚本调用 |
 
 ## 3. 总体架构
@@ -38,13 +38,13 @@
 │  - poll VmRun / Session::poll                               │
 │  - timeout / select! / cancel                               │
 └───────────────┬─────────────────────────────────────────────┘
-                │ poll_run(cx, budget) / waker
+                │ poll_run(cx) / waker
                 ▼
 ┌─────────────────────────────────────────────────────────────┐
 │ VM 执行引擎（单状态机）                                      │
 │  - 单一 State：数据栈、寄存器、帧、pc                       │
 │  - await 遇到未完成 HostAwaitable → 登记 waker 并挂起        │
-│  - 预算耗尽 → self-wake + Pending，向 host 让出调度权        │
+│  - 仅在 await 挂起时返回 Pending；无 await 的 CPU 执行不让出 │
 │  - 无 TaskTable、无脚本任务、无内部时间片/公平调度            │
 └───────────────┬─────────────────────────────────────────────┘
                 │ HostAwaitable 共享状态（Arc）
@@ -161,41 +161,41 @@ Resolved / Failed / Cancelled
    - `Consumed`：返回已消费错误。
 3. 回调运行在 VM 回调帧上，但内建回调（`pcall`/数组高阶方法）仍是同步操作：回调里 await **已就绪** awaitable 可以完成并继续；await **未完成** awaitable 返回 `CannotSuspend`（消息指明 native callback），不会挂起内建调用；`poll_run` 路径同样转成该错误，可由外层 `pcall` 捕获或向上抛（与同步路径一致）。
 
-### 6.3 `poll_run` 与预算
+### 6.3 `poll_run` 与 await-only yield
 
 ```rust
 impl VM {
     /// 同步执行：不替 host 驱动异步工作；遇到 pending awaitable 返回明确错误。
     pub fn run_blocking(&mut self) -> Result<Option<OwnedValue>, RuntimeError>;
 
-    /// 宿主调度入口：一次 poll 最多执行一个有界预算。
+    /// 宿主调度入口：执行到完成，或等待未完成 host awaitable 时返回 Pending。
     pub fn poll_run(
         &mut self,
         cx: &mut Context<'_>,
-        budget: PollBudget,
     ) -> Poll<Result<Option<OwnedValue>, RuntimeError>>;
 }
 ```
 
 契约：
 
-- `poll_run` 执行脚本直到完成、等待 host awaitable 或预算耗尽；
-- 预算耗尽必须 `cx.waker().wake_by_ref()` 后返回 `Pending`，不能在一次 poll 中无限执行；
-- 等待未完成 awaitable 时返回 `Pending`，并保证已经登记 waker；
-- 不得无 wake 来源地返回 `Pending`；
+- `poll_run` 执行脚本直到完成、返回错误，或等待未完成的 host awaitable；
+- **只有等待未完成 host awaitable 才返回 `Pending`**，返回前必须已登记 waker；不存在“预算耗尽”返回路径或 self-wake；
+- 无 await 的 CPU 执行在一次 poll 内连续执行到完成/错误，**不主动让出**；VM 不提供 CPU 时间片；
 - 主脚本完成后返回 `Ready`；之后再次 poll 属于调用方错误（wrapper 可标记完成）；
-- `run_async`/`Script::run` 是 `poll_run` 的薄 `Future` 包装，不包含隐藏的同步长循环；
+- `run_async`/`Script::run` 是 `poll_run` 的薄 `Future` 包装；它们只在 await 挂起，不包含隐藏的 CPU 时间片；
 - `run_blocking` 走直接同步循环，不经过 `poll_fn`，不 poll host Future；若脚本 await 未完成的 host awaitable 则返回明确错误；
-- VM 自身仍保留 step/timeout 等“脚本执行预算”，但它们只覆盖脚本执行边界，不覆盖 host awaitable 的等待时间；等待超时由 host executor/Resolver 负责。
+- VM 自身仍保留 step/timeout/memory 等“脚本执行护栏”，它们只覆盖脚本执行边界，不覆盖 host awaitable 的等待时间；需要限制纯 CPU 循环时由宿主配置 `with_timeout` / `with_step_limit`，或把 CPU 密集脚本交给 `run_blocking` + `spawn_blocking`；
+- IO 等异步脚本应在等待点 `await`；不依赖 `poll_run` 对纯 CPU 段的抢占。
 
 ### 6.4 调度权
 
-`poll_run` 返回 `Pending` 有两种原因：
+`poll_run` 只在等待 host awaitable 时返回 `Pending`，waker 由 Resolver 触发。**`await` 是唯一让出点**：脚本在等待 host 异步结果时把执行权交还 host，宿主可以调度其他任务、`select!` 或取消等待中的 awaitable；纯 CPU 循环不会被抢占。
 
-1. **等待 host awaitable**：waker 由 Resolver 触发；
-2. **本轮预算用尽**：self-wake 后返回 `Pending`，让宿主 executor 有机会运行其他 host 任务。
+因此：
 
-因此 tokio 的 `select!`、超时、其他并发任务和取消能与脚本公平调度；不再需要 VM 内部 256 指令时间片循环。
+- host 的 `tokio::time::timeout` / `select!` 只对**等待 host awaitable 的脚本**生效；
+- 纯 CPU 执行若需要强限制/取消，用 VM 的 `with_timeout` / `with_step_limit`，或放到 `run_blocking` + `spawn_blocking` 的独立线程，由任务层控制；
+- 不再有 VM 内部 256 指令时间片循环。
 
 ## 7. Host API 与 Resolver 模式
 
@@ -239,20 +239,22 @@ host 可以用：
 let result = tokio::spawn(async move { script.run().await }).await;
 ```
 
-或用手动 `Session::poll(&mut cx, budget)` 把 VM 纳入自己的事件循环、`select!` 或超时包装：
+或用手动 `Session::poll(cx)` 把 VM 纳入自己的事件循环：
 
 ```rust
 let mut session = session;
-let fut = poll_fn(|cx| session.poll(cx, PollBudget::steps(256)));
+let fut = poll_fn(|cx| session.poll(cx));
 tokio::time::timeout(Duration::from_secs(5), fut).await
 ```
+
+该 timeout 只能在脚本等待 host awaitable 时生效；无 await 的 CPU 循环不会让出（见 6.4）。需要抢占 CPU 段的宿主应改用 VM 的 `with_timeout` / `with_step_limit`，或通过 `run_blocking` + `spawn_blocking` 在独立线程运行。
 
 `Script::run`/`Session` 的最终结果是脚本执行结果，host 可作为异步链的最后一节来 await。
 
 ### 7.4 取消与超时
 
 - 单个 awaitable：host 调用 `Resolver::cancel`/`reject`，或 drop Resolver；等待中的 VM 会收到取消错误。
-- 整次 VM 执行：host 在 executor 层 timeout/abort 或丢弃 `VmRun`；VM 内部 step/deadline 只覆盖 CPU 执行。
+- 整次 VM 执行：等待 host awaitable 时，host 可在 executor 层 timeout/abort 或丢弃 `VmRun`；纯 CPU 执行期间 `poll_run` 不主动让出，外层 timeout 不会生效，需用 VM 的 `with_timeout` / `with_step_limit`，或改用 `run_blocking` + `spawn_blocking`。
 - VM 不再承诺“在 await host future 时触发 VM 内部 timeout”；这是 host executor 的职责。
 - 引擎可提供 `Cancelled` 等结构化错误，不能让取消变成脚本可达 panic。
 
@@ -326,7 +328,7 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 实现必须维持：
 
 - `I1`：引擎内部无脚本任务、无 Promise、无 `spawn`、无嵌套 executor。
-- `I2`：`poll_run` 返回 `Pending` 必有 wake 来源；预算用尽必须 self-wake。
+- `I2`：`poll_run` 返回 `Pending` 当且仅当等待未完成的 host awaitable，且返回前已登记 waker；不存在预算耗尽/self-wake 路径。
 - `I3`：`HostAwaitableState` 的终态转换和 waker 登记在同一同步原语下完成；wake 在锁外。
 - `I4`：Resolver 不持有 VM 指针，不调用 VM；只写共享状态并唤醒 waker。
 - `I5`：`OwnedValue`/error 不含 `Gc`；VM 恢复执行时才物化 GC 对象。
@@ -343,7 +345,7 @@ tokio::time::timeout(Duration::from_secs(5), fut).await
 6. 重复 await 返回已消费错误；
 7. awaitable 存入数组/对象/闭包，GC 后仍可 await（按 VM 根保障）；
 8. VM drop 后 Resolver 仍可安全 resolve（无 UB）；
-9. 预算耗尽返回 `Pending` 且随后可继续；
+9. 无 await 的 CPU 脚本在 `poll_run` 一次内完成且不 self-wake；等待 host awaitable 时 `Pending` 并由 Resolver 唤醒；
 10. tokio spawn 驱动、`select!`/timeout/取消；
 11. host 手动 poll `Session`；
 12. 无 `spawn`、无 Promise 构造与组合器的编译/运行测试；

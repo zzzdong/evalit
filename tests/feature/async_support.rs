@@ -5,7 +5,8 @@
 //!   opaque `HostAwaitable`；
 //! - host 通过 `HostContext::create_awaitable` 拿到 `(HostAwaitable, Resolver)`，
 //!   自己调度真实异步工作，完成后 `resolve` / `reject` / `cancel`；
-//! - `poll_run` 有预算，耗尽时 self-wake 并让出调度权；
+//! - `poll_run` 只在等待 host awaitable 时返回 `Pending`；无 await 的 CPU 执行
+//!   在一次 poll 内跑完，不主动让出（没有 CPU 时间片/预算）；
 //! - 同步入口 / native 回调里等待未完成 awaitable 必须报明确错误。
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,8 +14,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use evalit::{
-    Environment, Error, HostContext, Interpreter, PollBudget, Resolver, RuntimeError, Script, VM,
-    compile,
+    Environment, Error, HostContext, Interpreter, Resolver, RuntimeError, Script, VM, compile,
 };
 
 /// 构造一个「稍后才就绪」的 host 异步函数：在 tokio 任务里 sleep 后 resolve。
@@ -234,9 +234,9 @@ async fn awaiting_a_pending_awaitable_inside_a_native_callback_is_rejected() {
     }
 }
 
-/// 预算耗尽必须 self-wake 并返回 `Pending`；随后可继续推进到完成。
+/// await-only yield：无 await 的 CPU 脚本必须在一次 poll 内跑完，且不 self-wake。
 #[test]
-fn poll_run_respects_budget_and_self_wakes() {
+fn poll_run_runs_cpu_script_to_completion_without_self_wake() {
     struct CountingWaker(AtomicUsize);
     impl Wake for CountingWaker {
         fn wake(self: Arc<Self>) {
@@ -251,27 +251,19 @@ fn poll_run_respects_budget_and_self_wakes() {
     let waker = Waker::from(Arc::clone(&counter));
     let mut cx = Context::from_waker(&waker);
 
-    let mut polls = 0usize;
-    let result = loop {
-        polls += 1;
-        assert!(polls < 100_000, "poll_run must make progress");
-        match vm.poll_run(&mut cx, PollBudget::steps(32)) {
-            Poll::Ready(result) => break result,
-            Poll::Pending => continue,
-        }
+    let result = match vm.poll_run(&mut cx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("script without await must not yield Pending"),
     };
     assert_eq!(result.expect("run").expect("value"), 499500i64);
-    assert!(
-        polls > 1,
-        "a long script should exhaust the budget at least once"
-    );
-    assert!(
-        counter.0.load(Ordering::SeqCst) > 0,
-        "budget exhaustion must self-wake the host executor"
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        0,
+        "poll_run must not self-wake when there is no pending awaitable"
     );
 
     // 完成后再次 poll 属于调用方错误。
-    let err = vm.poll_run(&mut cx, PollBudget::steps(32));
+    let err = vm.poll_run(&mut cx);
     assert!(
         matches!(err, Poll::Ready(Err(RuntimeError::Internal { .. }))),
         "unexpected post-completion poll: {err:?}"

@@ -24,7 +24,7 @@
 {"test_id":"feature::async_support::resolver_can_resolve_before_await_and_sync_entry_works","status":"passed","error":""}
 {"test_id":"feature::async_support::awaitables_stored_in_containers_survive_gc","status":"passed","error":""}
 {"test_id":"feature::async_support::the_sync_entry_reports_pending_awaitables","status":"passed","error":""}
-{"test_id":"feature::async_support::poll_run_respects_budget_and_self_wakes","status":"passed","error":""}
+{"test_id":"feature::async_support::poll_run_runs_cpu_script_to_completion_without_self_wake","status":"passed","error":""}
 {"test_id":"feature::async_support::script_can_await_a_host_async_function","status":"passed","error":""}
 {"test_id":"feature::async_support::script_run_awaits_delayed_host_work","status":"passed","error":""}
 {"test_id":"feature::basic_types::test_boolean","status":"passed","error":""}
@@ -217,7 +217,7 @@
 {"test_id":"system::host_driven::manual_resolver_wakes_session_and_pending_poll_is_single_active","status":"passed","error":""}
 {"test_id":"system::host_driven::session_reads_and_writes_globals","status":"passed","error":""}
 {"test_id":"system::host_interop::a_host_method_on_the_wrong_type_is_an_error","status":"passed","error":""}
-{"test_id":"system::host_driven::session_survives_budgeted_polls_and_completes","status":"passed","error":""}
+{"test_id":"system::host_driven::session_poll_runs_cpu_script_to_completion_without_self_wake","status":"passed","error":""}
 {"test_id":"system::host_interop::a_host_object_exposes_callable_methods","status":"passed","error":""}
 {"test_id":"system::host_interop::a_host_object_exposes_readable_fields","status":"passed","error":""}
 {"test_id":"system::host_interop::a_host_value_that_needs_the_heap_is_materialized_late","status":"passed","error":""}
