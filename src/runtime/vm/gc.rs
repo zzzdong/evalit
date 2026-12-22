@@ -121,11 +121,12 @@ impl<T: ?Sized> Gc<T> {
     fn tag_pointer(ptr: NonNull<Slot>, gen_val: u16) -> NonNull<Slot> {
         const ADDRESS_BITS: usize = 48;
         const ADDRESS_MASK: usize = (1 << ADDRESS_BITS) - 1;
-        let addr = ptr.as_ptr() as usize;
-        debug_assert_eq!(addr & !ADDRESS_MASK, 0);
-        unsafe {
-            NonNull::new_unchecked((addr | ((gen_val as usize) << ADDRESS_BITS)) as *mut Slot)
-        }
+        let raw = ptr.as_ptr();
+        debug_assert_eq!(raw.addr() & !ADDRESS_MASK, 0);
+        // 用 `map_addr` 保留 provenance：`as usize` 再转回指针会丢掉 provenance
+        // （Miri 下成为 wildcard 指针，Stacked Borrows 会报 UB）。
+        let tagged = raw.map_addr(|addr| addr | ((gen_val as usize) << ADDRESS_BITS));
+        unsafe { NonNull::new_unchecked(tagged) }
     }
 
     /// 指针去标记：分离地址与 generation。
@@ -133,13 +134,10 @@ impl<T: ?Sized> Gc<T> {
     fn untag_pointer(tagged: NonNull<Slot>) -> (NonNull<Slot>, u16) {
         const ADDRESS_BITS: usize = 48;
         const ADDRESS_MASK: usize = (1 << ADDRESS_BITS) - 1;
-        let addr = tagged.as_ptr() as usize;
-        let gen_val = (addr >> ADDRESS_BITS) as u16;
-        let real = addr & ADDRESS_MASK;
-        (
-            unsafe { NonNull::new_unchecked(real as *mut Slot) },
-            gen_val,
-        )
+        let raw = tagged.as_ptr();
+        let gen_val = (raw.addr() >> ADDRESS_BITS) as u16;
+        let real = raw.map_addr(|addr| addr & ADDRESS_MASK);
+        (unsafe { NonNull::new_unchecked(real) }, gen_val)
     }
 
     /// 32 位平台回退：不编码 generation（仅用于测试环境）。
@@ -200,14 +198,18 @@ pub(crate) struct Slot {
 pub(crate) const SLOT_BYTES: usize = std::mem::size_of::<Slot>();
 
 impl Slot {
-    /// 用指定 generation 初始化槽位。generation 必须由分配方从旧槽位递增得到，
-    /// 不能在复用时清零，否则陈旧 `Gc` 会与重新分配的槽位混淆。
-    fn new(obj: Object, generation: u16) -> Self {
-        Self {
-            state: Cell::new(SlotState::Live),
-            generation: Cell::new(generation),
-            cell: RefCell::new(Box::new(obj)),
-        }
+    /// 复用已存在的槽位：只通过共享引用 + 内部可变性写入。
+    ///
+    /// `generation` 必须由分配方从旧槽位的 generation 递增得到，不能在复用时清零，
+    /// 否则陈旧 `Gc` 会与重新分配的槽位混淆。
+    ///
+    /// 不能在 `slots[idx]` 上取 `&mut Slot`：`Gc` 句柄是直接指向槽位的裸指针，
+    /// 一旦对槽位数组（或其元素）做唯一借用，Stacked Borrows 会让已发出的
+    /// 句柄失效，之后即使句柄仍指向存活对象也会被 Miri 判为 UB。
+    fn reuse(&self, obj: Object, generation: u16) {
+        self.state.set(SlotState::Live);
+        self.generation.set(generation);
+        **self.cell.borrow_mut() = obj;
     }
 
     fn is_live(&self) -> bool {
@@ -227,6 +229,7 @@ struct Chunk {
 impl Chunk {
     fn new() -> Self {
         let mut slots: Vec<Slot> = Vec::with_capacity(CHUNK_CAPACITY);
+        // 占位槽位初始为 Free、generation 0；首次分配由 `Slot::reuse` 递增到 1。
         for _ in 0..CHUNK_CAPACITY {
             slots.push(Slot {
                 state: Cell::new(SlotState::Free),
@@ -247,10 +250,12 @@ impl Chunk {
     /// 每次分配（含复用）都递增 generation，使旧句柄在复用后仍然可识别。
     fn allocate(&mut self, obj: Object) -> Option<(NonNull<Slot>, u16)> {
         let idx = self.free_list.pop()?;
-        let generation = self.slots[idx].generation.get().wrapping_add(1);
-        self.slots[idx] = Slot::new(obj, generation);
+        // 只拿共享引用：槽位内的可变状态全部由 `Cell`/`RefCell` 提供。
+        let slot = &self.slots[idx];
+        let generation = slot.generation.get().wrapping_add(1);
+        slot.reuse(obj, generation);
         self.allocated += 1;
-        Some((NonNull::from(&mut self.slots[idx]), generation))
+        Some((NonNull::from(slot), generation))
     }
 
     fn is_full(&self) -> bool {
@@ -279,7 +284,14 @@ pub struct HeapStats {
 
 /// 堆：管理多个 Chunk，提供分配与标记清除。
 pub struct Heap {
-    chunks: Vec<Chunk>,
+    /// 每个 Chunk 单独放在 `Box` 里，保持 Chunk 自身地址稳定。
+    ///
+    /// 不能直接用 `Vec<Chunk>`：`Vec` 扩容会移动已有 `Chunk`（连同其中的
+    /// `slots: Box<[Slot; N]>` 字段），在 Stacked Borrows 下这次移动会把槽位数组的
+    /// tag 以 Unique 重新标记，使已发出的 `Gc` 句柄（包括存活对象）失效。
+    /// 外层 `Box<Chunk>` 移动的只是指针，槽位数组本身不再移动。
+    #[allow(clippy::vec_box)] // 见上：必须固定 Chunk 地址，避免 Vec 扩容移动 slots Box
+    chunks: Vec<Box<Chunk>>,
     worklist: Vec<Gc<Object>>,
     bytes_allocated: usize,
     next_gc_threshold: usize,
@@ -320,7 +332,7 @@ impl Heap {
             collections: 0,
             allocations: 0,
         };
-        heap.chunks.push(Chunk::new());
+        heap.chunks.push(Box::new(Chunk::new()));
         heap
     }
 
@@ -333,7 +345,9 @@ impl Heap {
                 chunk.allocate(obj).expect("chunk has space")
             }
             None => {
-                let mut chunk = Chunk::new();
+                // 先在独立的 `Box<Chunk>` 里分配，再把它挂到 `chunks`；槽位数组随
+                // 外层 Box 固定在堆上，不会因 `Vec` 扩容被移动（见 `Heap::chunks`）。
+                let mut chunk = Box::new(Chunk::new());
                 let allocated = chunk.allocate(obj).expect("new chunk must have space");
                 self.chunks.push(chunk);
                 allocated
@@ -380,7 +394,9 @@ impl Heap {
         // 2. 清除阶段
         let mut live_bytes = 0;
         for chunk in &mut self.chunks {
-            for (idx, slot) in chunk.slots.iter_mut().enumerate() {
+            // 只用共享引用遍历槽位；写槽位走 `Cell`/`RefCell`，避免唯一借用
+            // 让已发出的 `Gc` 句柄在 Stacked Borrows 下失效（见 `Slot::reuse`）。
+            for (idx, slot) in chunk.slots.iter().enumerate() {
                 match slot.state.get() {
                     SlotState::Marked => {
                         slot.state.set(SlotState::Live);
@@ -390,7 +406,7 @@ impl Heap {
                         // 未被标记：释放
                         slot.state.set(SlotState::Free);
                         slot.generation.set(slot.generation.get().wrapping_add(1));
-                        slot.cell = RefCell::new(Box::new(Object::Ordinary(Default::default())));
+                        **slot.cell.borrow_mut() = Object::Ordinary(Default::default());
                         chunk.free_list.push(idx);
                         chunk.allocated -= 1;
                     }
@@ -585,6 +601,51 @@ mod tests {
         assert!(Gc::ptr_eq(&stale, &fresh));
         assert!(fresh.try_slot().is_some());
         assert!(stale.try_slot().is_none());
+    }
+
+    struct TwoRoots {
+        a: Gc<Object>,
+        b: Gc<Object>,
+    }
+    impl Trace for TwoRoots {
+        fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+            self.a.trace(worklist);
+            self.b.trace(worklist);
+        }
+    }
+
+    #[test]
+    fn gc_handles_survive_chunk_growth_and_collect() {
+        let mut heap = Heap::new();
+        let first = heap.alloc(Object::Ordinary(Default::default()));
+        // 强制下一个对象进入新 chunk（清空当前 chunk 的 free list）；同时触发
+        // `chunks` Vec 重新分配，验证已有句柄不会因新增 chunk 而失效。
+        heap.chunks[0].free_list.clear();
+        let second = heap.alloc(Object::Ordinary(Default::default()));
+        assert_eq!(heap.chunks.len(), 2);
+        // 再在第一个 chunk 分配一个对象，使两个 chunk 都有句柄。
+        heap.chunks[0].free_list.push(1);
+        let third = heap.alloc(Object::Ordinary(Default::default()));
+        assert!(first.try_slot().is_some());
+        assert!(second.try_slot().is_some());
+        assert!(third.try_slot().is_some());
+
+        // 只保留 first（chunk 0）与 second（chunk 1）为根；third 是垃圾。
+        heap.collect(&mut TwoRoots {
+            a: first,
+            b: second,
+        });
+        assert!(first.try_slot().is_some());
+        assert!(second.try_slot().is_some());
+        assert!(third.try_slot().is_none());
+
+        // 复用 third 的槽位；旧句柄保持失效，存活句柄仍然有效。
+        let stale = third;
+        let fresh = heap.alloc(Object::Ordinary(Default::default()));
+        assert!(fresh.try_slot().is_some());
+        assert!(stale.try_slot().is_none());
+        assert!(first.try_slot().is_some());
+        assert!(second.try_slot().is_some());
     }
 
     #[test]
