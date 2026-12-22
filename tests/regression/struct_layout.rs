@@ -65,6 +65,39 @@ fn static_struct_fields_lower_to_slot_access() {
 }
 
 #[test]
+fn typed_function_parameters_use_field_slots() {
+    let script = r#"
+    struct P { x: int, y: int }
+    fn bump(p: P) -> int {
+        p.x = p.x + 1;
+        return p.x * 10 + p.y;
+    }
+    let p = P { x: 1, y: 2 };
+    return bump(p);
+    "#;
+    let module = compile(script, &Environment::new()).expect("compiles");
+    assert!(
+        module
+            .instructions
+            .iter()
+            .any(|inst| inst.opcode == Opcode::FieldGet),
+        "typed function parameter field reads should use FieldGet"
+    );
+    assert!(
+        module
+            .instructions
+            .iter()
+            .any(|inst| inst.opcode == Opcode::FieldSet),
+        "typed function parameter field writes should use FieldSet"
+    );
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("runs")
+        .unwrap();
+    // p.x becomes 2 → 2 * 10 + 2 = 22。
+    assert_eq!(value, 22i64);
+}
+
+#[test]
 fn closed_struct_rejects_dynamic_field_add_and_unknown_read() {
     let ok = r#"
     struct P { a: int, z: int }

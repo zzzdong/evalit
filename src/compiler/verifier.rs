@@ -1050,6 +1050,32 @@ mod tests {
     }
 
     #[test]
+    fn a_load_env_with_out_of_range_slot_is_rejected() {
+        let module = module(vec![
+            Bytecode::double(Opcode::LoadEnv, reg(Register::R0), Operand::Immd(0)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidEnvSlot {
+                slot: 0,
+                len: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_load_env_with_in_bounds_slot_is_accepted() {
+        let mut module = module(vec![
+            Bytecode::double(Opcode::LoadEnv, reg(Register::R0), Operand::Immd(0)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        module.env_names.push(Arc::from("value"));
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    #[test]
     fn unknown_function_ids_are_rejected() {
         let module = module(vec![
             Bytecode::single(Opcode::Call, Operand::Immd(7)),

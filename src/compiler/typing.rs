@@ -1028,7 +1028,8 @@ impl<'a> TypeChecker<'a> {
 
         let mut unified = Type::Any;
         for arm_type in arm_types {
-            if arm_type == Type::Any {
+            // Any 与 null 分支不参与统一：全 null 时仍返回 Any，其余分支保留具体类型。
+            if matches!(arm_type, Type::Any | Type::Null) {
                 continue;
             }
             if unified == Type::Any {
