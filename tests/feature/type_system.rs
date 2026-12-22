@@ -436,3 +436,120 @@ fn test_any_type_behavior() {
     // 这个测试取决于Any类型参与运算的具体规则
     assert!(ret.is_err());
 }
+
+/// Any 路径在运行期不再做 int/float、string/int 等隐式转换：
+/// 静态通过（Any 参与运算保持 Any），运行期必须报类型错误。
+#[test]
+fn any_values_do_not_implicitly_coerce_at_runtime() {
+    let rejected = [
+        (
+            "let a: any = 10; let b: any = 2.5; return a + b;",
+            "int + float",
+        ),
+        (
+            "let a: any = 2.5; let b: any = 10; return a - b;",
+            "float - int",
+        ),
+        (
+            "let a: any = 10; let b: any = 2.5; return a * b;",
+            "int * float",
+        ),
+        (
+            "let a: any = 10; let b: any = 2.5; return a / b;",
+            "int / float",
+        ),
+        (
+            "let a: any = 10; let b: any = 2.5; return a % b;",
+            "int % float",
+        ),
+        (
+            "let a: any = 10; let b: any = 2.5; return a < b;",
+            "int < float",
+        ),
+        (
+            "let a: any = \"x\"; let b: any = 1; return a + b;",
+            "string + int",
+        ),
+        (
+            "let a: any = 1; let b: any = \"x\"; return a + b;",
+            "int + string",
+        ),
+    ];
+    for (script, description) in rejected {
+        let result = Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_err(),
+            "{description} must be rejected at runtime, got {result:?}"
+        );
+    }
+
+    // 同类型动态值仍按严格规则正常运算；跨类型相等返回 false（与静态禁止隐式转换一致）。
+    let script = r#"
+    let i1: any = 10;
+    let i2: any = 2;
+    let f1: any = 2.5;
+    let s1: any = "a";
+    let s2: any = "b";
+    return i1 + i2 == 12 && s1 + s2 == "ab" && f1 + 0.5 == 3.0 && i1 == 10 && i1 != f1;
+    "#;
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("same-type Any operations should work")
+        .unwrap();
+    assert_eq!(value, true);
+}
+
+/// 具体结构体字段不再接受任意 `Any` 值；`null` 是独立类型，只能用于 `any` 字段
+/// 或结构体/枚举引用字段（含可空 let/返回）。
+#[test]
+fn concrete_struct_fields_reject_any_and_allow_null_only_for_references() {
+    let rejected = [
+        (
+            r#"
+            struct Inner { x: int }
+            struct Outer { inner: Inner }
+            let a: any = Inner { x: 1 };
+            return Outer { inner: a };
+            "#,
+            "any value into concrete struct field",
+        ),
+        (
+            r#"
+            struct S { n: int }
+            let a: any = 1;
+            return S { n: a };
+            "#,
+            "any value into concrete int field",
+        ),
+        (
+            r#"
+            struct Inner { x: int }
+            struct Outer { inner: Inner }
+            let a: any = Inner { x: 1 };
+            let o = Outer { inner: null };
+            o.inner = a;
+            return o;
+            "#,
+            "any value assigned to concrete struct field",
+        ),
+    ];
+    for (script, description) in rejected {
+        let result = Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_err(),
+            "{description} must be rejected at compile time, got {result:?}"
+        );
+    }
+
+    let script = r#"
+    struct Inner { x: int }
+    struct Outer { inner: Inner, maybe: any }
+    fn make() -> Inner { return null; }
+    let p: Inner = null;
+    let o = Outer { inner: make(), maybe: null };
+    return p == null && o.inner == null && o.maybe == null && make() == null;
+    "#;
+    let value = Interpreter::eval(script, Environment::new())
+        .expect("nullable references should work")
+        .unwrap();
+    assert_eq!(value, true);
+}

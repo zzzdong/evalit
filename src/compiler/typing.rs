@@ -84,6 +84,9 @@ pub enum Type {
     Enum(TypeId),
     Struct(TypeId),
     Function(Box<FunctionDef>),
+    /// `null` 字面量；可赋给 `any` 或作为结构体/枚举引用字段的空值，
+    /// 不能赋给 `int`/`string` 等具体类型，也不参与数值/字符串运算。
+    Null,
     Any,
     #[default]
     Unknown,
@@ -503,7 +506,7 @@ impl<'a> TypeChecker<'a> {
     fn check_if_statement(&mut self, if_stmt: &IfStatement) -> Result<(), TypeError> {
         let condition_type = self.check_expression(&if_stmt.condition)?;
 
-        if condition_type != Type::Boolean && condition_type != Type::Any {
+        if !matches!(condition_type, Type::Boolean | Type::Any | Type::Null) {
             return Err(ErrKind::TypeMismatch {
                 expected: Type::Boolean,
                 actual: condition_type,
@@ -522,7 +525,7 @@ impl<'a> TypeChecker<'a> {
     fn check_while_statement(&mut self, while_stmt: &WhileStatement) -> Result<(), TypeError> {
         let condition_type = self.check_expression(&while_stmt.condition)?;
 
-        if condition_type != Type::Boolean && condition_type != Type::Any {
+        if !matches!(condition_type, Type::Boolean | Type::Any | Type::Null) {
             return Err(ErrKind::TypeMismatch {
                 expected: Type::Boolean,
                 actual: condition_type,
@@ -538,7 +541,7 @@ impl<'a> TypeChecker<'a> {
         self.check_block_statement(&repeat_stmt.body)?;
         let condition_type = self.check_expression(&repeat_stmt.condition)?;
 
-        if condition_type != Type::Boolean && condition_type != Type::Any {
+        if !matches!(condition_type, Type::Boolean | Type::Any | Type::Null) {
             return Err(ErrKind::TypeMismatch {
                 expected: Type::Boolean,
                 actual: condition_type,
@@ -593,7 +596,7 @@ impl<'a> TypeChecker<'a> {
             let return_ty = self.check_expression(expr)?;
 
             if let Some(expected_ty) = &self.current_function_return_type
-                && return_ty != *expected_ty
+                && !Self::field_type_compatible(expected_ty, &return_ty)
             {
                 return Err(ErrKind::TypeMismatch {
                     expected: expected_ty.clone(),
@@ -658,16 +661,17 @@ impl<'a> TypeChecker<'a> {
 
         let ty = match (decl_ty, value_ty) {
             (Some(decl_ty), Some(value_ty)) => {
-                if decl_ty != Type::Any && decl_ty != value_ty {
+                if !Self::field_type_compatible(&decl_ty, &value_ty) {
                     return Err(ErrKind::TypeMismatch {
                         expected: decl_ty,
                         actual: value_ty,
                     }
                     .with_span(let_stmt.value.as_ref().unwrap().span));
-                } else {
-                    decl_ty
                 }
+                decl_ty
             }
+            // 未标注 `let x = null;` 保持历史语义：推断为动态 Any（之后可重新赋值）。
+            (None, Some(Type::Null)) => Type::Any,
             (Some(decl_ty), None) => decl_ty,
             (None, Some(value_ty)) => value_ty,
             (None, None) => Type::Any,
@@ -805,7 +809,9 @@ impl<'a> TypeChecker<'a> {
         Ok(target_type)
     }
 
-    /// 赋值兼容性：同类型或任一侧为 `Any`；结构体/枚举字段允许 `Any`（null 初始化等）。
+    /// 赋值兼容性：同类型、目标为 `Any`、`null` 赋给结构体/枚举引用，或源为 `Any`
+    /// （动态容器元素/宿主值赋给具体类型变量是保留的 Any 逃生口；运行时操作会严格校验
+    /// 值类型，不再做 int/float/string 隐式转换）。
     fn assignable(target: &Type, source: &Type) -> bool {
         *target == *source
             || *target == Type::Any
@@ -956,7 +962,7 @@ impl<'a> TypeChecker<'a> {
             let result = (|| -> Result<Type, TypeError> {
                 if let Some(guard) = &arm.guard {
                     let guard_type = self.check_expression(guard)?;
-                    if guard_type != Type::Boolean && guard_type != Type::Any {
+                    if !matches!(guard_type, Type::Boolean | Type::Any | Type::Null) {
                         return Err(ErrKind::TypeMismatch {
                             expected: Type::Boolean,
                             actual: guard_type,
@@ -1258,7 +1264,7 @@ impl<'a> TypeChecker<'a> {
     /// 未标注类型的参数/宿主值在类型检查里是 `Any`；若模式全部指向同一个
     /// 枚举/结构体，就用该 ADT 类型做穷尽性分析，避免动态语言写法被迫写 `_`。
     fn infer_scrutinee_type(&self, scrutinee_type: &Type, rows: &[Vec<Pattern>]) -> Type {
-        if *scrutinee_type != Type::Any {
+        if !matches!(scrutinee_type, Type::Any | Type::Null) {
             return scrutinee_type.clone();
         }
         let mut inferred: Option<Type> = None;
@@ -1469,21 +1475,23 @@ impl<'a> TypeChecker<'a> {
         extracted
     }
 
+    /// 具体类型只接受精确相同的类型；`any` 接受任意值。
     fn strict_type_compatible(expected: &Type, actual: &Type) -> bool {
         *expected == Type::Any || expected == actual
     }
 
+    /// 字段/参数/返回值的兼容性：`any` 或同类型；结构体/枚举引用允许 `null`
+    /// 字面量。不再允许任意 `Any` 值隐式进入具体引用字段/参数。
     fn field_type_compatible(expected: &Type, actual: &Type) -> bool {
         if Self::strict_type_compatible(expected, actual) {
             return true;
         }
-        // 既有结构体语义允许用 `null` 初始化嵌套引用字段。
-        matches!(expected, Type::Struct(_) | Type::Enum(_)) && *actual == Type::Any
+        matches!(expected, Type::Struct(_) | Type::Enum(_)) && *actual == Type::Null
     }
 
     fn check_literal(&self, lit: &LiteralExpression) -> Result<Type, TypeError> {
         match lit {
-            LiteralExpression::Null => Ok(Type::Any),
+            LiteralExpression::Null => Ok(Type::Null),
             LiteralExpression::Boolean(_) => Ok(Type::Boolean),
             LiteralExpression::Integer(_) => Ok(Type::Integer),
             LiteralExpression::Float(_) => Ok(Type::Float),
@@ -1518,9 +1526,37 @@ impl<'a> TypeChecker<'a> {
         rhs_type: Type,
         _span: Span,
     ) -> Result<Type, TypeError> {
-        // Handle Type::Any as compatible with any type
+        // Handle Type::Any as compatible with any type：动态表达式整体保持 Any，
+        // 具体变量赋值由 assignable 把关，运行期再做严格类型检查。
         if lhs_type == Type::Any || rhs_type == Type::Any {
             return Ok(Type::Any);
+        }
+
+        // `null` 是独立类型：支持空值比较与动态逻辑（`null && false`），
+        // 但不参与算术/字符串拼接。
+        if matches!(
+            op,
+            BinOp::Equal
+                | BinOp::NotEqual
+                | BinOp::Less
+                | BinOp::LessEqual
+                | BinOp::Greater
+                | BinOp::GreaterEqual
+        ) && (lhs_type == Type::Null || rhs_type == Type::Null)
+        {
+            return Ok(Type::Boolean);
+        }
+        if matches!(op, BinOp::LogicAnd | BinOp::LogicOr)
+            && (lhs_type == Type::Null || rhs_type == Type::Null)
+        {
+            let other = if lhs_type == Type::Null {
+                &rhs_type
+            } else {
+                &lhs_type
+            };
+            if matches!(other, Type::Boolean | Type::Null) {
+                return Ok(Type::Boolean);
+            }
         }
 
         match op {
@@ -1598,7 +1634,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             PrefixOp::Not => {
-                if rhs_type == Type::Boolean {
+                if matches!(rhs_type, Type::Boolean | Type::Null) {
                     Ok(Type::Boolean)
                 } else {
                     Err(ErrKind::Message(format!(
@@ -1649,7 +1685,7 @@ impl<'a> TypeChecker<'a> {
             }
             for (index, expected_type) in field_types.iter().enumerate() {
                 let arg_type = self.check_expression(&call.args[index])?;
-                if !Self::strict_type_compatible(expected_type, &arg_type) {
+                if !Self::field_type_compatible(expected_type, &arg_type) {
                     return Err(ErrKind::Message(format!(
                         "argument {} of `{}` has type {:?}, but expected {:?}",
                         index + 1,
@@ -1685,17 +1721,16 @@ impl<'a> TypeChecker<'a> {
                 // Check each argument type
                 for (i, (_param_name, param_type)) in func_def.params.iter().enumerate() {
                     let arg_type = self.check_expression(&call.args[i])?;
-                    if let Some(expected_type) = param_type {
-                        // Handle Type::Any as compatible with any type
-                        if *expected_type != Type::Any && arg_type != *expected_type {
-                            return Err(ErrKind::Message(format!(
-                                "Argument {} has type {:?}, but expected {:?}",
-                                i + 1,
-                                arg_type,
-                                expected_type
-                            ))
-                            .into());
-                        }
+                    if let Some(expected_type) = param_type
+                        && !Self::field_type_compatible(expected_type, &arg_type)
+                    {
+                        return Err(ErrKind::Message(format!(
+                            "Argument {} has type {:?}, but expected {:?}",
+                            i + 1,
+                            arg_type,
+                            expected_type
+                        ))
+                        .into());
                     }
                 }
 

@@ -2678,11 +2678,7 @@ impl VM {
                 .map(Value::Int)
                 .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
             (Value::String(a), Value::String(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
-            (Value::String(a), Value::Int(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
-            (Value::String(a), Value::Float(b)) => Ok(Value::String(Arc::from(format!("{a}{b}")))),
             (Value::Object(obj), _) => obj.borrow().add(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Add,
@@ -2698,8 +2694,6 @@ impl VM {
                 .map(Value::Int)
                 .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 - b)),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - *b as f64)),
             (Value::Object(obj), _) => obj.borrow().sub(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Subtract,
@@ -2715,8 +2709,6 @@ impl VM {
                 .map(Value::Int)
                 .ok_or(RuntimeError::Overflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 * b)),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * *b as f64)),
             (Value::Object(obj), _) => obj.borrow().mul(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Multiply,
@@ -2732,8 +2724,6 @@ impl VM {
                 None => Err(RuntimeError::Overflow),
             },
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 / b)),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a / *b as f64)),
             (Value::Object(obj), _) => obj.borrow().div(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Divide,
@@ -2749,8 +2739,6 @@ impl VM {
                 None => Err(RuntimeError::Overflow),
             },
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a % b)),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 % b)),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a % *b as f64)),
             (Value::Object(obj), _) => obj.borrow().rem(&rhs),
             _ => Err(RuntimeError::invalid_operation(
                 crate::bytecode::OperateKind::Remainder,
@@ -2783,21 +2771,6 @@ impl VM {
                     crate::bytecode::OperateKind::Compare,
                     "cannot compare NaN".to_string(),
                 ))
-            }
-            (Value::Int(a), Value::Float(b)) => {
-                (*a as f64)
-                    .partial_cmp(b)
-                    .ok_or(RuntimeError::invalid_operation(
-                        crate::bytecode::OperateKind::Compare,
-                        "cannot compare NaN".to_string(),
-                    ))
-            }
-            (Value::Float(a), Value::Int(b)) => {
-                a.partial_cmp(&(*b as f64))
-                    .ok_or(RuntimeError::invalid_operation(
-                        crate::bytecode::OperateKind::Compare,
-                        "cannot compare NaN".to_string(),
-                    ))
             }
             (Value::String(a), Value::String(b)) => Ok(a.as_ref().cmp(b.as_ref())),
             // Char 按 Unicode 标量值排序；与相等比较（==/!=）策略一致。
