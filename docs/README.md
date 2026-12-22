@@ -10,7 +10,7 @@
 | `ASYNC-DESIGN.md` | Async 现行契约：HostAwaitable / Resolver / `poll_run`（P0-B 已实施；P1-D/E 待办） | 评估 / 改造 async 时 |
 | `REFACTOR-PLAN.md` | P0/P1 改造计划与实施顺序（历史计划：P0/P1 已完成；AOT 已按后续裁决放弃） | 查历史工作包 / 确认已完成范围时 |
 | `TODO.md` | 当前状态与开放项 | 找下一步工作 / 确认哪些已裁决不做 |
-| `test-baseline.jsonl` | 逐 test ID 的基线快照（2026-12-21 性能优化后，553 条全部通过） | CI 基线比较 |
+| `test-baseline.jsonl` | 逐 test ID 的基线快照（2026-12-22 环境槽位/Any/struct 布局后，569 条全部通过） | CI 基线比较 |
 
 ## 归档文档
 

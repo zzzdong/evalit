@@ -62,8 +62,8 @@
 | `control_flow.rs` | if / else / while / for / loop / break / continue / return |
 | `functions.rs` | 定义、参数、返回值、作用域、递归、高阶函数、栈溢出边界 |
 | `operators.rs` | 算术 / 一元 / 比较 / 逻辑 / 赋值 / 区间 / 切片 |
-| `structs.rs` | 声明、字段访问、嵌套结构体、结构体数组 |
-| `type_system.rs` | 类型标注、类型检查、any/null 行为、严格性规则 |
+| `structs.rs` | 声明、字段访问、嵌套结构体、结构体数组（脚本 struct 为封闭字段 + 固定布局槽） |
+| `type_system.rs` | 类型标注、类型检查、any/null 行为、严格性规则（含 Any 运行期不做隐式数值/字符串转换、具体字段拒绝 Any、null 可空引用） |
 | `consistency.rs` | P1-G 一致性：复合赋值单次求值/写回、数组切片、类型检查盲区、整数溢出/浮点/Char 比较 |
 | `match_and_enums.rs` | match 模式、枚举变体、嵌套构造器 |
 | `native.rs` | 标准库全局函数与内建方法（`json_parse` / `json_stringify` 等） |
@@ -119,6 +119,7 @@
 | `abi.rs` | 调用约定：返回值走通用寄存器 `R0`，无专用 `Rv` |
 | `regalloc.rs` | 寄存器分配器的活跃区间、溢出与 phi 交接 |
 | `stack.rs` | 单栈 + 显式帧的栈槽布局；被调函数不得碰坏调用方局部槽 |
+| `struct_layout.rs` | 脚本 struct 固定布局 / `FieldGet/FieldSet` 槽位 / 封闭字段 / layout 运行期守卫 / 宿主同名 struct 布局匹配 |
 | `send.rs` | `VM` / 脚本 future 的 `Send` 约束（tokio 场景） |
 | `bytecode_golden.rs` | 字节码快照（`tests/golden/bytecode/`，8 份） |
 
@@ -202,8 +203,9 @@ EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden
 确定性回归（`robustness.rs` + GC stress + `call_frames` + `stack_usage`）已在 CI 中强制；下面是更重的
 可选检查与配置说明：
 
-- **MSRV**：`rust-version = "1.88"`（edition 2024 基线 1.85 + let-chains 1.88）。CI 的 `msrv` 作业用
-  1.88 跑 `cargo build`、`cargo test --lib`、`cargo test --test smoke`。
+- **工具链**：edition 2024；代码使用 let-chains（≥1.88 工具链）。`Cargo.toml` 不再固定
+  `rust-version`；CI 的 `msrv` 作业当前用 stable 跑 `cargo build`、`cargo test --lib`、
+  `cargo test --test smoke`。
 - **Miri**（UB/指针/借用，需 nightly + `rustup component add miri`）：
   `cargo +nightly miri test --lib`。CI 的 `nightly-advisory` 作业以 `continue-on-error` 运行，作
   advisory 而非合并门槛。

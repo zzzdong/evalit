@@ -48,8 +48,9 @@
 
 ### 入口与编译产物
 
-`evalit` 是自有脚本语法的可嵌入脚本引擎（toy 解释器；edition 2024，MSRV 1.88——edition 2024 基线 1.85 +
-代码库使用的 let-chains 1.88；`Cargo.toml` 的 `rust-version` 固定，CI `msrv` 作业验证；默认开启
+`evalit` 是自有脚本语法的可嵌入脚本引擎（toy 解释器；edition 2024；代码使用 let-chains，
+需要支持该语法的工具链；不再在 `Cargo.toml` 固定 `rust-version`，CI 的 `msrv` 作业当前用
+stable 工具链验证 `cargo build`/`cargo test --lib`/`cargo test --test smoke`；默认开启
 `serde` feature，可用 `--no-default-features` 关闭）。`src/lib.rs` 是唯一对外出口：
 `Compiler`/`compile`、`Interpreter`/`eval::<T>`、`eval_async`、`Script`、`Module`、
 `VM`/`Session`/`Environment`/`Value`/`OwnedValue`/`Object`/`Null`/`HostObject`、
@@ -87,7 +88,7 @@ Instruction/CFG。`src/compiler/mir/` 组成：`inst.rs`（`MirOperand` 支持 S
 bytecode 仍是唯一编译主线。
 
 `Module.instructions` 里主程序代码在前，各函数代码按 `MirFunctionId` 顺序追加；`symtab`
-记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数、`live_slots` 记录 pc→活跃局部槽（GC 扫描用）（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。
+记录每个函数的起始 pc，`param_counts` 与 `symtab` 对齐记录声明参数个数、`function_names` 记录具名脚本函数、`live_slots` 记录 pc→活跃局部槽（GC 扫描用）（闭包/匿名函数不登记）（MIR 函数 id `i+1` 映射回 bytecode `FunctionId(i)`），`Jump`/`BrIf` 用相对 pc，`debug_instructions` 存 MIR 文本调试信息并用 `func_offset` 重定位后再追加。`Module.env_names` 是 `LoadEnv` 槽位表（下标即操作数，按 lowering 首次引用顺序确定），`Module.struct_layouts` 是脚本 `struct` 的固定字段布局表（下标即 layout id，字段按名称升序）；二者都是确定性元数据，由 `MirModule` 同名表在 codegen 时按序复制。
 这个「先主后函数」布局是 `compile_inner` 与 `Module::Display` 共同约定的，也是字节码 golden
 快照的比对基础：`tests/regression/bytecode_golden.rs` 只 dump constants / symtab /
 instructions，调试文本不进快照。
@@ -172,6 +173,48 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 异常处理（`try/catch/finally`）仍暂缓；若将来引入，handler 入口复用「清空 reg_set + 从栈槽
 Restore」。
 
+### 环境槽位与脚本 struct 固定布局
+
+**环境槽位（`LoadEnv`）**：
+- 语义分析/lowering 知道所有外部名字；`MirBuilder::load_external_variable` 在
+  `MirModule.env_names` 中按首次引用顺序分配槽位，`MirInstKind::LoadEnv { dst, slot }` 不再携带字符串常量
+  （`MirConstant` 池也不再放环境变量名）。codegen 发 `load_env dst, slot`；`Module.env_names` 保存
+  `Arc<str>` 名字表，同时用于宿主错误信息/`Session` 同步。
+- VM 启动（`ensure_prepared`）时执行 `prepare_env_slots`：按 `Module.env_names` 从 `Environment` 预物化
+  `env_slots: Vec<Option<Value>>`——普通值克隆；**函数型全局只分配一次 `Object::NativeFunction` 并缓存**
+  （旧实现每次 `LoadEnv` 都做 `BTreeMap<String, EnvVariable>` 字符串查找并 `heap.alloc` 一个新对象）。
+  同一个原生函数多次 `LoadEnv` 返回同一 Gc（身份稳定），`env_slots` 是 GC 根并计入 `heap_live_bytes`。
+- `LoadEnv` 只读槽并写目标寄存器；缺失槽（编译期环境有、运行期环境没有）在读取时报
+  `RuntimeError::internal("undefined variable")`。`Session::set_global` / `VM::set_global_owned` 先更新
+  `env_slots`（GC 根）再同步 `env` 快照；`Session::get_global` 仍读 `env` 快照（函数型全局按原语义报错）。
+  手写/稀疏 `Module` 的 `env_names` 为空即没有可用槽，`verifier` 检查 `LoadEnv` 槽位范围。
+
+**脚本 `struct`：封闭字段 + 固定布局 + 字段槽**：
+- 用户裁决：脚本 `struct` 是**封闭字段模型**（不能动态增删字段）。`TypeContext::StructDef.fields` 按字段名
+  排序；`MirModule::struct_layouts` / `Module.struct_layouts` 为每个脚本 struct 记录
+  `StructLayout { id, name, fields: Vec<Arc<str>> }`（字段顺序即排序后的槽位顺序）。
+- `StructObject` 有两种形态：脚本封闭 struct 持有 `Arc<StructLayout>` + `Box<[Value]>` 槽位
+  （`with_layout`，构造时按布局填 `null`）；宿主/serde 构造的 `Struct` 没有布局（`with_type`，用
+  `BTreeMap<String, Value>` 名字 map，保持动态字段；`VM::new_struct` 若 `type_name` 命中脚本布局且字段都在
+  布局内，会按布局建槽，否则退回开放 struct）。`entries()` 对封闭 struct 按布局顺序、开放 struct 按名字排序。
+- 字节码：`MakeStruct dst, layout_id` 分配槽；`MakeStructField obj, packed(layout,slot), value` 写槽；
+  **`FieldGet dst, obj, packed(layout,slot)` / `FieldSet obj, value, packed(layout,slot)`** 是脚本 struct 的
+  字段槽快速路径。packed 立即数高 16 位 layout id、低 16 位 slot（`encode_field_access` /
+  `decode_field_access`；layout/字段数上限 65536，MIR/字节码验证器检查范围）。
+- 静态解析：`TypeChecker::check_property_get/set` 在接收者静态类型为 `Type::Struct(id)` 时记录
+  `property_resolutions: (receiver.span, property) -> { struct_name, slot }`；`compile_inner` 把该表传给
+  `ASTLower`（嵌套函数/闭包共用），lowering 把 `PropertyGet/PropertySet` 降为 `FieldGet/FieldSet`。
+  否则（`Any` 接收者、`a[0].x`、动态表/宿主对象）仍走原 `PropGet/PropSet` 字符串路径。struct pattern
+  (`P { field }`) 的字段提取也按布局槽走 `FieldGet`；`TypeTag` 类型标签仍是字符串。
+- 运行期守卫：`FieldGet/FieldSet` 检查对象是 `Struct` 且 `layout.id` 匹配，再检查槽范围；类型系统在
+  `Any` 边界并不 perfect（`p = anyValue` 仍允许），所以**不能省略 layout 守卫**——实际值不是 P 时返回
+  `InvalidOperation`，而不是按相同 slot 误读别的 struct。`MakeStructField` 同样守卫 layout/slot。
+- 封闭性：静态未知字段在类型检查期报错；动态 `Any` 接收者写未知字段时 `StructObject::set_field` 返回
+  `MissingPropertySetter`，读未知字段时 `Object::property_get` 返回 `MissingProperty`（不再是 `null`）；
+  已声明字段始终存在（未提供初值填 `null`）。开放动态 struct（宿主/serde）仍允许任意 map 字段。
+  `PropGet/PropSet` 对动态对象（`Ordinary/Map/Table/Host`）仍按名字/字符串查表；把全部动态 property 改成
+  `NameId` 是后续可选优化，不是当前契约。
+
 ### 运行时：单栈 + 显式帧
 
 `src/runtime/vm.rs::State` 只有一个数据栈：`data_stack: Box<[Value]>`（值、局部槽、溢出实参、
@@ -189,6 +232,9 @@ Restore」。
 无 Push/Pop 备份（调用前由 `spill_live_after_and_clear` 把活跃值落回固定栈槽），最后
 `Mov result, R0`。
 
+VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv` 不再在热路径查
+`Environment` 的 `BTreeMap`；`ensure_prepared` 的物化/缓存细节见上一节「环境槽位与脚本 struct 固定布局」。
+
 `VM::run` 循环开头包含 **GC 安全点** 与 **三档护栏** 检查（step/timeout/memory，间隔
 `GUARD_CHECK_INTERVAL=1024`）。主循环把 `guard_steps`/`next_guard_check` 放在局部变量里
 （每条指令只做寄存器自增/比较），在检查点、可能进入宿主/native 代码的 `CallNative`/
@@ -203,7 +249,7 @@ Restore」。
 - 分配显式接收 `&mut Heap`（`vm.heap.alloc()` 或 `vm.new_xxx()`）
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
 - `Trace` 精确根协议：`VMRoots` 枚举 `data_stack[0..rsp]` / `registers` / 全局对象 /
-  函数缓存 / env 物化值 / `Root` 守卫 / `continuations` 续体值；VM 只有单一 `State` + 一个
+  函数缓存 / env 物化值与 `env_slots` 预物化值 / `Root` 守卫 / `continuations` 续体值；VM 只有单一 `State` + 一个
   续体栈（`Continuation::Pcall`/`Array`），没有任务表（`HostAwaitable` 不是 GC 对象，不参与 Trace）
 - 迭代器快照（`for x in arr { arr.clear(); ... }`）由 `Enumerator` 自身 Trace；数组高阶
   回调的快照元素、谓词、累加器与中间结果保存在 `VM.continuations` 续体里，由 `VMRoots`/
@@ -233,6 +279,11 @@ Restore」。
   Push/Pop 备份（见寄存器分配章节）。
 - **护栏**：主循环局部计数（见运行时章节）；`tick_guard` 快路径 `#[inline]`，慢路径
   `#[cold]`/`#[inline(never)]`。
+- **环境/结构体寻址**：环境变量走编译期槽位 + 启动预物化/缓存原生函数；脚本 struct 走封闭固定布局 +
+  `FieldGet/FieldSet` 槽位（见「环境槽位与脚本 struct 固定布局」）。临时微基准（2M 次 while，交替进程
+  中位数，WSL 噪声大）：`p.x = p.x + 1; sum += p.x` 循环约 **+13%**、8 字段结构体约 **+21%**、嵌套结构体
+  约 **+18%**（相对 78bf5ce）；全局 `abs(i)`/`len(a)` 循环约 **+11–12%**；局部变量、内建方法 `a.len()`、
+  动态表 `t.x` 基本不变（±2%）。当前正式 benchmark 尚无 property/global-heavy 负载，后续可补。
 - **基准**：`cargo bench --bench vm_benchmark` 分组 compile/startup/steady/gc/host；手工对比
   Lua 的临时 harness 不入库（WSL 环境噪声大，跨实现比较应交替运行取中位数）。不追求
   LuaJIT/Cranelift 级性能；CPU 密集脚本的进一步优化方向是减少字节码/值搬运与表/GC 成本，
@@ -254,9 +305,11 @@ Restore」。
 **MIR / 字节码验证器**：`mir::verify_mir` 在 MIR 层检查支配性、终结符使用、phi / 调用参数、
 函数 / 常量引用、Effects（含**下界**：分配必须 `may_gc`、调用必须 `may_throw+may_gc`、`Await`
 必须完整 `SUSPEND` 等，见 `required_effects`）、flags、`LoadArg` 只能在入口块且 index 合法、
-入口块无前驱/无块参数、边实参满足顺序写槽安全（`j >= i` 防并行复制覆盖）；`src/compiler/verifier.rs`
+入口块无前驱/无块参数、边实参满足顺序写槽安全（`j >= i` 防并行复制覆盖）、`LoadEnv` 槽位与
+`MakeStruct/MakeStructField/FieldGet/FieldSet` 的 layout/slot 范围；`src/compiler/verifier.rs`
 的 `verify(&Module)` 从**主程序与所有函数入口**做数据流遍历：栈高一致、寄存器活跃按入边取交、
-跳转不跨函数、函数体内部坏指令同样被拦截、`Call*` 视为破坏全部通用寄存器（只重新定义 R0）。
+跳转不跨函数、函数体内部坏指令同样被拦截、`Call*` 视为破坏全部通用寄存器（只重新定义 R0）、
+`LoadEnv` 槽位与字段访问 packed 立即数的 layout/slot 范围。
 两者都在 `compile_inner` 里接上了，CLI 是 `examples/verify.rs`；公共入口 `Module::verify()`、
 `Script::from_module`、`VM::try_new` 都会先验证。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、
 边实参缺失时明确报错。**改动 codegen / SSA 时要保证验证器不报新的错**。
@@ -409,6 +462,17 @@ Cranelift 占位或为 AOT 预留的抽象；除非用户改口，不要重新�
   维持运行期 `MissingMethod`）；`check_for_statement` 给循环变量建独立作用域；复合赋值复用
   `check_binary_types` 推导结果类型并检查可写回。`for` 循环变量在 semantic/lowering/typechecker
   三层都不泄漏。
+- **Any / null 收紧（2026-12-22 裁决）**：`Type::Null` 是独立类型；`let x = null` 保持推断动态 `Any`
+  （`let x: any = null` 合法；`let x: int = null` 拒绝），`null` 可赋给 `any` 字段或结构体/枚举引用字段
+  （可空 let/返回/字段/实参），不参与算术/字符串拼接；`null == null`、`null` 与任意类型 `==/!=` 返回
+  Boolean（运行期非 null 比较为 false），`null && x`/`null || x` 保留动态逻辑语义。具体类型的
+  `let`/函数实参/返回值/struct 字段只接受精确同类型（`any` 接收任意值；struct/枚举引用额外接受
+  `null`），**任何 `Any` 值不再隐式进入具体引用字段/参数**；`-> any` 接受任意类型返回值。
+  赋值 `x: T; x = anyValue`（含 `total += arr[i]`）保留为动态容器/宿主值写入具体类型变量的 `Any`
+  逃生口；`assignable` 允许目标为 `Any` 或源为 `Any`。但**运行期严格化**：`add/sub/mul/div/rem/compare`
+  不再做 `Int↔Float` 或 `String+Int/Float` 隐式转换（静态已拒绝的混合运算通过 `Any` 走运行期也报
+  `InvalidOperation`；跨类型 `==` 返回 false）；`Any` 混合运算表达式结果仍为 `Any`，不能逃出静态边界。
+  测试见 `tests/feature/type_system.rs` 的 Any/null 用例。
 - 闭包捕获语义明确为**按值捕获**（创建时快照，堆对象/容器共享 Gc 身份）；见 README 语义约定。
 
 **编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
@@ -428,7 +492,7 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
 | 特性 | `feature` | `tests/feature/` | 单语言特性语义：基础类型 / 控制流 / 函数 / 运算符 / 结构体 / 类型系统 / match / 内建方法 / 异步 / 嵌入 / 一致性（`consistency`） |
 | 系统 | `system` | `tests/system/` | 全链路：`pipeline` / `embedding` / `error_boundary` / `stdlib` / `host_interop` / `serde_interop` / `gateway_flow` / `gc_roots` / `gc_observability` / `host_driven` / `call_frames` / `sandbox` / `owned_value` / `stack_usage` |
 | 正确性 | `correctness` | `tests/correctness/` | 产物不变量、确定性、参考对照、语义、`verifier`、`robustness`（确定性 fuzz-lite） |
-| 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `send` / `bytecode_golden` |
+| 回归 | `regression` | `tests/regression/` | `abi` / `regalloc` / `stack` / `struct_layout` / `send` / `bytecode_golden` |
 | 性能 | `performance` | `tests/performance/` | 负载精确性与步数 / 超时 / 内存护栏 |
 
 `src/unit_tests.rs` 按模块分组测 crate 内可见的纯函数（用 `#[path]` 挂在 `compiler` 模块下，
@@ -449,7 +513,8 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
   `cargo clippy --all-targets -- -D warnings`、分层 `cargo test --test <组件>`、`cargo test --lib`、
   `cargo test --features serde --all-targets`、`cargo test --no-default-features`、
   `tests/system/gc_roots.rs` 的 debug + release GC stress、基线比较、golden 与栈预算检查；
-  `msrv` 作业在 Rust 1.88 上跑 build/lib/smoke；`nightly-advisory` 作业以 `continue-on-error`
+  `msrv` 作业在 stable 工具链上跑 build/lib/smoke（`Cargo.toml` 不再固定 `rust-version`，但代码使用
+  let-chains，需 ≥1.88 的工具链）；`nightly-advisory` 作业以 `continue-on-error`
   跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛）；fuzz 目标见
   `fuzz/fuzz_targets/compile_and_run.rs`（cargo-fuzz，需 nightly），无外部依赖的确定性 fuzz-lite
   回归是 `tests/correctness/robustness.rs`；没有 bench 步骤（benchmark 手动运行，见

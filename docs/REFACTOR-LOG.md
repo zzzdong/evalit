@@ -470,3 +470,56 @@
     `array_index`/`gc_alloc_arrays` 基准仍含 `push` 方法调用，后续可将内建方法降为 MIR/字节码
     指令；表 `BTreeMap`→哈希、`Value` 紧凑表示、数值 range 循环特化、跨块寄存器驻留是下一步
     大项；Miri/ASan 仍仅 CI advisory、未本地执行。
+
+- P2：环境槽位 + Any 收紧 + 脚本 struct 封闭固定布局（2026-12-22）。
+  - **提交**：`3dce6d3` 环境槽位/原生函数预物化缓存；`95314e5` Any 收紧 + `Type::Null`；
+    `c7f4518` 脚本 struct 固定布局 + `FieldGet/FieldSet` + 封闭字段；后续 test/docs 提交
+    （`tests/regression/struct_layout.rs`、验证器/环境测试、文档/基线刷新）。
+  - **环境槽位**：`MirModule.env_names` 按 lowering 首次引用分配 slot；`LoadEnv` 操作数从字符串常量
+    改为槽位下标；`Module.env_names` 供 VM 解析名字。`prepare_env_slots` 在 `ensure_prepared` 中按
+    `Module.env_names` 从 `Environment` 预物化 `env_slots: Vec<Option<Value>>`：普通值克隆；函数型全局
+    **只分配一次** `NativeFunction` GC 对象并缓存（旧实现每次 `LoadEnv` 都查 `BTreeMap<String,_>` 并
+    `heap.alloc` 一个新对象）。`env_slots` 纳入 `VMRoots`/`heap_live_bytes`；`Session::set_global` 同步更新
+    槽位；缺失环境变量执行到 `LoadEnv` 时报 `undefined variable`；verifier 校验槽位范围。
+    测试：原生函数全局身份稳定 + GC stress、运行期缺全局变量报错。
+  - **Any 收紧**：新增 `Type::Null`（`null` 字面量独立类型；未标注 `let x = null` 仍推断动态 `Any`）；
+    `null` 可用于 `any` 字段或 struct/enum 引用字段（可空 let/返回/实参/字段），`null == x`/`!=` 返回
+    Boolean、`null &&/||` 保留动态逻辑；具体类型 `let`/参数/返回/字段只接受精确同类型（`any` 接收任意值），
+    struct/enum 字段不再接受任意 `Any`（只接受 `null`）；`-> any` 接受任意返回类型；赋值保留
+    `Any→具体类型` 的动态容器逃生口（`total += arr[i]` 等）。运行期 `add/sub/mul/div/rem/compare`
+    删除 `Int↔Float`、`String+Int/Float` 隐式转换（跨类型 `==` 返回 false），静态已拒绝的混合运算
+    经 `Any` 也在运行期报 `InvalidOperation`。`match` 统一时 null/Any 分支跳过以保留可空返回语义。
+    测试：`tests/feature/type_system.rs` 新增运行期严格性 + 具体字段拒绝 Any/可空引用用例。
+  - **脚本 struct 固定布局**：用户裁决封闭字段。`StructDef.fields` 排序作为布局；
+    `MirModule.struct_layouts`、`Module.struct_layouts: Vec<StructLayout { id, name, fields }>`；
+    `StructObject` 对脚本 struct 使用 `Arc<StructLayout>` + `Box<[Value]>` 槽位（`with_layout`），
+    宿主/serde struct 保持开放名字 map（`with_type`；`VM::new_struct` 若类型名/字段命中脚本布局则建槽）。
+    新字节码：`MakeStruct dst, layout_id`、`MakeStructField obj, packed, value`、
+    `FieldGet dst, obj, packed`、`FieldSet obj, value, packed`（高 16 位 layout id / 低 16 位 slot，
+    `encode_field_access`/`decode_field_access`，上限 65536，MIR/字节码验证器检查）；MIR 同步
+    `MakeStruct{layout}`、`MakeStructField{object,layout,slot,value}`、`FieldGet/FieldSet` 及
+    defs/uses/operands_mut/effects/verify。`TypeChecker` 记录
+    `property_resolutions[(receiver.span, property)] -> {struct_name, slot}` 并传给 `ASTLower`
+    （嵌套函数/闭包共用）；静态 struct 接收者字段读写降为 `FieldGet/FieldSet`，struct pattern 字段也走槽；
+    `Any`/`a[0].x`/动态对象仍走 `PropGet/PropSet`。运行期 layout 守卫防止 `Any` 赋值换类型后按同 slot
+    误读；未知动态字段写报 `MissingPropertySetter`、读报 `MissingProperty`；开放宿主/serde struct 仍动态。
+    测试：`tests/regression/struct_layout.rs` 6 条（静态槽位字节码、字段顺序、嵌套/函数参数、封闭字段、
+    layout mismatch、宿主同名 struct、struct pattern）；verifier 4+2 条（字段 layout/slot、env slot）。
+  - **微基准（before=`78bf5ce`，after=本条目提交前；临时 harness，2M 次 while、交替进程、5 轮×3 次中位数）**：
+    `local` 1.147→1.117s（+2.6%，噪声）、`struct` 1.388→1.210s（**+12.8%**）、`struct_many`（8 字段）
+    1.641→1.296s（**+21.0%**）、`global_abs` 1.369→1.209s（**+11.7%**）、`global_len` 1.370→1.217s
+    （**+11.2%**）、`method_builtin` 1.014→1.003s（+1.1%）、动态表 `t.x` 1.577→1.612s（-2.2%，未改）。
+    另一轮 2 次×3 轮中位数：`struct_read` +5.1%、`struct_nested` +18.1%、`array` +6.1%；WSL 噪声大，
+    局部/内建方法/表应视为不变；struct 槽位后已接近数组索引开销。
+  - **验证**：`cargo test --all-targets --no-fail-fast` **569 passed**（lib 174 / correctness 38 /
+    feature 153 / performance 24+2 ignored / regression 40 / smoke 13 / system 127）；
+    `cargo test --no-default-features`、`--doc`、debug+release `gc_roots`、`stack_usage`、
+    `performance -- --ignored`、`fmt --check`、`clippy --all-targets -D warnings` 全通过；
+    golden 未变（8 份快照脚本不含 env/struct；struct 布局由 regression 直接检查字节码）；
+    artifact 569 条无回退，README 100.00%，基线重建；`docs/TODO.md`/`README`/`TESTING`/`AGENTS` 同步。
+  - **偏差/后续**：`Any` 赋值逃生口保留（否则 `total += arr[i]`/宿主值写入具体变量不可用；运行期已严格
+    校验）；`PropGet/PropSet` 动态路径与宿主方法/字段、表属性仍是名字/字符串寻址（`NameId` 化留后续）；
+    `TypeTag`/struct pattern 类型检查仍是字符串比较；`TypeChecker→lowering` 用 `(receiver.span, property)`
+    作为解析键（依赖同一 AST 节点在两阶段 span 一致；已覆盖复合赋值/嵌套/函数参数/pattern）；layout/slot
+    打包上限 65536；宿主同名 struct 只有字段全部在布局内才走槽，否则开放 map；正式 benchmark 尚未加入
+    property/global-heavy 负载（微基准为临时 harness）。

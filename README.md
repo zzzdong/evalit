@@ -158,10 +158,22 @@ let a = 1;
   取余零及 `i64::MIN / -1` 返回 `RuntimeError::Overflow`。浮点为 `f64`，遵循 IEEE 754
   （除零得到 `inf`/`NaN`，`NaN` 参与大小比较时报错）。
 - **类型**：`let x: T = ...`、函数参数/返回值与同类型二元运算严格检查；`int` 与 `float`
-  不隐式互转（`1 + 2.0` 编译期拒绝），来自 `Any`（宿主值、动态容器元素、闭包参数等）的
-  混合数值按运行期规则处理。`Char` 支持 `== != < <= > >=`（按 Unicode 标量值排序）；
-  `Char` 与 `int` 不隐式互转。索引元素、方法返回值为动态 `Any`；方法名在编译期校验，
-  接收者类型错误在运行期报 `MissingMethod`/`InvalidOperation`。
+  不隐式互转（`1 + 2.0` 编译期拒绝），`Char` 与 `int` 不隐式互转；`Char` 支持
+  `== != < <= > >=`（按 Unicode 标量值排序）。`null` 是独立类型：`let x = null` 推断动态
+  `Any`，`let x: any = null` 合法，`let x: int = null` 拒绝；`null` 可用于 `any` 字段或
+  结构体/枚举引用字段（可空 let/返回/实参/字段）。
+- **Any 收紧**：来自宿主值、动态容器元素、索引结果、闭包参数、方法返回值的 `Any` 仍可在
+  运行期动态检查，但不再做 `int ↔ float` 或 `string + int/float` 隐式转换（静态已拒绝的
+  `1 + 2.0`、`"n: " + 42` 通过 `Any` 走运行期同样报 `InvalidOperation`；跨类型 `==`
+  返回 false）。`total = total + arr[i]` 这类“动态值写入具体类型变量”的赋值仍是保留的
+  `Any` 逃生口，但运行期算术/比较严格按值类型检查；具体 struct 字段不接受任意 `Any`
+  （`null` 除外）。索引元素、方法返回值为动态 `Any`；方法名在编译期校验，接收者类型错误
+  在运行期报 `MissingMethod`/`InvalidOperation`。
+- **struct（封闭字段）**：脚本声明的 `struct` 使用封闭字段模型与编译期固定布局：字段按
+  名称排序为槽位，静态已知接收者的 `p.x` / `p.x = v` 编译为 `FieldGet/FieldSet` 槽位访问
+  （`Any` 接收者如 `arr[i].x` 仍按名字查表）；未知字段静态报错，动态 `Any` 写入未知字段报
+  `MissingPropertySetter`、读取未知字段报 `MissingProperty`（已声明字段始终存在，未提供初值
+  为 `null`）。宿主/serde 传入的 `Object::Struct` 若无对应脚本布局则保持动态字段语义。
 - **类型检查范围**：闭包体与参数、索引/索引赋值子表达式、方法接收者与实参、`for`
   迭代器与循环变量作用域（不泄漏到循环之后）都参与检查。
 - **闭包捕获**：按值捕获（创建闭包时快照）。创建后外层标量重新赋值不会影响闭包；
@@ -235,8 +247,8 @@ fn fib(n) {
 
 ## 开发与验证
 
-- **MSRV**：Rust 1.88（edition 2024 基线 1.85 + 代码库使用的 let-chains；`Cargo.toml` 的
-  `rust-version` 固定，CI 的 `msrv` 作业在 1.88 上验证）。
+- **工具链**：edition 2024；代码使用 let-chains，需要支持该语法的 Rust 工具链（≥1.88）。
+  `Cargo.toml` 不再固定 `rust-version`，CI 的 `msrv` 作业当前用 stable 验证 build/lib/smoke。
 - **测试**：`cargo test --all-targets --no-fail-fast` 全量回归；组件划分、护栏与扩展验证
   （Miri / ASan / cargo-fuzz）见 [docs/TESTING.md](docs/TESTING.md)。
 - **基准**：`cargo bench --bench vm_benchmark` 按 `compile` / `startup` / `steady` / `gc` /
@@ -245,5 +257,5 @@ fn fib(n) {
   GC 契约见 [docs/GC-DESIGN.md](docs/GC-DESIGN.md)。
 
 <!-- doc-numbers -->
-**100.00%**（passed / 执行 553；跳过 0；2026-12-21 基线，护栏由测试内显式 `Limits` 配置）
+**100.00%**（passed / 执行 569；跳过 0；2026-12-22 基线，护栏由测试内显式 `Limits` 配置）
 <!-- /doc-numbers -->
