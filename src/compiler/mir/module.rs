@@ -156,6 +156,13 @@ impl MirFunction {
     }
 }
 
+/// MIR 层的脚本结构体字段布局（字段按名称升序，与 `StructDef.fields` 一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirStructLayout {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
 /// MIR 模块：主函数 + 所有普通函数 + 常量池。
 #[derive(Debug, Clone)]
 pub struct MirModule {
@@ -167,6 +174,8 @@ pub struct MirModule {
     /// 本模块实际引用的环境变量名；`LoadEnv` 的 `slot` 即此表下标。
     /// 按 lowering 首次遇到的名字顺序分配，跨进程确定。
     pub env_names: Vec<String>,
+    /// 脚本 `struct` 的固定布局表；下标是 layout id（`FieldGet/FieldSet` 操作数）。
+    pub struct_layouts: Vec<MirStructLayout>,
 }
 
 impl MirModule {
@@ -177,6 +186,7 @@ impl MirModule {
             main: MirFunctionId::new(0),
             function_symbols: BTreeMap::new(),
             env_names: Vec::new(),
+            struct_layouts: Vec::new(),
         }
     }
 
@@ -188,6 +198,23 @@ impl MirModule {
         let index = self.env_names.len();
         self.env_names.push(name.to_string());
         index
+    }
+
+    /// 为脚本结构体布局分配/复用 id（字段顺序必须已由调用方按确定顺序给出）。
+    pub fn intern_struct_layout(&mut self, name: &str, fields: &[String]) -> u32 {
+        if let Some(index) = self
+            .struct_layouts
+            .iter()
+            .position(|layout| layout.name == name && layout.fields == fields)
+        {
+            return index as u32;
+        }
+        let id = self.struct_layouts.len() as u32;
+        self.struct_layouts.push(MirStructLayout {
+            name: name.to_string(),
+            fields: fields.to_vec(),
+        });
+        id
     }
 
     pub fn get_function(&self, id: MirFunctionId) -> Option<&MirFunction> {

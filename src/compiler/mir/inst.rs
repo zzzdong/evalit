@@ -344,15 +344,27 @@ pub enum MirInstKind {
         object: MirOperand,
         range: MirOperand,
     },
-    /// dst = make_struct name
-    MakeStruct {
-        dst: MirValueId,
-        name: MirConstantId,
-    },
-    /// object.field = value（field 是常量池里的名字）
+    /// dst = make_struct layout（按固定布局分配字段槽，初值 null）
+    MakeStruct { dst: MirValueId, layout: u32 },
+    /// object.layout[slot] = value（脚本封闭 struct 构造/槽位写入）
     MakeStructField {
         object: MirOperand,
-        field: MirConstantId,
+        layout: u32,
+        slot: usize,
+        value: MirOperand,
+    },
+    /// dst = object.layout[slot]（脚本封闭 struct 字段槽读取）
+    FieldGet {
+        dst: MirValueId,
+        object: MirOperand,
+        layout: u32,
+        slot: usize,
+    },
+    /// object.layout[slot] = value
+    FieldSet {
+        object: MirOperand,
+        layout: u32,
+        slot: usize,
         value: MirOperand,
     },
     /// dst = make_enum tag fields...
@@ -492,14 +504,27 @@ impl fmt::Display for MirInstKind {
             MirInstKind::MakeSlice { dst, object, range } => {
                 write!(f, "{dst} = make_slice {object}[{range}]")
             }
-            MirInstKind::MakeStruct { dst, name } => {
-                write!(f, "{dst} = make_struct c{name}")
+            MirInstKind::MakeStruct { dst, layout } => {
+                write!(f, "{dst} = make_struct l{layout}")
             }
             MirInstKind::MakeStructField {
                 object,
-                field,
+                layout,
+                slot,
                 value,
-            } => write!(f, "{object}.c{field} = {value}"),
+            } => write!(f, "{object}.l{layout}[{slot}] = {value}"),
+            MirInstKind::FieldGet {
+                dst,
+                object,
+                layout,
+                slot,
+            } => write!(f, "{dst} = field_get {object}.l{layout}[{slot}]"),
+            MirInstKind::FieldSet {
+                object,
+                layout,
+                slot,
+                value,
+            } => write!(f, "field_set {object}.l{layout}[{slot}] = {value}"),
             MirInstKind::MakeEnum { dst, tag, fields } => {
                 write!(f, "{dst} = make_enum c{tag}")?;
                 for field in fields {
@@ -653,6 +678,7 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::CallNative { dst, .. }
         | MirInstKind::CallMethod { dst, .. }
         | MirInstKind::PropertyGet { dst, .. }
+        | MirInstKind::FieldGet { dst, .. }
         | MirInstKind::IndexGet { dst, .. }
         | MirInstKind::MakeArray { dst, .. }
         | MirInstKind::MakeMap { dst, .. }
@@ -666,6 +692,7 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::MakeIterator { dst, .. } => vec![*dst],
         MirInstKind::IterateNext { item, has_next, .. } => vec![*item, *has_next],
         MirInstKind::MakeStructField { .. }
+        | MirInstKind::FieldSet { .. }
         | MirInstKind::PropertySet { .. }
         | MirInstKind::IndexSet { .. }
         | MirInstKind::ArrayPush { .. } => Vec::new(),
@@ -728,6 +755,11 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         }
         MirInstKind::PropertyGet { object, .. } => push_operand_use(&mut used, object),
         MirInstKind::PropertySet { object, value, .. } => {
+            push_operand_use(&mut used, object);
+            push_operand_use(&mut used, value);
+        }
+        MirInstKind::FieldGet { object, .. } => push_operand_use(&mut used, object),
+        MirInstKind::FieldSet { object, value, .. } => {
             push_operand_use(&mut used, object);
             push_operand_use(&mut used, value);
         }
@@ -864,6 +896,7 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
         | MirInstKind::CallNative { dst, .. }
         | MirInstKind::CallMethod { dst, .. }
         | MirInstKind::PropertyGet { dst, .. }
+        | MirInstKind::FieldGet { dst, .. }
         | MirInstKind::IndexGet { dst, .. }
         | MirInstKind::MakeArray { dst, .. }
         | MirInstKind::MakeMap { dst, .. }
@@ -880,6 +913,7 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
             f(has_next);
         }
         MirInstKind::PropertySet { .. }
+        | MirInstKind::FieldSet { .. }
         | MirInstKind::IndexSet { .. }
         | MirInstKind::ArrayPush { .. }
         | MirInstKind::MakeStructField { .. } => {}
@@ -941,6 +975,11 @@ pub fn mir_inst_operands_mut<F: FnMut(&mut MirOperand)>(inst: &mut MirInst, mut 
         }
         MirInstKind::PropertyGet { object, .. } => visit_operand(&mut f, object),
         MirInstKind::PropertySet { object, value, .. } => {
+            visit_operand(&mut f, object);
+            visit_operand(&mut f, value);
+        }
+        MirInstKind::FieldGet { object, .. } => visit_operand(&mut f, object),
+        MirInstKind::FieldSet { object, value, .. } => {
             visit_operand(&mut f, object);
             visit_operand(&mut f, value);
         }

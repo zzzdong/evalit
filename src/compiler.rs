@@ -282,6 +282,7 @@ impl Compiler {
         // 类型检查
         let mut checker = TypeChecker::new(&type_cx);
         checker.check_program(&ast, env)?;
+        let property_resolutions = checker.take_property_resolutions();
 
         // AST -> MIR：唯一的中间表示。AST lowering 直接写 MirModule；
         // SSA 构造、验证与优化全部在 MIR 上进行，没有旧 HIR/SSA 层。
@@ -290,7 +291,8 @@ impl Compiler {
         let mut main_func = MirFunction::new(main_id, None, 0);
         {
             let mut builder = MirBuilder::new(&mut module, &mut main_func);
-            let mut lower = ASTLower::new(&mut builder, SymbolTable::new(), env, &type_cx);
+            let mut lower = ASTLower::new(&mut builder, SymbolTable::new(), env, &type_cx)
+                .with_property_resolutions(&property_resolutions);
             lower.lower_program(ast);
         }
         main_func.name = Some("main".to_string());

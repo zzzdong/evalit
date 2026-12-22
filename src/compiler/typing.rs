@@ -441,10 +441,24 @@ impl TypeContext {
     }
 }
 
+/// 静态属性访问位置：`(receiver.span.start, receiver.span.end, property)`。
+/// 与 lowering 的解析键一致（同一属性表达式的接收者 span 唯一）。
+pub type PropertyAccessKey = (usize, usize, String);
+
+/// 静态解析出的脚本 struct 字段访问位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProperty {
+    pub struct_name: String,
+    pub slot: usize,
+}
+
 pub struct TypeChecker<'a> {
     type_cx: &'a TypeContext,
     current_function_return_type: Option<Type>,
     symbols: SymbolTable<Type>,
+    /// 已知接收者为具体 `Type::Struct` 的属性访问 → `(struct 名, 字段槽)`；
+    /// lowering 据此发射 `FieldGet/FieldSet`，`Any` 接收者仍走 `PropGet/PropSet`。
+    property_resolutions: BTreeMap<PropertyAccessKey, ResolvedProperty>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -453,7 +467,29 @@ impl<'a> TypeChecker<'a> {
             type_cx,
             current_function_return_type: None,
             symbols: SymbolTable::new(),
+            property_resolutions: BTreeMap::new(),
         }
+    }
+
+    /// 取出静态属性解析结果，交给 AST lowering。
+    pub fn take_property_resolutions(&mut self) -> BTreeMap<PropertyAccessKey, ResolvedProperty> {
+        std::mem::take(&mut self.property_resolutions)
+    }
+
+    fn record_property_resolution(
+        &mut self,
+        receiver_span: Span,
+        property: &str,
+        def: &StructDef,
+        slot: usize,
+    ) {
+        self.property_resolutions.insert(
+            (receiver_span.start, receiver_span.end, property.to_string()),
+            ResolvedProperty {
+                struct_name: def.name.clone(),
+                slot,
+            },
+        );
     }
 
     pub fn check_program(&mut self, program: &Program, env: &Environment) -> Result<(), TypeError> {
@@ -836,17 +872,23 @@ impl<'a> TypeChecker<'a> {
     fn check_property_get(&mut self, prop: &PropertyGetExpression) -> Result<Type, TypeError> {
         let object_type = self.check_expression(&prop.object)?;
         if let Type::Struct(id) = object_type {
-            let def = self
-                .type_cx
+            let type_cx = self.type_cx;
+            let def = type_cx
                 .get_struct_def(id)
                 .ok_or_else(|| ErrKind::Message("unknown struct type".into()))?;
-            return def.fields.get(&prop.property).cloned().ok_or_else(|| {
+            let field_type = def.fields.get(&prop.property).cloned().ok_or_else(|| {
                 ErrKind::Message(format!(
                     "struct `{}` has no field `{}`",
                     def.name, prop.property
                 ))
-                .into()
-            });
+            })?;
+            let slot = def
+                .fields
+                .keys()
+                .position(|name| name == &prop.property)
+                .expect("field present in sorted keys");
+            self.record_property_resolution(prop.object.span(), &prop.property, def, slot);
+            return Ok(field_type);
         }
         Ok(Type::Any)
     }
@@ -855,8 +897,8 @@ impl<'a> TypeChecker<'a> {
         let object_type = self.check_expression(&prop.object)?;
         let value_type = self.check_expression(&prop.value)?;
         if let Type::Struct(id) = object_type {
-            let def = self
-                .type_cx
+            let type_cx = self.type_cx;
+            let def = type_cx
                 .get_struct_def(id)
                 .ok_or_else(|| ErrKind::Message("unknown struct type".into()))?;
             let expected = def.fields.get(&prop.property).cloned().ok_or_else(|| {
@@ -865,6 +907,11 @@ impl<'a> TypeChecker<'a> {
                     def.name, prop.property
                 ))
             })?;
+            let slot = def
+                .fields
+                .keys()
+                .position(|name| name == &prop.property)
+                .expect("field present in sorted keys");
             if !Self::field_type_compatible(&expected, &value_type) {
                 return Err(ErrKind::TypeMismatch {
                     expected,
@@ -872,6 +919,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 .with_span(prop.value.span()));
             }
+            self.record_property_resolution(prop.object.span(), &prop.property, def, slot);
             return Ok(value_type);
         }
         Ok(value_type)

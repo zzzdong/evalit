@@ -30,7 +30,7 @@ use super::{
 };
 use crate::bytecode::{
     ARG_REGISTER_COUNT, ARG_REGISTERS, Bytecode, Constant, FunctionId, Module, Opcode, Operand,
-    RETURN_REGISTER, Register,
+    RETURN_REGISTER, Register, decode_field_access,
 };
 use root::{Root, RootStack};
 
@@ -1074,16 +1074,39 @@ impl VM {
         Ok(Value::Object(table))
     }
 
-    /// 在堆上分配一个结构体实例。
+    /// 在堆上分配一个结构体实例（宿主/serde 路径）。
+    ///
+    /// 若 `type_name` 与脚本声明的某个封闭 struct 布局同名且字段都在布局内，则按该
+    /// 布局构造固定槽位实例（缺失字段为 `null`），使 `FieldGet/FieldSet` 快路径也能
+    /// 处理宿主提供的同类型结构体；存在布局外字段时退回开放动态 struct，保留数据。
     pub fn new_struct(
         &mut self,
         type_name: Arc<str>,
         fields: std::collections::BTreeMap<String, Value>,
     ) -> Value {
-        let mut object = StructObject::with_type(type_name);
-        for (key, value) in fields {
-            object.make_field(key, value);
-        }
+        let matching_layout = self
+            .program
+            .struct_layouts
+            .iter()
+            .find(|layout| {
+                layout.name == type_name && fields.keys().all(|key| layout.slot(key).is_some())
+            })
+            .cloned();
+        let object = if let Some(layout) = matching_layout {
+            let mut object = StructObject::with_layout(Arc::new(layout));
+            for (key, value) in fields {
+                if let Err(err) = object.set_field(&key, value) {
+                    debug_assert!(false, "layout field missing after check: {err}");
+                }
+            }
+            object
+        } else {
+            let mut object = StructObject::with_type(type_name);
+            for (key, value) in fields {
+                object.make_field(key, value);
+            }
+            object
+        };
         let object = self.heap.alloc(Object::Struct(object));
         Value::Object(object)
     }
@@ -1741,20 +1764,36 @@ impl VM {
             }
 
             Opcode::MakeStruct => {
-                let name = self.load_string(operands[1])?;
-                let struct_obj = self
-                    .heap
-                    .alloc(Object::Struct(super::object::StructObject::with_type(name)));
+                // operands[1] = layout id（封闭脚本 struct 固定布局）。
+                let layout_id = operands[1].as_immd();
+                if layout_id < 0 || layout_id as usize >= self.program.struct_layouts.len() {
+                    return Err(RuntimeError::internal(format!(
+                        "invalid struct layout id {layout_id}"
+                    )));
+                }
+                let layout = Arc::new(self.program.struct_layouts[layout_id as usize].clone());
+                let struct_obj =
+                    self.heap
+                        .alloc(Object::Struct(super::object::StructObject::with_layout(
+                            layout,
+                        )));
                 self.set_value(operands[0], Value::Object(struct_obj))?;
             }
 
             Opcode::MakeStructField => {
+                // operands: object, packed(layout, slot), value
                 let struct_val = self.get_value(operands[0])?;
+                let packed = operands[1].as_immd();
                 let field_value = self.get_value(operands[2])?;
-                let field_name = self.load_string(operands[1])?;
+                if packed < 0 {
+                    return Err(RuntimeError::internal(format!(
+                        "invalid field access operand {packed}"
+                    )));
+                }
+                let (layout_id, slot) = decode_field_access(packed);
                 if let Value::Object(struct_obj) = struct_val {
                     if let Object::Struct(st) = &mut *struct_obj.borrow_mut() {
-                        st.make_field(field_name.to_string(), field_value);
+                        st.set_slot(layout_id, slot, field_value)?;
                     } else {
                         return Err(RuntimeError::invalid_type::<super::object::StructObject>(
                             &struct_val,
@@ -1882,6 +1921,68 @@ impl VM {
                     let mut object = object;
                     object.property_set(&prop, value)?;
                 }
+            }
+
+            Opcode::FieldGet => {
+                // operands: dst, object, packed(layout, slot)
+                let object = self.get_value(operands[1])?;
+                let packed = operands[2].as_immd();
+                if packed < 0 {
+                    return Err(RuntimeError::internal(format!(
+                        "invalid field access operand {packed}"
+                    )));
+                }
+                let (layout_id, slot) = decode_field_access(packed);
+                let Value::Object(gc) = object else {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::PropertyGet,
+                        format!("field access requires a struct object, got {object:?}"),
+                    ));
+                };
+                let value = {
+                    let borrowed = gc.borrow();
+                    let Object::Struct(st) = &*borrowed else {
+                        return Err(RuntimeError::invalid_operation(
+                            crate::bytecode::OperateKind::PropertyGet,
+                            format!(
+                                "field access requires a struct object, got {}",
+                                borrowed.type_name()
+                            ),
+                        ));
+                    };
+                    st.get_slot(layout_id, slot)?
+                };
+                self.set_value(operands[0], value)?;
+            }
+
+            Opcode::FieldSet => {
+                // operands: object, value, packed(layout, slot)
+                let object = self.get_value(operands[0])?;
+                let value = self.get_value(operands[1])?;
+                let packed = operands[2].as_immd();
+                if packed < 0 {
+                    return Err(RuntimeError::internal(format!(
+                        "invalid field access operand {packed}"
+                    )));
+                }
+                let (layout_id, slot) = decode_field_access(packed);
+                let Value::Object(gc) = object else {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::PropertySet,
+                        format!("field write requires a struct object, got {object:?}"),
+                    ));
+                };
+                let mut borrowed = gc.borrow_mut();
+                let Object::Struct(st) = &mut *borrowed else {
+                    return Err(RuntimeError::invalid_operation(
+                        crate::bytecode::OperateKind::PropertySet,
+                        format!(
+                            "field write requires a struct object, got {}",
+                            borrowed.type_name()
+                        ),
+                    ));
+                };
+                st.set_slot(layout_id, slot, value)?;
             }
 
             // Range Operations

@@ -72,7 +72,7 @@ mod session;
 
 pub use bytecode::{
     Bytecode, Constant, FunctionId, Module, Opcode, Operand, Primitive, Register, SourceLocation,
-    SourceSpan,
+    SourceSpan, StructLayout,
 };
 pub use compiler::{CompileError, CompileErrorKind, Compiler, VerifyError, compile, verify};
 pub use error::Error;

@@ -632,7 +632,7 @@ fn fields_of(obj: &Object) -> Result<Vec<(String, Value)>, RuntimeError> {
         Object::Map(map) => Ok(map.entries().collect()),
         Object::Table(table) => Ok(table.string_entries()),
         Object::Ordinary(ordinary) => Ok(ordinary.properties()),
-        Object::Struct(st) => Ok(st.entries().collect()),
+        Object::Struct(st) => Ok(st.entries()),
         other => Err(RuntimeError::internal(format!(
             "a {} object cannot be deserialized as a struct or map",
             other.type_name()
@@ -1082,7 +1082,7 @@ impl Serialize for Value {
                     }
                     Object::String(s) => serializer.serialize_str(s.as_str()),
                     Object::Struct(st) => {
-                        let fields = st.entries().collect::<Vec<_>>();
+                        let fields = st.entries();
                         let mut map_ser = serializer.serialize_map(Some(fields.len()))?;
                         for (key, item) in fields {
                             map_ser.serialize_entry(&key, &item)?;

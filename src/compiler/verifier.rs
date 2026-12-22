@@ -19,7 +19,7 @@ use std::fmt;
 
 use crate::bytecode::{
     ARG_REGISTER_COUNT, ARG_REGISTERS, FunctionId, Module, Opcode, Operand, RETURN_REGISTER,
-    Register,
+    Register, decode_field_access,
 };
 use crate::runtime::vm::STACK_MAX;
 
@@ -58,6 +58,21 @@ pub enum VerifyError {
     InvalidConstantIndex { pc: usize, index: isize, len: usize },
     /// 环境槽位下标越界。
     InvalidEnvSlot { pc: usize, slot: isize, len: usize },
+    /// 字段访问立即数非法（负数/非立即数）。
+    InvalidFieldAccess { pc: usize, packed: isize },
+    /// 结构体 layout id 越界。
+    InvalidStructLayout {
+        pc: usize,
+        layout: isize,
+        len: usize,
+    },
+    /// 结构体字段槽越界。
+    InvalidStructSlot {
+        pc: usize,
+        layout: usize,
+        slot: usize,
+        len: usize,
+    },
     /// 调用了符号表中不存在的函数 id。
     UnknownFunction { pc: usize, function: u32 },
 }
@@ -112,6 +127,24 @@ impl fmt::Display for VerifyError {
                     "pc {pc}: env slot {slot} is outside env_names (len {len})"
                 )
             }
+            VerifyError::InvalidFieldAccess { pc, packed } => {
+                write!(f, "pc {pc}: invalid field access operand {packed}")
+            }
+            VerifyError::InvalidStructLayout { pc, layout, len } => {
+                write!(
+                    f,
+                    "pc {pc}: struct layout {layout} is outside struct_layouts (len {len})"
+                )
+            }
+            VerifyError::InvalidStructSlot {
+                pc,
+                layout,
+                slot,
+                len,
+            } => write!(
+                f,
+                "pc {pc}: field slot {slot} is outside struct layout {layout} (fields {len})"
+            ),
             VerifyError::UnknownFunction { pc, function } => {
                 write!(f, "pc {pc}: function {function} is not in the symbol table")
             }
@@ -243,6 +276,42 @@ impl<'a> Verifier<'a> {
             .collect()
     }
 
+    fn check_struct_layout(&self, pc: usize, layout: isize) -> VerifyResult {
+        if layout < 0 || layout as usize >= self.module.struct_layouts.len() {
+            return Err(VerifyError::InvalidStructLayout {
+                pc,
+                layout,
+                len: self.module.struct_layouts.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_field_access(&self, pc: usize, operand: Operand) -> VerifyResult {
+        let packed = expect_immd(pc, operand)?;
+        if packed < 0 {
+            return Err(VerifyError::InvalidFieldAccess { pc, packed });
+        }
+        let (layout, slot) = decode_field_access(packed);
+        if layout as usize >= self.module.struct_layouts.len() {
+            return Err(VerifyError::InvalidStructLayout {
+                pc,
+                layout: layout as isize,
+                len: self.module.struct_layouts.len(),
+            });
+        }
+        let fields = self.module.struct_layouts[layout as usize].fields.len();
+        if slot >= fields {
+            return Err(VerifyError::InvalidStructSlot {
+                pc,
+                layout: layout as usize,
+                slot,
+                len: fields,
+            });
+        }
+        Ok(())
+    }
+
     fn check_operand_bounds(
         &self,
         pc: usize,
@@ -273,11 +342,19 @@ impl<'a> Verifier<'a> {
                     });
                 }
             }
-            // PropGet: dst, object, prop_const；PropSet / MakeStructField 的
-            // 常量在 operands[1]，operands[2] 是值寄存器。
+            // PropGet: dst, object, prop_const；PropSet 的常量在 operands[1]。
             Opcode::PropGet => check_constant(operands[2])?,
-            Opcode::PropSet | Opcode::MakeStructField => check_constant(operands[1])?,
-            Opcode::MakeStruct | Opcode::MakeEnum => check_constant(operands[1])?,
+            Opcode::PropSet => check_constant(operands[1])?,
+            // 脚本 struct 固定布局：MakeStruct 的 operands[1] 是 layout id；
+            // MakeStructField/FieldGet/FieldSet 的 operands[1/1/2] 是打包的
+            // `(layout_id << 16) | slot`。
+            Opcode::MakeStruct => {
+                let layout = expect_immd(pc, operands[1])?;
+                self.check_struct_layout(pc, layout)?;
+            }
+            Opcode::MakeStructField => self.check_field_access(pc, operands[1])?,
+            Opcode::FieldGet | Opcode::FieldSet => self.check_field_access(pc, operands[2])?,
+            Opcode::MakeEnum => check_constant(operands[1])?,
             Opcode::Trap => check_constant(operands[0])?,
             Opcode::CallMethod => {
                 // 操作数：method_key, argc；receiver 与实参分别由 R0、R1..R8 传递。
@@ -579,9 +656,10 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         Opcode::IndexGet => vec![operands[1], operands[2]],
         Opcode::IndexSet => vec![operands[0], operands[1], operands[2]],
         Opcode::MakeSlice => vec![operands[1], operands[2]],
-        Opcode::MakeStructField => vec![operands[0], operands[2]],
+        Opcode::MakeStructField | Opcode::FieldSet => vec![operands[0], operands[2]],
         Opcode::PropGet => vec![operands[1]],
         Opcode::PropSet => vec![operands[0], operands[2]],
+        Opcode::FieldGet => vec![operands[1]],
         Opcode::TypeTag => vec![operands[1]],
         Opcode::EnumField => vec![operands[1]],
         // 调用：callable/receiver 统一在 R0，实参在 R1..R8（见 call_argument_registers）。
@@ -636,6 +714,7 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::TypeTag
         | Opcode::EnumField
         | Opcode::PropGet
+        | Opcode::FieldGet
         | Opcode::LoadCapture
         | Opcode::LoadCurrentClosure
         | Opcode::MakeFuncObj
@@ -654,8 +733,9 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytecode::{Bytecode, Constant, Primitive};
+    use crate::bytecode::{Bytecode, Constant, Primitive, StructLayout, encode_field_access};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     /// 构造一个只有主程序的模块。
     fn module(instructions: Vec<Bytecode>) -> Module {
@@ -666,6 +746,7 @@ mod tests {
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
             env_names: Vec::new(),
+            struct_layouts: Vec::new(),
             instructions,
             debug_instructions: Default::default(),
             source: None,
@@ -688,6 +769,7 @@ mod tests {
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
             env_names: Vec::new(),
+            struct_layouts: Vec::new(),
             instructions,
             debug_instructions: Default::default(),
             source: None,
@@ -988,6 +1070,115 @@ mod tests {
         assert!(matches!(
             verify(&module).unwrap_err(),
             VerifyError::MissingTerminator { function: 1, .. }
+        ));
+    }
+
+    fn module_with_layouts(instructions: Vec<Bytecode>, layouts: Vec<StructLayout>) -> Module {
+        let mut module = module(instructions);
+        module.struct_layouts = layouts;
+        module
+    }
+
+    fn sample_layout() -> StructLayout {
+        StructLayout {
+            id: 0,
+            name: Arc::from("P"),
+            fields: vec![Arc::from("a"), Arc::from("z")],
+        }
+    }
+
+    #[test]
+    fn a_valid_field_slot_access_is_accepted() {
+        let packed = encode_field_access(0, 1);
+        let module = module_with_layouts(
+            vec![
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::triple(
+                    Opcode::FieldGet,
+                    reg(Register::R0),
+                    reg(Register::R0),
+                    Operand::Immd(packed),
+                ),
+                Bytecode::empty(Opcode::Halt),
+            ],
+            vec![sample_layout()],
+        );
+        assert_eq!(verify(&module), Ok(()));
+    }
+
+    #[test]
+    fn a_field_slot_out_of_layout_range_is_rejected() {
+        let packed = encode_field_access(0, 2);
+        let module = module_with_layouts(
+            vec![
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::triple(
+                    Opcode::FieldGet,
+                    reg(Register::R0),
+                    reg(Register::R0),
+                    Operand::Immd(packed),
+                ),
+                Bytecode::empty(Opcode::Halt),
+            ],
+            vec![sample_layout()],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidStructSlot {
+                layout: 0,
+                slot: 2,
+                len: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_field_access_with_unknown_layout_is_rejected() {
+        let packed = encode_field_access(9, 0);
+        let module = module_with_layouts(
+            vec![
+                Bytecode::double(
+                    Opcode::Mov,
+                    reg(Register::R0),
+                    Operand::Primitive(Primitive::Null),
+                ),
+                Bytecode::triple(
+                    Opcode::FieldGet,
+                    reg(Register::R0),
+                    reg(Register::R0),
+                    Operand::Immd(packed),
+                ),
+                Bytecode::empty(Opcode::Halt),
+            ],
+            vec![sample_layout()],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidStructLayout { layout: 9, .. }
+        ));
+    }
+
+    #[test]
+    fn make_struct_with_unknown_layout_is_rejected() {
+        let module = module_with_layouts(
+            vec![
+                Bytecode::double(Opcode::MakeStruct, reg(Register::R0), Operand::Immd(3)),
+                Bytecode::empty(Opcode::Halt),
+            ],
+            vec![sample_layout()],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidStructLayout { layout: 3, .. }
         ));
     }
 

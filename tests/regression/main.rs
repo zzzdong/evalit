@@ -10,6 +10,7 @@
 //! - `abi`：调用约定与返回寄存器；
 //! - `regalloc`：寄存器分配器的活跃区间与溢出行为；
 //! - `stack`：单栈 + 显式帧的栈槽布局；
+//! - `struct_layout`：脚本 struct 固定布局 / 字段槽访问 / 封闭字段；
 //! - `bytecode_golden`：字节码快照，防止编译产物发生非预期变化。
 //!
 //! 运行：
@@ -31,3 +32,4 @@ mod bytecode_golden;
 mod regalloc;
 mod send;
 mod stack;
+mod struct_layout;

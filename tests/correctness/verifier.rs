@@ -21,6 +21,7 @@ fn module(instructions: Vec<Bytecode>) -> Module {
         param_counts: BTreeMap::new(),
         function_names: BTreeMap::new(),
         env_names: Vec::new(),
+        struct_layouts: Vec::new(),
         instructions,
         debug_instructions: Default::default(),
         source: None,
@@ -43,6 +44,7 @@ fn module_with_functions(instructions: Vec<Bytecode>, entries: &[(u32, usize)]) 
         param_counts: BTreeMap::new(),
         function_names: BTreeMap::new(),
         env_names: Vec::new(),
+        struct_layouts: Vec::new(),
         instructions,
         debug_instructions: Default::default(),
         source: None,
@@ -194,6 +196,7 @@ fn function_without_terminator_is_rejected() {
         param_counts: BTreeMap::new(),
         function_names: BTreeMap::new(),
         env_names: Vec::new(),
+        struct_layouts: Vec::new(),
         instructions: vec![
             Bytecode::empty(Opcode::Halt),
             Bytecode::double(

@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::bytecode::{
-    ARG_REGISTER_COUNT, ARG_REGISTERS, Bytecode, Constant, ConstantId, FunctionId, Module, Opcode,
-    Operand, Primitive, RETURN_REGISTER, Register,
+    ARG_REGISTER_COUNT, ARG_REGISTERS, Bytecode, Constant, ConstantId, FunctionId,
+    MAX_STRUCT_FIELDS, MAX_STRUCT_LAYOUTS, Module, Opcode, Operand, Primitive, RETURN_REGISTER,
+    Register, StructLayout, encode_field_access,
 };
 use crate::compiler::regalloc::{Action, RegAlloc};
 
@@ -529,25 +530,65 @@ impl MirCodegen {
                     range_op,
                 ));
             }
-            MirInstKind::MakeStruct { dst, name } => {
+            MirInstKind::MakeStruct { dst, layout } => {
+                if *layout as usize >= MAX_STRUCT_LAYOUTS {
+                    return Err(format!(
+                        "struct layout id {layout} exceeds field-access encoding"
+                    ));
+                }
                 let dst_op = self.gen_value_operand(*dst)?;
-                let name_op = self.gen_const_operand(*name, ctx)?;
-                self.codes
-                    .push(Bytecode::double(Opcode::MakeStruct, dst_op, name_op));
+                self.codes.push(Bytecode::double(
+                    Opcode::MakeStruct,
+                    dst_op,
+                    Operand::new_immd(*layout as isize),
+                ));
             }
             MirInstKind::MakeStructField {
                 object,
-                field,
+                layout,
+                slot,
                 value,
             } => {
                 let object_op = self.gen_operand(object, ctx)?;
-                let field_op = self.gen_const_operand(*field, ctx)?;
+                let packed = field_access_operand(*layout, *slot)?;
                 let value_op = self.gen_operand(value, ctx)?;
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeStructField,
                     object_op,
-                    field_op,
+                    packed,
                     value_op,
+                ));
+            }
+            MirInstKind::FieldGet {
+                dst,
+                object,
+                layout,
+                slot,
+            } => {
+                let dst_op = self.gen_value_operand(*dst)?;
+                let object_op = self.gen_operand(object, ctx)?;
+                let packed = field_access_operand(*layout, *slot)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::FieldGet,
+                    dst_op,
+                    object_op,
+                    packed,
+                ));
+            }
+            MirInstKind::FieldSet {
+                object,
+                layout,
+                slot,
+                value,
+            } => {
+                let object_op = self.gen_operand(object, ctx)?;
+                let value_op = self.gen_operand(value, ctx)?;
+                let packed = field_access_operand(*layout, *slot)?;
+                self.codes.push(Bytecode::triple(
+                    Opcode::FieldSet,
+                    object_op,
+                    value_op,
+                    packed,
                 ));
             }
             MirInstKind::MakeEnum { dst, tag, fields } => {
@@ -968,6 +1009,21 @@ fn mir_range_op_to_opcode(op: MirRangeOp) -> Opcode {
     }
 }
 
+/// 校验并打包 `(layout_id, slot)` 为字段访问立即数。
+fn field_access_operand(layout: u32, slot: usize) -> Result<Operand, String> {
+    if layout as usize >= MAX_STRUCT_LAYOUTS {
+        return Err(format!(
+            "struct layout id {layout} exceeds packed field-access encoding"
+        ));
+    }
+    if slot >= MAX_STRUCT_FIELDS {
+        return Err(format!(
+            "struct field slot {slot} exceeds packed field-access encoding"
+        ));
+    }
+    Ok(Operand::new_immd(encode_field_access(layout, slot)))
+}
+
 /// 把 `MirModule` 完整编译成 `bytecode::Module`（常量池、符号表、指令流、
 /// 调试信息）。这是新编译主线的最终产物组装入口。
 pub fn compile_module(module: &MirModule) -> Result<Module, String> {
@@ -1077,6 +1133,20 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
             .env_names
             .iter()
             .map(|name| Arc::from(name.as_str()))
+            .collect(),
+        struct_layouts: module
+            .struct_layouts
+            .iter()
+            .enumerate()
+            .map(|(id, layout)| StructLayout {
+                id: id as u32,
+                name: Arc::from(layout.name.as_str()),
+                fields: layout
+                    .fields
+                    .iter()
+                    .map(|field| Arc::from(field.as_str()))
+                    .collect(),
+            })
             .collect(),
         instructions,
         debug_instructions,

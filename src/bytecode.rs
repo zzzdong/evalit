@@ -33,6 +33,44 @@ impl fmt::Display for SourceLocation {
     }
 }
 
+/// 脚本 `struct` 的固定字段布局（编译期确定，字段按名称升序）。
+///
+/// `id` 是 `Module.struct_layouts` 的下标，也是 `FieldGet/FieldSet` 操作数中
+/// 打包的布局标识；`StructObject` 持有 `Arc<StructLayout>`，字段值按 `slot`
+/// 存放在连续槽位中。
+#[derive(Debug, Clone)]
+pub struct StructLayout {
+    pub id: u32,
+    pub name: Arc<str>,
+    pub fields: Vec<Arc<str>>,
+}
+
+impl StructLayout {
+    /// 按字段名查槽位（线性扫描；脚本 struct 字段数通常很小）。
+    pub fn slot(&self, field: &str) -> Option<usize> {
+        self.fields.iter().position(|name| name.as_ref() == field)
+    }
+}
+
+/// 字段访问操作数打包：高 16 位 layout id，低 16 位 slot。
+pub const FIELD_ACCESS_SLOT_BITS: u32 = 16;
+pub const FIELD_ACCESS_SLOT_MASK: isize = (1 << FIELD_ACCESS_SLOT_BITS) - 1;
+pub const MAX_STRUCT_LAYOUTS: usize = 1 << FIELD_ACCESS_SLOT_BITS;
+pub const MAX_STRUCT_FIELDS: usize = 1 << FIELD_ACCESS_SLOT_BITS;
+
+/// 打包 `layout_id` 与 `slot` 成一个立即数操作数。
+pub fn encode_field_access(layout_id: u32, slot: usize) -> isize {
+    ((layout_id as isize) << FIELD_ACCESS_SLOT_BITS) | (slot as isize)
+}
+
+/// 解包字段访问立即数，返回 `(layout_id, slot)`。
+pub fn decode_field_access(packed: isize) -> (u32, usize) {
+    (
+        (packed >> FIELD_ACCESS_SLOT_BITS) as u32,
+        (packed & FIELD_ACCESS_SLOT_MASK) as usize,
+    )
+}
+
 /// 编译产物。
 ///
 /// 预留（本轮不实现，位置先钉住）：
@@ -50,6 +88,8 @@ pub struct Module {
     pub function_names: BTreeMap<String, FunctionId>,
     /// `LoadEnv` 槽位表：下标即操作数，元素为环境变量名；VM 启动时按名字预物化。
     pub env_names: Vec<Arc<str>>,
+    /// 脚本 `struct` 的固定布局表；下标即 layout id。
+    pub struct_layouts: Vec<StructLayout>,
     pub instructions: Vec<Bytecode>,
     /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
     pub debug_instructions: BTreeMap<usize, String>,
@@ -85,6 +125,7 @@ impl Module {
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
             env_names: Vec::new(),
+            struct_layouts: Vec::new(),
             instructions,
             debug_instructions: BTreeMap::new(),
             source: None,
@@ -359,6 +400,10 @@ pub enum Opcode {
     PropGet,
     /// prop_set obj, prop, value
     PropSet,
+    /// field_get dst, obj, packed(layout_id, slot) — 脚本封闭 struct 的字段槽读取
+    FieldGet,
+    /// field_set obj, value, packed(layout_id, slot) — 脚本封闭 struct 的字段槽写入
+    FieldSet,
     /// call_method dst, obj, method_id, argc
     ///
     /// `method_id` 是编译期解析好的内建方法 id（见 `runtime::vm::builtin`），
@@ -432,6 +477,8 @@ impl fmt::Display for Opcode {
             Opcode::Trap => write!(f, "trap"),
             Opcode::PropGet => write!(f, "prop_get"),
             Opcode::PropSet => write!(f, "prop_set"),
+            Opcode::FieldGet => write!(f, "field_get"),
+            Opcode::FieldSet => write!(f, "field_set"),
             Opcode::CallMethod => write!(f, "call_method"),
             Opcode::MakeFuncObj => write!(f, "make_func_obj"),
             Opcode::LoadCapture => write!(f, "load_capture"),

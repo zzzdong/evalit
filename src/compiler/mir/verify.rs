@@ -87,6 +87,19 @@ pub enum MirVerifyError {
         slot: usize,
         len: usize,
     },
+    InvalidStructLayout {
+        function: u32,
+        block: u32,
+        layout: u32,
+        len: usize,
+    },
+    InvalidStructSlot {
+        function: u32,
+        block: u32,
+        layout: u32,
+        slot: usize,
+        len: usize,
+    },
     InvalidFunctionRef {
         function: u32,
         block: u32,
@@ -253,6 +266,25 @@ impl fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "MIR verify: function {function} block {block}: env slot {slot} is outside env_names (len {len})"
+            ),
+            MirVerifyError::InvalidStructLayout {
+                function,
+                block,
+                layout,
+                len,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: struct layout {layout} is outside struct_layouts (len {len})"
+            ),
+            MirVerifyError::InvalidStructSlot {
+                function,
+                block,
+                layout,
+                slot,
+                len,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: field slot {slot} is outside layout {layout} (fields {len})"
             ),
             MirVerifyError::InvalidFunctionRef {
                 function,
@@ -799,6 +831,8 @@ fn required_effects(kind: &MirInstKind) -> crate::compiler::mir::inst::Effects {
         | MirInstKind::Binary { .. }
         | MirInstKind::ArrayPush { .. }
         | MirInstKind::MakeStructField { .. }
+        | MirInstKind::FieldGet { .. }
+        | MirInstKind::FieldSet { .. }
         | MirInstKind::EnumField { .. } => Effects::THROW,
         MirInstKind::CallDirect { .. }
         | MirInstKind::CallIndirect { .. }
@@ -963,6 +997,44 @@ fn check_block_target<'a>(
             block: block.id.as_u32(),
             target: target.as_u32(),
         })
+}
+
+fn check_struct_layout(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    layout: u32,
+) -> MirVerifyResult {
+    if layout as usize >= module.struct_layouts.len() {
+        return Err(MirVerifyError::InvalidStructLayout {
+            function: function_id,
+            block: block.id.as_u32(),
+            layout,
+            len: module.struct_layouts.len(),
+        });
+    }
+    Ok(())
+}
+
+fn check_struct_field(
+    module: &MirModule,
+    function_id: u32,
+    block: &MirBlock,
+    layout: u32,
+    slot: usize,
+) -> MirVerifyResult {
+    check_struct_layout(module, function_id, block, layout)?;
+    let fields = module.struct_layouts[layout as usize].fields.len();
+    if slot >= fields {
+        return Err(MirVerifyError::InvalidStructSlot {
+            function: function_id,
+            block: block.id.as_u32(),
+            layout,
+            slot,
+            len: fields,
+        });
+    }
+    Ok(())
 }
 
 fn constant_must_be_string(
@@ -1226,16 +1298,36 @@ fn check_inst_refs(
             check_operand(object)?;
             check_operand(range)?;
         }
-        MirInstKind::MakeStruct { name, .. } => {
-            constant_must_be_string(module, function_id, block, *name)?;
+        MirInstKind::MakeStruct { layout, .. } => {
+            check_struct_layout(module, function_id, block, *layout)?;
         }
         MirInstKind::MakeStructField {
             object,
-            field,
+            layout,
+            slot,
             value,
         } => {
             check_operand(object)?;
-            constant_must_be_string(module, function_id, block, *field)?;
+            check_struct_field(module, function_id, block, *layout, *slot)?;
+            check_operand(value)?;
+        }
+        MirInstKind::FieldGet {
+            object,
+            layout,
+            slot,
+            ..
+        } => {
+            check_operand(object)?;
+            check_struct_field(module, function_id, block, *layout, *slot)?;
+        }
+        MirInstKind::FieldSet {
+            object,
+            layout,
+            slot,
+            value,
+        } => {
+            check_operand(object)?;
+            check_struct_field(module, function_id, block, *layout, *slot)?;
             check_operand(value)?;
         }
         MirInstKind::MakeEnum { tag, fields, .. } => {

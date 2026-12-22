@@ -886,7 +886,13 @@ impl Object {
                     property: property.to_string(),
                 }),
             },
-            Object::Struct(st) => Ok(st.get_field(property).unwrap_or(Value::Null)),
+            Object::Struct(st) => match st.get_field(property) {
+                Some(value) => Ok(value),
+                None => Err(RuntimeError::MissingProperty {
+                    object: st.type_name().to_string(),
+                    property: property.to_string(),
+                }),
+            },
             Object::Table(table) => Ok(table.get_string(property)),
             Object::Enum(_) => Err(RuntimeError::MissingProperty {
                 object: "Enum".to_string(),
@@ -910,10 +916,7 @@ impl Object {
                 obj.set_property(property.to_string(), value);
                 Ok(())
             }
-            Object::Struct(st) => {
-                st.make_field(property.to_string(), value);
-                Ok(())
-            }
+            Object::Struct(st) => st.set_field(property, value),
             Object::Table(table) => table.set_string(property, value),
             Object::Enum(_) => Err(RuntimeError::MissingPropertySetter {
                 object: "Enum".to_string(),

@@ -431,28 +431,61 @@ pub trait InstBuilder {
         dst
     }
 
-    fn make_struct(&mut self, name: &str, fields: Vec<(String, MirOperand)>) -> MirOperand {
+    /// 注册/复用脚本 struct 布局，返回 layout id。
+    fn struct_layout(&mut self, name: &str, fields: &[String]) -> u32 {
+        self.module_mut().intern_struct_layout(name, fields)
+    }
+
+    /// 按固定布局构造 struct：先分配槽位，再按 `(slot, value)` 写入所有字段。
+    fn make_struct(&mut self, layout: u32, fields: Vec<(usize, MirOperand)>) -> MirOperand {
         let object = self.alloc();
-        let name_id = self.name_constant(name);
         self.emit_inst(
             MirInstKind::MakeStruct {
                 dst: operand_value(&object),
-                name: name_id,
+                layout,
             },
             Effects::GC,
         );
-        for (field, value) in fields {
-            let field_id = self.name_constant(&field);
+        for (slot, value) in fields {
             self.emit_inst(
                 MirInstKind::MakeStructField {
                     object,
-                    field: field_id,
+                    layout,
+                    slot,
                     value,
                 },
                 Effects::THROW,
             );
         }
         object
+    }
+
+    /// 脚本封闭 struct 字段槽读取。
+    fn field_get(&mut self, object: MirOperand, layout: u32, slot: usize) -> MirOperand {
+        let dst = self.alloc();
+        self.emit_inst(
+            MirInstKind::FieldGet {
+                dst: operand_value(&dst),
+                object,
+                layout,
+                slot,
+            },
+            Effects::THROW,
+        );
+        dst
+    }
+
+    /// 脚本封闭 struct 字段槽写入。
+    fn field_set(&mut self, object: MirOperand, layout: u32, slot: usize, value: MirOperand) {
+        self.emit_inst(
+            MirInstKind::FieldSet {
+                object,
+                layout,
+                slot,
+                value,
+            },
+            Effects::THROW,
+        );
     }
 
     fn make_enum(&mut self, tag: &str, fields: Vec<MirOperand>) -> MirOperand {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::syntax::*;
-use super::typing::{TypeContext, VariantFieldTypes};
+use super::typing::{PropertyAccessKey, ResolvedProperty, TypeContext, TypeDef, VariantFieldTypes};
 use crate::Environment;
 use crate::compiler::mir::builder::{InstBuilder, MirBuilder};
 use crate::compiler::mir::ids::{MirBlockId as BlockId, MirFunctionId as FunctionId};
@@ -40,6 +40,8 @@ pub struct ASTLower<'a> {
     discovered_captures: Vec<(String, Value)>,
     /// 捕获发现阶段不向 Module 声明/定义函数，避免留下未使用的临时函数。
     discover_only: bool,
+    /// 类型检查产出的静态属性解析（已知 struct 接收者 → layout/slot）。
+    property_resolutions: Option<&'a BTreeMap<PropertyAccessKey, ResolvedProperty>>,
 }
 
 impl<'a> ASTLower<'a> {
@@ -58,7 +60,25 @@ impl<'a> ASTLower<'a> {
             outer_symbols: None,
             discovered_captures: Vec::new(),
             discover_only: false,
+            property_resolutions: None,
         }
+    }
+
+    /// 传递类型检查阶段的静态属性解析表（嵌套函数/闭包 lowering 共用）。
+    pub fn with_property_resolutions(
+        mut self,
+        resolutions: &'a BTreeMap<PropertyAccessKey, ResolvedProperty>,
+    ) -> Self {
+        self.property_resolutions = Some(resolutions);
+        self
+    }
+
+    fn with_property_resolutions_opt(
+        mut self,
+        resolutions: Option<&'a BTreeMap<PropertyAccessKey, ResolvedProperty>>,
+    ) -> Self {
+        self.property_resolutions = resolutions;
+        self
     }
 
     pub fn with_outer_symbols(mut self, symbols: SymbolTable<Variable>) -> Self {
@@ -500,8 +520,22 @@ impl<'a> ASTLower<'a> {
                 let actual = self.builder.type_tag(value);
                 let condition = self.builder.binop(MirBinaryOp::Equal, actual, expected);
                 self.lower_condition_or_fail(condition, fail);
+                // 脚本 struct 的字段模式直接按固定布局槽读取；动态/开放结构体回退 PropGet。
+                let layout_fields: Vec<String> = match self.type_cx.get_type_def(&pattern.name) {
+                    Some(TypeDef::Struct(def)) => def.fields.keys().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                let layout = if layout_fields.is_empty() {
+                    None
+                } else {
+                    Some(self.builder.struct_layout(&pattern.name, &layout_fields))
+                };
                 for field in &pattern.fields {
-                    let field_value = self.builder.get_property(value, &field.name);
+                    let slot = layout_fields.iter().position(|name| name == &field.name);
+                    let field_value = match (layout, slot) {
+                        (Some(layout), Some(slot)) => self.builder.field_get(value, layout, slot),
+                        _ => self.builder.get_property(value, &field.name),
+                    };
                     self.lower_pattern_tests(&field.pattern, field_value, bindings, fail);
                 }
             }
@@ -610,7 +644,8 @@ impl<'a> ASTLower<'a> {
                 self.env,
                 self.type_cx,
             )
-            .with_outer_symbols(outer);
+            .with_outer_symbols(outer)
+            .with_property_resolutions_opt(self.property_resolutions);
 
             let entry = func_lower.create_block("fn");
             func_lower.builder.set_entry(entry);
@@ -659,7 +694,8 @@ impl<'a> ASTLower<'a> {
                 self.env,
                 self.type_cx,
             )
-            .with_outer_symbols(outer);
+            .with_outer_symbols(outer)
+            .with_property_resolutions_opt(self.property_resolutions);
 
             let entry = func_lower.create_block("fn");
             func_lower.builder.set_entry(entry);
@@ -688,7 +724,8 @@ impl<'a> ASTLower<'a> {
             SymbolTable::new(),
             self.env,
             self.type_cx,
-        );
+        )
+        .with_property_resolutions_opt(self.property_resolutions);
 
         let entry = func_lower.create_block("fn");
         func_lower.builder.set_entry(entry);
@@ -731,6 +768,28 @@ impl<'a> ASTLower<'a> {
             let values = captures.into_iter().map(|(_, value)| value).collect();
             self.builder.make_closure(func_id, values)
         }
+    }
+
+    /// 查询某属性访问是否被静态解析为脚本 struct 字段槽。
+    fn resolved_property(&self, receiver: Span, property: &str) -> Option<ResolvedProperty> {
+        self.property_resolutions.and_then(|table| {
+            table
+                .get(&(receiver.start, receiver.end, property.to_string()))
+                .cloned()
+        })
+    }
+
+    /// 取得（并按确定字段顺序注册）脚本 struct 的 layout id。
+    fn struct_layout_id(&mut self, struct_name: &str) -> u32 {
+        let fields: Vec<String> = match self.type_cx.get_type_def(struct_name) {
+            Some(TypeDef::Struct(def)) => def.fields.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        self.builder.struct_layout(struct_name, &fields)
+    }
+
+    fn needs_field_access(&self, receiver: Span, property: &str) -> Option<ResolvedProperty> {
+        self.resolved_property(receiver, property)
     }
 
     fn lower_expression(&mut self, expr: ExpressionNode) -> Value {
@@ -800,8 +859,13 @@ impl<'a> ASTLower<'a> {
 
     fn lower_get_property(&mut self, expr: PropertyGetExpression) -> Value {
         let PropertyGetExpression { object, property } = expr;
+        let receiver_span = object.span();
 
         let object = self.lower_expression(*object);
+        if let Some(resolved) = self.needs_field_access(receiver_span, &property) {
+            let layout = self.struct_layout_id(&resolved.struct_name);
+            return self.builder.field_get(object, layout, resolved.slot);
+        }
 
         self.builder.get_property(object, &property)
     }
@@ -812,12 +876,18 @@ impl<'a> ASTLower<'a> {
             property,
             value,
         } = expr;
+        let receiver_span = object.span();
 
         // 求值顺序：object → value。
         let object = self.lower_expression(*object);
         let value = self.lower_expression(*value);
 
-        self.builder.set_property(object, &property, value);
+        if let Some(resolved) = self.needs_field_access(receiver_span, &property) {
+            let layout = self.struct_layout_id(&resolved.struct_name);
+            self.builder.field_set(object, layout, resolved.slot, value);
+        } else {
+            self.builder.set_property(object, &property, value);
+        }
 
         value
     }
@@ -842,14 +912,18 @@ impl<'a> ASTLower<'a> {
 
         if let Some((_, struct_def)) = self.type_cx.resolve_struct_path(&path) {
             let struct_name = struct_def.name.clone();
-            let decl_fields: Vec<String> = struct_def.fields.keys().cloned().collect();
-            for field in decl_fields {
-                if !positions.contains_key(&field) {
-                    positions.insert(field.clone(), ordered.len());
-                    ordered.push((field, self.builder.constant_operand(MirConstant::Null)));
+            let layout_fields: Vec<String> = struct_def.fields.keys().cloned().collect();
+            let layout = self.builder.struct_layout(&struct_name, &layout_fields);
+            // 字段值已按源码顺序求值；这里按固定布局的 slot 顺序收集，缺失字段填 null。
+            let null = self.builder.constant_operand(MirConstant::Null);
+            let mut values: Vec<Value> = layout_fields.iter().map(|_| null).collect();
+            for (name, value) in ordered {
+                if let Some(slot) = layout_fields.iter().position(|field| field == &name) {
+                    values[slot] = value;
                 }
             }
-            return self.builder.make_struct(&struct_name, ordered);
+            let fields: Vec<(usize, Value)> = values.into_iter().enumerate().collect();
+            return self.builder.make_struct(layout, fields);
         }
 
         let (enum_name, variant_name, field_names): (String, String, Vec<String>) =
@@ -1008,11 +1082,27 @@ impl<'a> ASTLower<'a> {
                 result
             }
             Expression::PropertyGet(prop) => {
+                let receiver_span = prop.object.span();
+                let resolved = self.needs_field_access(receiver_span, &prop.property);
+                let layout = resolved
+                    .as_ref()
+                    .map(|resolved| self.struct_layout_id(&resolved.struct_name));
                 let object = self.lower_expression(*prop.object);
-                let old = self.builder.get_property(object, &prop.property);
+                let old = match (resolved.as_ref(), layout) {
+                    (Some(resolved), Some(layout)) => {
+                        self.builder.field_get(object, layout, resolved.slot)
+                    }
+                    _ => self.builder.get_property(object, &prop.property),
+                };
                 let rhs = self.lower_expression(*value);
                 let result = self.builder.binop(mir_op, old, rhs);
-                self.builder.set_property(object, &prop.property, result);
+                match (resolved.as_ref(), layout) {
+                    (Some(resolved), Some(layout)) => {
+                        self.builder
+                            .field_set(object, layout, resolved.slot, result);
+                    }
+                    _ => self.builder.set_property(object, &prop.property, result),
+                }
                 result
             }
             Expression::IndexGet(index) => {

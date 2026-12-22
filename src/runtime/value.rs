@@ -128,7 +128,7 @@ impl Value {
                 Object::Map(map) => Some(map.entries().collect()),
                 Object::Table(table) => Some(table.string_entries()),
                 Object::Ordinary(obj) => Some(obj.properties()),
-                Object::Struct(st) => Some(st.entries().collect()),
+                Object::Struct(st) => Some(st.entries()),
                 _ => None,
             },
             _ => None,
