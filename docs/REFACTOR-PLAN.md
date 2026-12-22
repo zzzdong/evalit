@@ -2,6 +2,8 @@
 
 > 状态：**P0/P1 全部完成**（P0 全量；P1-A~P1-H 已完成；P0-D/E/G 的剩余项分别并入 P1-C/P1-H）。逐项记录与偏差见 `docs/REFACTOR-LOG.md`。
 >
+> 历史说明（2026-12-22）：本文 P0-B 中的“有预算 `poll_run` / 预算 self-wake”已被 await-only yield 取代（移除 `PollBudget`），当前契约以 `docs/ASYNC-DESIGN.md` 与 `AGENTS.md` 为准；本文其余内容保留为历史计划记录。
+>
 > 关联：`AGENTS.md`（架构事实）、`docs/ASYNC-DESIGN.md`（async 目标设计）、`docs/GC-DESIGN.md`、`docs/TESTING.md`、`docs/TODO.md`。
 
 ## 1. 合并结论：async 设计与 P0/P1 能否融合

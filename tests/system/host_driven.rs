@@ -35,7 +35,7 @@ fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
 }
 
 /// await-only yield：无 await 的 CPU 脚本在 `Session::poll` 中一次跑完，不产生
-/// 预算 self-wake；只有等待 host awaitable 时才会 `Pending`（见下方手动驱动用例）。
+/// self-wake；只有等待 host awaitable 时才会 `Pending`（见下方手动驱动用例）。
 #[test]
 fn session_poll_runs_cpu_script_to_completion_without_self_wake() {
     let script = Script::compile(

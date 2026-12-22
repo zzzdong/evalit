@@ -562,3 +562,33 @@
     `eval`，且每个 chunk 初始化 4096 个占位 Slot/Box；CI 为单命令运行，必要时可拆子集或减少占位分配）；
     无新增 unsafe 语义面，`Heap` 仍保持 `Send`（`Vec<Box<Chunk>>`）；若未来真正释放槽位内存、引入
     `&mut Slot` 遍历或改回会移动 `Chunk` 的容器，必须重审 `try_slot`/句柄契约。
+
+- await-only yield：移除 `PollBudget`/每指令预算检查（2026-12-22）。
+  - **提交**：`6e73d13`。`VM::poll_run(cx)`、`Session::poll(cx)`、`run_async`/`run`/`Session::run`
+    不再接收指令预算；删除 `PollBudget`/`DEFAULT_POLL_BUDGET` 与主循环的 `executed >= budget.steps`
+    检查；`Pending` 只表示等待未完成 host awaitable（登记 waker、不 self-wake），无 await 的 CPU
+    执行在一次 poll 内跑到完成/错误。`run` 不再使用 `PollBudget::steps(usize::MAX)` 哨兵。
+  - **背景/裁决**：P0-B 曾把预算作为“纯 CPU 循环每 N 条指令 self-wake 让出”的协作抢占机制；
+    当前 async 定位是单 VM 单活动状态、只在 `await` host awaitable 时挂起、不做脚本任务调度。
+    用户裁决按 await-only yield 删除：CPU 密集脚本改用 `run_blocking` + `spawn_blocking`，或由
+    VM 的 `with_timeout` / `with_step_limit` 限制；`tokio::timeout` 等宿主层超时只对等待 host
+    awaitable 的脚本生效，不再抢占纯 CPU 段。
+  - **测试**：`poll_run_respects_budget_and_self_wakes` 改写为
+    `poll_run_runs_cpu_script_to_completion_without_self_wake`；
+    `session_survives_budgeted_polls_and_completes` 改写为
+    `session_poll_runs_cpu_script_to_completion_without_self_wake`（断言无 await 时一次 `Ready`、
+    不 self-wake，完成后再次 poll 报错）；等待 host awaitable 的 `Pending`/手动 waker/取消用例继续
+    覆盖唤醒与单活动约束。测试总数仍为 570，基线仅更新这两条 test ID。
+  - **验证**：`cargo test --all-targets --no-fail-fast` **570 passed**（lib 175 / correctness 38 /
+    feature 153 / performance 24+2 ignored / regression 40 / smoke 13 / system 127）；
+    `cargo test --no-default-features`、`cargo test --doc`、`cargo test --test performance -- --ignored`、
+    `cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`EVALIT_ARTIFACT=1
+    tools/run-tests.sh all,lib` 570 条，`compare_artifacts.py` 对更新后的基线无回退；README 100.00%。
+  - **文档**：`AGENTS.md` 异步章节（`poll_run(cx)`/`Session::poll(cx)`/await-only yield）、
+    `docs/ASYNC-DESIGN.md` 6.3/6.4/7.3/7.4/I2/测试矩阵、`docs/TODO.md` 里程碑与基线说明、
+    `docs/README.md` 基线描述、`docs/test-baseline.jsonl`。
+  - **偏差/后续**：`docs/REFACTOR-PLAN.md` 与 `docs/REFACTOR-LOG.md` 旧条目中的“有预算
+    `poll_run`/`PollBudget`”保留为历史记录；当前契约以 `AGENTS.md`/`docs/ASYNC-DESIGN.md` 为准。
+    本次只删控制流，无 unsafe/GC/存储布局变更，未重跑 Miri；CI advisory 的 Miri/ASan 继续运行。
+    若未来确实需要“无 await 时也能被宿主抢占 CPU”，再以显式 budgeted poll 或安全点预算加回，
+    不默认把每指令预算放回所有路径。
