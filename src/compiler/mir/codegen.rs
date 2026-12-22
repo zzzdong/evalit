@@ -361,11 +361,13 @@ impl MirCodegen {
                     }
                 }
             }
-            MirInstKind::LoadEnv { dst, name } => {
+            MirInstKind::LoadEnv { dst, slot } => {
                 let dst_op = self.gen_value_operand(*dst)?;
-                let name_op = self.gen_const_operand(*name, ctx)?;
-                self.codes
-                    .push(Bytecode::double(Opcode::LoadEnv, dst_op, name_op));
+                self.codes.push(Bytecode::double(
+                    Opcode::LoadEnv,
+                    dst_op,
+                    Operand::new_immd(*slot as isize),
+                ));
             }
             MirInstKind::LoadCapture { dst, index } => {
                 let dst_op = self.gen_value_operand(*dst)?;
@@ -1071,6 +1073,11 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         symtab,
         param_counts,
         function_names,
+        env_names: module
+            .env_names
+            .iter()
+            .map(|name| Arc::from(name.as_str()))
+            .collect(),
         instructions,
         debug_instructions,
         source: None,

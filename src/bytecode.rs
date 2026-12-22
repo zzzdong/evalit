@@ -48,6 +48,8 @@ pub struct Module {
     pub param_counts: BTreeMap<FunctionId, usize>,
     /// 脚本函数名 → `FunctionId`（宿主按名字调用脚本函数；闭包/匿名函数无名字，不在表里）。
     pub function_names: BTreeMap<String, FunctionId>,
+    /// `LoadEnv` 槽位表：下标即操作数，元素为环境变量名；VM 启动时按名字预物化。
+    pub env_names: Vec<Arc<str>>,
     pub instructions: Vec<Bytecode>,
     /// 编译期调试信息（MIR 指令/终结符文本），仅用于调试输出。
     pub debug_instructions: BTreeMap<usize, String>,
@@ -82,6 +84,7 @@ impl Module {
             symtab,
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
+            env_names: Vec::new(),
             instructions,
             debug_instructions: BTreeMap::new(),
             source: None,

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::thread;
 
 use evalit::{
-    CompileErrorKind, Environment, Error, Module, OwnedValue, RuntimeError, Script, compile,
+    CompileErrorKind, Environment, Error, Module, OwnedValue, RuntimeError, Script, Session,
+    compile,
 };
 
 use crate::support::{expect_compile_error, run_module};
@@ -38,6 +39,21 @@ fn runtime_failures_surface_as_runtime_errors() {
     let err = run_module(module, Environment::new()).unwrap_err();
     assert!(
         matches!(err.inner(), RuntimeError::Overflow),
+        "unexpected runtime error: {err:?}"
+    );
+}
+
+/// 编译期环境有某个全局、运行期环境没有时：`LoadEnv` 的槽位为缺失，
+/// 执行到它报 `undefined variable`，而不是 panic 或读到别的槽。
+#[test]
+fn a_global_missing_from_the_runtime_environment_is_undefined() {
+    let compile_env = Environment::new().with_variable("value", 1i64);
+    let module = compile("return value;", &compile_env).expect("compiles");
+    let mut session = Session::new(module, Environment::new()).expect("valid session");
+    let err = session.run_blocking().unwrap_err();
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("undefined variable"),
         "unexpected runtime error: {err:?}"
     );
 }

@@ -165,11 +165,11 @@ pub trait InstBuilder {
 
     fn load_external_variable(&mut self, name: String) -> MirOperand {
         let dst = self.alloc();
-        let name = self.name_constant(&name);
+        let slot = self.module_mut().intern_env_slot(&name);
         self.emit_inst(
             MirInstKind::LoadEnv {
                 dst: operand_value(&dst),
-                name,
+                slot,
             },
             Effects::THROW,
         );

@@ -242,11 +242,8 @@ pub enum MirInstKind {
         dst: MirValueId,
         constant: MirConstantId,
     },
-    /// dst = load_env name
-    LoadEnv {
-        dst: MirValueId,
-        name: MirConstantId,
-    },
+    /// dst = load_env slot（环境变量槽位，见 `MirModule::env_names`）
+    LoadEnv { dst: MirValueId, slot: usize },
     /// dst = load_capture index
     LoadCapture { dst: MirValueId, index: usize },
     /// dst = load_current_closure（当前帧绑定的闭包对象）
@@ -407,7 +404,7 @@ impl fmt::Display for MirInstKind {
             MirInstKind::LoadConst { dst, constant } => {
                 write!(f, "{dst} = load_const c{constant}")
             }
-            MirInstKind::LoadEnv { dst, name } => write!(f, "{dst} = load_env c{name}"),
+            MirInstKind::LoadEnv { dst, slot } => write!(f, "{dst} = load_env #{slot}"),
             MirInstKind::LoadCapture { dst, index } => {
                 write!(f, "{dst} = load_capture {index}")
             }

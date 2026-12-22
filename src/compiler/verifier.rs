@@ -56,6 +56,8 @@ pub enum VerifyError {
     UnsupportedOperand { pc: usize, operand: Operand },
     /// 常量池下标越界。
     InvalidConstantIndex { pc: usize, index: isize, len: usize },
+    /// 环境槽位下标越界。
+    InvalidEnvSlot { pc: usize, slot: isize, len: usize },
     /// 调用了符号表中不存在的函数 id。
     UnknownFunction { pc: usize, function: u32 },
 }
@@ -102,6 +104,12 @@ impl fmt::Display for VerifyError {
                 write!(
                     f,
                     "pc {pc}: constant index {index} is outside the pool (len {len})"
+                )
+            }
+            VerifyError::InvalidEnvSlot { pc, slot, len } => {
+                write!(
+                    f,
+                    "pc {pc}: env slot {slot} is outside env_names (len {len})"
                 )
             }
             VerifyError::UnknownFunction { pc, function } => {
@@ -254,7 +262,17 @@ impl<'a> Verifier<'a> {
         };
 
         match opcode {
-            Opcode::LoadConst | Opcode::LoadEnv => check_constant(operands[1])?,
+            Opcode::LoadConst => check_constant(operands[1])?,
+            Opcode::LoadEnv => {
+                let slot = expect_immd(pc, operands[1])?;
+                if slot < 0 || slot as usize >= self.module.env_names.len() {
+                    return Err(VerifyError::InvalidEnvSlot {
+                        pc,
+                        slot,
+                        len: self.module.env_names.len(),
+                    });
+                }
+            }
             // PropGet: dst, object, prop_const；PropSet / MakeStructField 的
             // 常量在 operands[1]，operands[2] 是值寄存器。
             Opcode::PropGet => check_constant(operands[2])?,
@@ -647,6 +665,7 @@ mod tests {
             symtab: BTreeMap::new(),
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
+            env_names: Vec::new(),
             instructions,
             debug_instructions: Default::default(),
             source: None,
@@ -668,6 +687,7 @@ mod tests {
             symtab,
             param_counts: BTreeMap::new(),
             function_names: BTreeMap::new(),
+            env_names: Vec::new(),
             instructions,
             debug_instructions: Default::default(),
             source: None,

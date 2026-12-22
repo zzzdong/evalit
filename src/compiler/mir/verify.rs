@@ -81,6 +81,12 @@ pub enum MirVerifyError {
         constant: u32,
         expected: &'static str,
     },
+    InvalidEnvSlot {
+        function: u32,
+        block: u32,
+        slot: usize,
+        len: usize,
+    },
     InvalidFunctionRef {
         function: u32,
         block: u32,
@@ -238,6 +244,15 @@ impl fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "MIR verify: function {function} block {block}: constant {constant} must be {expected}"
+            ),
+            MirVerifyError::InvalidEnvSlot {
+                function,
+                block,
+                slot,
+                len,
+            } => write!(
+                f,
+                "MIR verify: function {function} block {block}: env slot {slot} is outside env_names (len {len})"
             ),
             MirVerifyError::InvalidFunctionRef {
                 function,
@@ -1110,8 +1125,15 @@ fn check_inst_refs(
         MirInstKind::LoadConst { constant, .. } => {
             check_constant_in_range(module, function_id, block, *constant)?;
         }
-        MirInstKind::LoadEnv { name, .. } => {
-            constant_must_be_string(module, function_id, block, *name)?;
+        MirInstKind::LoadEnv { slot, .. } => {
+            if *slot >= module.env_names.len() {
+                return Err(MirVerifyError::InvalidEnvSlot {
+                    function: function_id,
+                    block: block.id.as_u32(),
+                    slot: *slot,
+                    len: module.env_names.len(),
+                });
+            }
         }
         MirInstKind::LoadCapture { .. } => {}
         MirInstKind::LoadCurrentClosure { .. } => {}

@@ -222,6 +222,12 @@ pub struct VM {
     /// （手写/稀疏 `Module` 或函数数超过扁平表上限）。
     function_entries: Vec<Option<usize>>,
     function_param_counts: Vec<Option<usize>>,
+    /// 环境槽位（下标与 `Module.env_names` 对齐）：启动时按名字从 `env`
+    /// 预物化，`LoadEnv` 直接读槽；函数型全局只分配一次 `NativeFunction`
+    /// 对象并在这里保持身份稳定（同时是 GC 根）。
+    env_slots: Vec<Option<Value>>,
+    /// 环境变量名 → 槽位下标（`Session::set_global` 同步更新已编译的槽）。
+    env_slot_indices: BTreeMap<String, usize>,
     /// 根栈：内建方法回调等同步重入期间用 `VM::root` 钉住的对象。
     roots: RootStack,
     /// 内建回调（pcall / 数组高阶方法）的显式续体栈；最内层在末尾。
@@ -258,6 +264,12 @@ impl VM {
         let mut heap = Heap::new();
         let global_obj = heap.alloc(Object::Ordinary(super::object::OrdinaryObject::new()));
         let (function_entries, function_param_counts) = build_function_tables(&program);
+        let env_slot_indices: BTreeMap<String, usize> = program
+            .env_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.to_string(), index))
+            .collect();
         Self {
             state: State::new(),
             program,
@@ -267,6 +279,8 @@ impl VM {
             function_cache: BTreeMap::new(),
             function_entries,
             function_param_counts,
+            env_slots: Vec::new(),
+            env_slot_indices,
             roots: root::new_root_stack(),
             continuations: Vec::new(),
             step_limit: None,
@@ -949,7 +963,34 @@ impl VM {
             let value = (deferred.factory())(self)?;
             self.env.set_value(&name, value);
         }
+        self.prepare_env_slots()?;
         self.prepared = true;
+        Ok(())
+    }
+
+    /// 按 `Module.env_names` 把环境变量预物化为槽位值：
+    /// - 普通值克隆到槽（保持与 `env` 同步）；
+    /// - 函数型全局分配**一次** `NativeFunction` GC 对象并缓存，后续 `LoadEnv`
+    ///   只克隆 Gc 句柄（旧实现每次 `LoadEnv` 都 `heap.alloc` 一个新对象）；
+    /// - 环境缺失的槽保持 `None`，执行到对应 `LoadEnv` 时报 `undefined variable`。
+    ///
+    /// 注意：槽位边构建边写入 `self.env_slots`，`VMRoots` 会追踪已写入的槽，
+    /// 因此过程中触发 GC 不会回收前面刚分配的函数对象。
+    fn prepare_env_slots(&mut self) -> Result<(), RuntimeError> {
+        let names = self.program.env_names.clone();
+        self.env_slots = vec![None; names.len()];
+        for (index, name) in names.iter().enumerate() {
+            let value = match self.env.get(name) {
+                Some(EnvVariable::Value(value)) => Some(value.clone()),
+                Some(EnvVariable::Function(function)) => {
+                    let function = function.clone();
+                    let gc = self.heap.alloc(Object::NativeFunction(function));
+                    Some(Value::Object(gc))
+                }
+                Some(EnvVariable::Owned(_)) | Some(EnvVariable::Deferred(_)) | None => None,
+            };
+            self.env_slots[index] = value;
+        }
         Ok(())
     }
 
@@ -1118,6 +1159,7 @@ impl VM {
             roots,
             program,
             continuations,
+            env_slots,
             ..
         } = self;
         let mut roots_guard = VMRoots {
@@ -1125,6 +1167,7 @@ impl VM {
             global_object,
             function_cache,
             env,
+            env_slots,
             roots,
             program,
             continuations,
@@ -1236,6 +1279,9 @@ impl VM {
             if let EnvVariable::Value(value) = var {
                 account_value(value, &mut bytes, &mut worklist, &mut visited);
             }
+        }
+        for value in self.env_slots.iter().flatten() {
+            account_value(value, &mut bytes, &mut worklist, &mut visited);
         }
         {
             let guard = self
@@ -1585,34 +1631,14 @@ impl VM {
             }
 
             Opcode::LoadEnv => {
-                let name = operands[1].as_immd();
-                let name = &self.program.constants[name as usize];
-                match name {
-                    Constant::String(name) => match self.env.get(name.as_ref()) {
-                        Some(EnvVariable::Value(value)) => {
-                            self.set_value(operands[0], value.clone())?;
-                        }
-                        Some(EnvVariable::Owned(_)) => {
-                            return Err(RuntimeError::internal(
-                                "host owned value was not materialized before execution",
-                            ));
-                        }
-                        Some(EnvVariable::Function(function)) => {
-                            let nf_obj = function.clone();
-                            let nf_gc = self.heap.alloc(Object::NativeFunction(nf_obj));
-                            self.set_value(operands[0], Value::Object(nf_gc))?;
-                        }
-                        // 延迟值在 VM 启动时已经物化；走到这里说明环境被改过了。
-                        Some(EnvVariable::Deferred(_)) => {
-                            return Err(RuntimeError::internal(
-                                "host value was not materialized before execution",
-                            ));
-                        }
-                        None => {
-                            return Err(RuntimeError::internal("undefined variable"));
-                        }
-                    },
-                };
+                let slot = operands[1].as_immd();
+                if slot < 0 || slot as usize >= self.env_slots.len() {
+                    return Err(RuntimeError::internal("invalid env slot"));
+                }
+                match self.env_slots[slot as usize].clone() {
+                    Some(value) => self.set_value(operands[0], value)?,
+                    None => return Err(RuntimeError::internal("undefined variable")),
+                }
             }
 
             Opcode::LoadCapture => {
@@ -2515,6 +2541,10 @@ impl VM {
     ) -> Result<(), RuntimeError> {
         self.ensure_prepared()?;
         let value = value.to_value(self)?;
+        if let Some(index) = self.env_slot_indices.get(name).copied() {
+            // 先写入槽位（GC 根），再同步 env 快照。
+            self.env_slots[index] = Some(value.clone());
+        }
         self.env
             .symbols
             .insert(name.to_string(), EnvVariable::Value(value));
@@ -3013,6 +3043,7 @@ struct VMRoots<'a> {
     global_object: &'a mut Gc<Object>,
     function_cache: &'a BTreeMap<FunctionId, Gc<Object>>,
     env: &'a Environment,
+    env_slots: &'a [Option<Value>],
     roots: &'a RootStack,
     program: &'a Module,
     continuations: &'a [Continuation],
@@ -3039,6 +3070,12 @@ impl Trace for VMRoots<'_> {
             if let EnvVariable::Value(v) = var
                 && let Value::Object(gc) = v
             {
+                gc.trace(worklist);
+            }
+        }
+        // 环境槽位里的预物化值（函数型全局的 NativeFunction 只在这里持有）。
+        for slot in self.env_slots {
+            if let Some(Value::Object(gc)) = slot {
                 gc.trace(worklist);
             }
         }

@@ -138,6 +138,23 @@ fn session_reads_and_writes_globals() {
     );
 }
 
+/// 原生函数型全局在 VM 启动时预物化为一个缓存的 `NativeFunction` 对象：
+/// 多次 `load_env` 返回同一对象（身份稳定），GC stress 下仍存活。
+#[test]
+fn native_function_globals_are_pre_materialized_and_cached() {
+    let script = Script::compile(
+        "let f = abs; let g = abs; return f == g && f(-3) == 3;",
+        Environment::new(),
+    )
+    .expect("compiles")
+    .with_gc_stress(true);
+    let mut session = Session::from_script(script).expect("valid session");
+    assert_eq!(
+        session.run_blocking().expect("run"),
+        Some(OwnedValue::Bool(true))
+    );
+}
+
 /// tokio 适配：host async 函数把 `Resolver` 交给 `tokio::spawn`，`Session::run`
 /// 在挂起与唤醒后继续执行；引擎内部没有任务表。
 #[tokio::test]

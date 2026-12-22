@@ -164,6 +164,9 @@ pub struct MirModule {
     pub main: MirFunctionId,
     /// 命名函数的稳定映射（便于错误信息与宿主按名调用）。
     pub function_symbols: BTreeMap<MirFunctionId, String>,
+    /// 本模块实际引用的环境变量名；`LoadEnv` 的 `slot` 即此表下标。
+    /// 按 lowering 首次遇到的名字顺序分配，跨进程确定。
+    pub env_names: Vec<String>,
 }
 
 impl MirModule {
@@ -173,7 +176,18 @@ impl MirModule {
             constants: Vec::new(),
             main: MirFunctionId::new(0),
             function_symbols: BTreeMap::new(),
+            env_names: Vec::new(),
         }
+    }
+
+    /// 为环境变量名分配/复用槽位索引（`LoadEnv` 操作数）。
+    pub fn intern_env_slot(&mut self, name: &str) -> usize {
+        if let Some(index) = self.env_names.iter().position(|seen| seen == name) {
+            return index;
+        }
+        let index = self.env_names.len();
+        self.env_names.push(name.to_string());
+        index
     }
 
     pub fn get_function(&self, id: MirFunctionId) -> Option<&MirFunction> {
