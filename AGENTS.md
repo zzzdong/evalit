@@ -235,11 +235,17 @@ Restore」。
 VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv` 不再在热路径查
 `Environment` 的 `BTreeMap`；`ensure_prepared` 的物化/缓存细节见上一节「环境槽位与脚本 struct 固定布局」。
 
-`VM::run` 循环开头包含 **GC 安全点** 与 **三档护栏** 检查（step/timeout/memory，间隔
-`GUARD_CHECK_INTERVAL=1024`）。主循环把 `guard_steps`/`next_guard_check` 放在局部变量里
-（每条指令只做寄存器自增/比较），在检查点、可能进入宿主/native 代码的 `CallNative`/
-`CallMethod`/`CallEx` 执行前后、以及所有返回路径同步回 `self`；`run_sync_until_depth` 仍用
-`tick_guard()` 读写 `self` 上的同一份全局计数，重入不会重置步数/超时预算。内存护栏统计从 VM 根
+`VM::run` 主循环把 GC 与三档护栏分开：正常模式不在每条指令查询 GC 阈值。`Heap::alloc` 在
+`bytes_allocated >= next_gc_threshold` 时只置 `gc_pending`；VM 在**安全点**调用
+`gc_safepoint()` 才回收：基本块/循环回边（`Jump`/`BrIf` 后、`Ret` 前）、分配指令结果写入目标后
+（`Make*`/`Range*`/`MakeIter`）、`Call*`/native/回调/续体 `finish_continuation` 结果入根后、
+`Await` 挂起/恢复边界，以及 1024 步检查点 `guard_check_slow`（先回收再查内存护栏）。
+`gc_stress` 是测试专用模式，通过 const 泛型保留每指令 GC；正常热循环没有每指令 GC 分支。
+三档护栏（step/timeout/memory，间隔 `GUARD_CHECK_INTERVAL=1024`）仍每指令计数：主循环把
+`guard_steps`/`next_guard_check` 放在局部变量里（每条指令只做寄存器自增/比较），在检查点、
+可能进入宿主/native 代码的 `CallNative`/`CallMethod`/`CallEx` 执行前后、以及所有返回路径同步回
+`self`；`run_sync_until_depth` 仍用 `tick_guard()` 读写 `self` 上的同一份全局计数，重入不会
+重置步数/超时预算。内存护栏统计从 VM 根
 可达对象的真实字节（`Slot` + `Object::payload_bytes()`：容器容量、键、字符串、`Enumerator`
 快照、闭包捕获等），而不是只数对象个数。`Value::Object(Gc<Object>)` 直接持有 GC 句柄。
 
@@ -248,6 +254,10 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 - `Gc` **不得活过**所属 `Heap`/`VM`，随 VM 析构整片释放
 - 分配显式接收 `&mut Heap`（`vm.heap.alloc()` 或 `vm.new_xxx()`）
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
+- **GC 操作点**：`Heap::alloc` 只置 `gc_pending`（按 `bytes_allocated >= next_gc_threshold`）；
+  不得在 `alloc` 内回收（`MakeEnum` 刚弹出的字段、续体 Rust `Vec` 等尚未入根）。回收只发生在
+  `gc_safepoint()`：`Jump`/`BrIf` 后、`Ret` 前、分配指令 `set_value` 后、`Call*`/native/回调/
+  续体结果入根后、`Await` 边界、1024 步 `guard_check_slow`；`gc_stress` 用 const 泛型保留每指令慢路径。
 - **句柄与槽位的内存模型（Stacked Borrows / Miri）**：
   - `Gc` 的高 16 位 generation 标记/去标记用 `ptr.addr()` + `ptr.map_addr(...)` 完成，
     保留指针 provenance；**禁止** `ptr as usize` 再 `as *mut Slot` 往返（Miri 会把句柄当
@@ -292,6 +302,8 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   栈上缓冲 ≤4 个实参）。
 - **调用约定**：32 寄存器 + R1..R8 传参 + 溢出栈；调用点只把调用后仍活跃的绑定落槽，不再
   Push/Pop 备份（见寄存器分配章节）。
+- **GC 安全点**：分配驱动 `gc_pending` + 基本块/回边/分配/调用/续体/检查点安全点（见运行时
+  章节）；热循环不再每指令查阈值，`gc_stress` 单独慢路径。
 - **护栏**：主循环局部计数（见运行时章节）；`tick_guard` 快路径 `#[inline]`，慢路径
   `#[cold]`/`#[inline(never)]`。
 - **环境/结构体寻址**：环境变量走编译期槽位 + 启动预物化/缓存原生函数；脚本 struct 走封闭固定布局 +
@@ -533,7 +545,8 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
   `msrv` 作业在 stable 工具链上跑 build/lib/smoke（`Cargo.toml` 不再固定 `rust-version`，但代码使用
   let-chains，需 ≥1.88 的工具链）；`nightly-advisory` 作业以 `continue-on-error`
   跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛；2026-12-22 本地已
-  跑通 Miri 全 lib 175 条与 ASan `gc_roots` 8 条）；fuzz 目标见
+  跑通 Miri 全 lib（当时 175 条）与 ASan `gc_roots` 8 条；GC 安全点改造后未重跑完整 Miri，
+  CI advisory 继续运行）；fuzz 目标见
   `fuzz/fuzz_targets/compile_and_run.rs`（cargo-fuzz，需 nightly），无外部依赖的确定性 fuzz-lite
   回归是 `tests/correctness/robustness.rs`；没有 bench 步骤（benchmark 手动运行，见
   `docs/TESTING.md` 的 5 组基准）。

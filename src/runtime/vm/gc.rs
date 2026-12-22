@@ -295,6 +295,12 @@ pub struct Heap {
     worklist: Vec<Gc<Object>>,
     bytes_allocated: usize,
     next_gc_threshold: usize,
+    /// 分配越过阈值后置位的 GC 请求；由 VM 在安全点检查并回收。
+    ///
+    /// 不在 `alloc` 内直接回收：分配点可能正持有只在 Rust 局部变量里的
+    /// `Value`（例如 `MakeEnum` 刚从数据栈弹出的字段），此时 GC 会误回收。
+    /// `alloc` 只做“根据堆字节决定是否需要 GC”的置位，实际回收到安全点再做。
+    gc_pending: bool,
     /// GC 触发阈值的下限。默认 1MB；设置内存护栏时会调低，让垃圾对象
     /// 在触及上限前就被回收，避免「反复分配垃圾」绕过 live-bytes 检查。
     min_collect_threshold: usize,
@@ -327,6 +333,7 @@ impl Heap {
             worklist: Vec::new(),
             bytes_allocated: 0,
             next_gc_threshold: 1024 * 1024, // 1MB 初始阈值
+            gc_pending: false,
             min_collect_threshold: 1024 * 1024,
             live_objects: 0,
             collections: 0,
@@ -356,15 +363,20 @@ impl Heap {
         self.bytes_allocated += mem::size_of::<Object>();
         self.live_objects += 1;
         self.allocations += 1;
+        // 分配时按堆字节决定是否请求 GC；实际回收延后到 VM 安全点，
+        // 避免在分配器内部对尚未入根的临时值做回收。
+        if self.bytes_allocated >= self.next_gc_threshold {
+            self.gc_pending = true;
+        }
         Gc {
             ptr: Gc::<Object>::tag_pointer(ptr, generation),
             _marker: PhantomData,
         }
     }
 
-    /// 检查是否需要触发 GC（用于安全点）。
+    /// 当前是否有待处理的 GC 请求（分配越过阈值时置位；安全点消费）。
     pub fn should_collect(&self) -> bool {
-        self.bytes_allocated >= self.next_gc_threshold
+        self.gc_pending
     }
 
     /// 返回已分配的字节数（用于内存护栏）。
@@ -420,6 +432,7 @@ impl Heap {
         self.collections += 1;
         // 动态调整下次触发阈值：2x 存活字节，最小 min_collect_threshold（默认 1MB）
         self.next_gc_threshold = (live_bytes * 2).max(self.min_collect_threshold);
+        self.gc_pending = false;
     }
 
     /// 调整 GC 触发阈值下限（内存护栏用）；不会把阈值调到低于 `bytes`。
@@ -428,6 +441,7 @@ impl Heap {
         if self.next_gc_threshold < self.min_collect_threshold {
             self.next_gc_threshold = self.min_collect_threshold;
         }
+        self.gc_pending = self.bytes_allocated >= self.next_gc_threshold;
     }
 
     /// 显式配置 GC 触发阈值（`Limits::gc_threshold_bytes` / `VM::with_gc_threshold`）：
@@ -436,6 +450,7 @@ impl Heap {
         let threshold = bytes.max(4096);
         self.min_collect_threshold = threshold;
         self.next_gc_threshold = threshold;
+        self.gc_pending = self.bytes_allocated >= self.next_gc_threshold;
     }
 
     /// 当前堆统计；存活对象数由 chunk 槽位实时统计，避免只依赖 GC 后的缓存。
@@ -646,6 +661,45 @@ mod tests {
         assert!(stale.try_slot().is_none());
         assert!(first.try_slot().is_some());
         assert!(second.try_slot().is_some());
+    }
+
+    #[test]
+    fn gc_pending_is_latched_by_allocation_and_cleared_by_collect() {
+        let mut heap = Heap::new();
+        heap.set_gc_threshold(4096);
+        assert!(!heap.should_collect(), "fresh heap must not request GC");
+
+        let mut objects = Vec::new();
+        while !heap.should_collect() {
+            objects.push(heap.alloc(Object::Ordinary(Default::default())));
+            assert!(
+                objects.len() < 4096,
+                "allocation must eventually cross the configured threshold"
+            );
+        }
+        assert!(heap.bytes_allocated() >= 4096);
+        assert!(heap.should_collect());
+
+        // collect 清掉 pending，并按存活量重算阈值；空根下存活为 0，阈值回落到 min。
+        heap.collect(&mut EmptyRoots);
+        assert!(
+            !heap.should_collect(),
+            "collect must clear the pending request"
+        );
+        assert_eq!(heap.bytes_allocated(), 0);
+        assert!(objects.iter().all(|obj| obj.try_slot().is_none()));
+
+        // 再次越过阈值会重新置位（分配驱动，不依赖循环/指令轮询）。
+        objects.clear();
+        while !heap.should_collect() {
+            objects.push(heap.alloc(Object::Ordinary(Default::default())));
+            assert!(objects.len() < 4096);
+        }
+        assert!(heap.should_collect());
+
+        // 用户改高阈值后，尚未处理的请求应被撤销（按当前阈值重新判断）。
+        heap.set_gc_threshold(1024 * 1024);
+        assert!(!heap.should_collect());
     }
 
     #[test]

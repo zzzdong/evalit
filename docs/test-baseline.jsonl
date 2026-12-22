@@ -568,3 +568,6 @@
 {"test_id":"lib::runtime::vm::state_tests::stack_slots_are_rbp_relative","status":"passed","error":""}
 {"test_id":"lib::runtime::vm::gc::tests::gc_handles_survive_chunk_growth_and_collect","status":"passed","error":""}
 {"test_id":"lib::compiler::unit_tests::stdlib::json_roundtrip","status":"passed","error":""}
+{"test_id":"system::gc_observability::loop_back_edge_collects_gc_requested_by_host_getter","status":"passed","error":""}
+{"test_id":"system::gc_observability::straight_line_allocations_trigger_gc_at_allocation_safepoint","status":"passed","error":""}
+{"test_id":"lib::runtime::vm::gc::tests::gc_pending_is_latched_by_allocation_and_cleared_by_collect","status":"passed","error":""}

@@ -24,6 +24,7 @@
 | P2 环境槽位 + Any 收紧 + 封闭 struct 布局 | 2026-12-22 | 环境变量改为编译期槽位并预物化/缓存原生函数；`Type::Null` 独立、运行期禁止 Any 隐式数值/字符串转换、具体 struct 字段拒绝任意 Any；脚本 struct 封闭字段 + 固定布局 + `FieldGet/FieldSet` 槽位（layout 运行期守卫、宿主同名 struct 布局匹配、pattern 字段槽） |
 | Miri/Stacked Borrows GC 修复 | 2026-12-22 | `Gc` 指针标记改用 `addr()`/`map_addr` 保留 provenance；槽位分配/GC 只经共享 `&Slot` + `Cell`/`RefCell`；`Heap.chunks` 改为 `Vec<Box<Chunk>>` 固定槽位地址；新增多 chunk 回归；本地 Miri 全 lib 与 ASan `gc_roots` 通过 |
 | await-only yield（移除 `PollBudget`） | 2026-12-22 | 删除 `PollBudget`/每指令预算检查/预算 self-wake；`VM::poll_run(cx)` 与 `Session::poll(cx)` 仅在等待未完成 host awaitable 时 `Pending`，无 await 的 CPU 脚本一次 poll 跑完；CPU 密集脚本改由 `run_blocking` + `spawn_blocking` 或 VM `with_timeout`/`with_step_limit` 控制；预算测试改为 await-only 回归 |
+| GC 操作点优化（分配驱动 + 安全点） | 2026-12-22 | `Heap::alloc` 越过阈值只置 `gc_pending`；主循环正常路径不再每指令查 GC 阈值；基本块/循环回边、分配指令结果入根、调用/续体、`Await`、1024 步检查点作为安全点；`gc_stress` 用 const 泛型保留每指令慢路径；新增 pending/直线分配/回边测试，lib 176、system 129、总数 573 |
 
 ## 开放项
 
@@ -66,15 +67,17 @@
       `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
       `tests/system/gc_roots.rs`。
 - [x] 刷新 `docs/test-baseline.jsonl`：2026-12-22 环境槽位 + Any 收紧 + struct 固定布局 + Miri GC
-      修复 + await-only poll 后生成（570 条全部通过，README 通过率 100.00%）；新增 17 条测试（lib
-      验证器 6、feature Any/null 2、regression struct_layout 6、system 环境槽位 2、lib GC 多 chunk 1）；
-      await-only 改造把两条预算测试改写为 await-only 回归（`poll_run_runs_cpu_script_to_completion_without_self_wake`、
-      `session_poll_runs_cpu_script_to_completion_without_self_wake`），总数仍为 570，旧 test ID 被删除是本次
-      契约变更的预期结果。比较器把「基线通过但当前被删除」的测试视为回退。
+      修复 + await-only poll + GC 安全点后生成（573 条全部通过，README 通过率 100.00%）；此前新增
+      17 条测试（lib 验证器 6、feature Any/null 2、regression struct_layout 6、system 环境槽位 2、
+      lib GC 多 chunk 1）；await-only 改造把两条预算测试改写为 await-only 回归；GC 安全点新增 3 条
+      （lib `gc_pending_is_latched_by_allocation_and_cleared_by_collect`、system
+      `straight_line_allocations_trigger_gc_at_allocation_safepoint`、
+      `loop_back_edge_collects_gc_requested_by_host_getter`）。比较器把「基线通过但当前被删除」的测试视为回退。
 - [x] 工具链：`Cargo.toml` 不再固定 `rust-version`（edition 2024 + let-chains，需 ≥1.88 工具链）；
       CI `msrv` 作业当前用 stable 跑 build/lib/smoke；Miri/ASan 以 CI advisory 作业 +
       `docs/TESTING.md` 命令说明；2026-12-22 已在本地 nightly 跑通 Miri（全 lib 175 条）与 ASan
-      `gc_roots`（8 条）。fuzz 目标在 `fuzz/`（cargo-fuzz 未安装），确定性 fuzz-lite 回归在
+      `gc_roots`（8 条）；GC 安全点改造后本地重跑 release/ASan `gc_roots`（8 条）通过，未重跑
+      完整 Miri，CI advisory 继续运行。fuzz 目标在 `fuzz/`（cargo-fuzz 未安装），确定性 fuzz-lite 回归在
       `tests/correctness/robustness.rs`。
 
 ## 约定

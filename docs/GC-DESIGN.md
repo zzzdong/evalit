@@ -108,7 +108,7 @@ impl Heap {
         // 3. 写入对象，state = Live
         // 4. 返回 tag_pointer(slot_ptr, generation)
         // 5. bytes_allocated += size_of::<Object>()
-        // 6. 超过阈值标记 should_collect
+        // 6. bytes_allocated >= next_gc_threshold 时只置 gc_pending，不在 alloc 内回收
     }
 }
 ```
@@ -119,7 +119,7 @@ impl Heap {
 // 通过 VMRoots 分离借用（见下），避免 self 同时被不可变/可变借用
 impl VM {
     fn gc_safepoint(&mut self) {
-        if self.gc_stress || self.heap.should_collect() {
+        if self.heap.should_collect() { // gc_pending：分配越过阈值时置位
             // 用 VMRoots 分离借用：state/global/function_cache/env/roots 作为根集合，
             // heap 单独借用，避免 self 同时可变借用的冲突。
             let VM { state, heap, global_object, function_cache, env, roots, .. } = self;
@@ -139,7 +139,24 @@ impl Heap {
 }
 ```
 
-**安全点位置**：`VM::run` 循环开头 (指令边界)，**不在** `alloc` 内部。
+**安全点位置**（`Heap::alloc` 只置 `gc_pending`，**不在** `alloc` 内部触发 `collect`）：
+
+- **基本块/循环回边**：`Jump`/`BrIf` 后、`Ret` 前（函数返回/调用边界）；
+- **分配指令把结果写入目标后**：`MakeFuncObj`/`MakeArray`/`MakeMap`/`MakeTable`/`MakeSlice`/
+  `MakeStruct`/`MakeEnum`/`Range*`/`MakeIter`（先 `set_value` 入根，再检查 pending）；
+- **调用/回调边界**：`Call`/`CallEx` 进入被调帧前、`CallEx` native 结果写回 R0 后、
+  `CallNative`/`CallMethod`/`pcall` 结果入根后、续体 `finish_continuation` 写回 R0 后；
+- **`Await`**：已就绪结果物化并写回后、等待 host 挂起前；
+- **长直线基本块兜底**：每 `GUARD_CHECK_INTERVAL=1024` 步的 `guard_check_slow` 开头先
+  `gc_safepoint()`，再执行 step/timeout/memory 检查（因此内存护栏看到的是回收后的 live bytes）；
+- **`gc_stress` 测试模式**：用 `const GC_STRESS: bool` 泛型在 `poll_run_value_inner` /
+  `run_sync_until_depth_inner` 中保留每指令 `gc_collect_inner()`；正常热循环没有每指令
+  GC 检查/分支。
+
+`collect` 清 `gc_pending` 并按存活量重算阈值；`set_gc_threshold`/`set_min_collect_threshold`
+同步重算 `gc_pending`。分配点安全点必须在结果已写入寄存器/栈（或续体结果已写入 R0）之后：
+`Heap::alloc` 内部不能回收，因为 `MakeEnum` 刚从数据栈弹出的字段、续体刚构造的 Rust `Vec`
+等值此时只在 Rust 局部变量里，尚未成为 GC 根。
 
 ---
 
@@ -289,7 +306,7 @@ impl VM {
 | INV-1 | `Slot` 可变字段全部 `Cell`/`RefCell`，只经共享 `&Slot` 写 | ✅ 设计保证 | `Slot::reuse` / `**slot.cell.borrow_mut() = obj`；禁止 `&mut Slot` |
 | INV-2 | `generation` 高位编码 | ✅ 64 位平台 | 32 位平台退化为仅 `state` 保护 |
 | INV-3 | `Trace` 不可失败，`EnvCell` 借用失败静默跳过 | ⚠️ 已知风险 | 后续改 `Result`、或引入 `Root` 显式入根 |
-| INV-4 | `alloc` 内不触发 GC | ✅ 只在指令边界 | `VM::run` 循环开头安全点 |
+| INV-4 | `alloc` 内不触发 GC | ✅ 分配只置 `gc_pending`，安全点回收 | 基本块/回边、分配/调用/续体/`Await` 安全点 + 1024 步检查点；`gc_stress` 每指令慢路径 |
 | INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 + 测试 | 宿主异步函数只接收 owned 参数；安全入口在 VM 析构前物化成 `OwnedValue`；`HostObject` 回调只交换 owned 数据；**不要**把堆对象跨 `Interpreter::eval` 边界返回后再解引用 |
 | INV-6 | `Gc` 句柄 provenance 保留、槽位从不被唯一借用、Chunk 地址固定 | ✅ Miri 验证 | `ptr.addr()` / `ptr.map_addr(...)` 编解码 generation；`Heap.chunks: Vec<Box<Chunk>>`；分配/GC 只用共享 `&Slot`；`cargo +nightly miri test --lib` |
 
@@ -327,7 +344,20 @@ impl VM {
   `roots`）；阈值通过 `VM::with_gc_threshold` / `Limits::with_gc_threshold` /
   `Script::with_gc_threshold` 配置；`VM::root_named` / `VM::root_names` / `Root::name` 支持命名根守卫。
 - 测试：`tests/system/gc_observability.rs`（统计/显式回收、阈值触发、死亡槽不保活、命名根、
-  跨线程 drop 根）；既有 `gc_roots`、`guardrails`、`stack_usage` 继续全绿。
+  跨线程 drop 根、直线分配安全点与循环回边安全点）；既有 `gc_roots`、`guardrails`、`stack_usage`
+  继续全绿。
+
+## GC 操作点优化（2026-12-22）
+
+- **分配驱动**：`Heap` 增加 `gc_pending`；`Heap::alloc` 在 `bytes_allocated >= next_gc_threshold`
+  时置位；`collect` 清除；阈值 setter 重新判断。`should_collect()` 现在返回该标志，不再由
+  VM 每条指令比较阈值。
+- **安全点**：见第 4 节与 `AGENTS.md` 运行时章节；热循环不再有 `if gc_stress || should_collect()`
+  每指令检查；`gc_stress` 用 const 泛型独立实例保留“每条指令边界 GC”的测试语义。
+- **测试**：`runtime::vm::gc::tests::gc_pending_is_latched_by_allocation_and_cleared_by_collect`
+  （lib，pending 置位/回收清除/阈值调整）、`gc_observability::straight_line_allocations_trigger_gc_at_allocation_safepoint`
+  （小于 1024 步的直线块）、`gc_observability::loop_back_edge_collects_gc_requested_by_host_getter`
+  （host getter 分配由回边消费，不依赖分配指令 hook/1024 检查点）。
 
 ## P1-E 补充（调用帧/续体）
 

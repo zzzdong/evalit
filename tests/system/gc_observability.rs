@@ -1,6 +1,6 @@
 //! GC 可观测性与精确活跃（P1-F）：公开统计、显式回收、阈值配置、命名根守卫、
 //! 死亡局部槽不再长期保活大对象。
-use evalit::{Environment, GcStats, Limits, OwnedValue, VM, compile};
+use evalit::{Environment, GcStats, HostObject, Limits, OwnedValue, VM, compile};
 
 /// 公开统计：分配/回收计数、对象数与近似 live bytes 都可观测；显式 collect 生效。
 #[test]
@@ -158,4 +158,49 @@ fn root_guard_can_be_dropped_on_another_thread() {
     assert_eq!(vm.gc_stats().roots, 0);
     vm.gc_collect();
     assert!(vm.gc_stats().live_objects <= 2);
+}
+
+/// 分配驱动 + 分配点安全点：没有分支/循环的直线基本块，只要分配越过阈值也会
+/// 在 `MakeArray` 结果入根后回收，不依赖 1024 步检查点或循环回边。
+#[test]
+fn straight_line_allocations_trigger_gc_at_allocation_safepoint() {
+    let mut source = String::new();
+    for _ in 0..120 {
+        source.push_str("[1]; ");
+    }
+    source.push_str("return 1;");
+    let module = compile(&source, &Environment::new()).expect("compiles");
+    let mut vm = VM::new(module, Environment::new()).with_gc_threshold(4 * 1024);
+
+    assert_eq!(vm.run_blocking().expect("run").expect("value"), 1i64);
+    let stats = vm.gc_stats();
+    assert!(
+        stats.collections > 0,
+        "straight-line allocations must trigger GC at an allocation safepoint: {stats:?}"
+    );
+}
+
+/// 循环迭代边界安全点：host getter 在 `PropGet` 里物化数组（不在分配指令的
+/// 显式 hook 上），请求由循环回边消费；用 `IndexGet` 避免 `CallMethod` 的调用
+/// 边界安全点提前回收。迭代数刻意小于 1024 步检查点。
+#[test]
+fn loop_back_edge_collects_gc_requested_by_host_getter() {
+    let holder = HostObject::new("Holder", ()).field("items", |_: &()| {
+        OwnedValue::Array(vec![OwnedValue::Int(1)])
+    });
+    let mut env = Environment::new();
+    env.insert_host_object("holder", holder);
+    let module = compile(
+        "let total = 0; for i in 0..64 { total += holder.items[0]; } return total;",
+        &env,
+    )
+    .expect("compiles");
+    let mut vm = VM::new(module, env).with_gc_threshold(4 * 1024);
+
+    assert_eq!(vm.run_blocking().expect("run").expect("value"), 64i64);
+    let stats = vm.gc_stats();
+    assert!(
+        stats.collections > 0,
+        "loop back-edge must collect GC requested by host getter materialization: {stats:?}"
+    );
 }

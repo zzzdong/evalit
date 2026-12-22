@@ -400,6 +400,20 @@ impl VM {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Value>, RuntimeError>> {
+        // `gc_stress` 是测试专用模式（每条指令边界都 GC）；用 const 泛型把
+        // 这个每指令检查从正常热循环里彻底去掉，正常路径只在安全点检查
+        // `Heap::gc_pending`。
+        if self.gc_stress {
+            self.poll_run_value_inner::<true>(cx)
+        } else {
+            self.poll_run_value_inner::<false>(cx)
+        }
+    }
+
+    fn poll_run_value_inner<const GC_STRESS: bool>(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Value>, RuntimeError>> {
         if self.completed {
             return Poll::Ready(Err(RuntimeError::internal(
                 "VM has already completed; create a new VM/Session for another run",
@@ -418,7 +432,7 @@ impl VM {
         let mut guard_steps = self.guard_steps;
         let mut next_guard_check = self.next_guard_check;
         loop {
-            if self.gc_stress || self.heap.should_collect() {
+            if GC_STRESS {
                 self.gc_collect_inner();
             }
 
@@ -470,6 +484,9 @@ impl VM {
                             continue;
                         }
                     };
+                    // 函数返回是基本块/调用边界：此时结果在 R0（GC 根），栈帧
+                    // 仍完整，是安全点；回收 callee 内分配出的垃圾。
+                    self.gc_safepoint();
                     let was_callback = self.state.frames.last().is_some_and(|frame| frame.callback);
                     let closed = self.state.close_frame();
                     if was_callback {
@@ -523,6 +540,7 @@ impl VM {
                                             continue;
                                         }
                                         self.state.jump_offset(1);
+                                        self.gc_safepoint();
                                     }
                                     Err(err) => {
                                         if let Err(err) = self.handle_error(err, inst_pc) {
@@ -545,6 +563,9 @@ impl VM {
                                 }
                                 Poll::Pending => {
                                     if self.continuations.is_empty() {
+                                        // 挂起前也是安全点：等待 host 期间可回收
+                                        // 之前分配出的垃圾，避免空等时占着内存。
+                                        self.gc_safepoint();
                                         self.guard_steps = guard_steps;
                                         self.next_guard_check = next_guard_check;
                                         return Poll::Pending;
@@ -592,6 +613,11 @@ impl VM {
                     if reentrant {
                         guard_steps = self.guard_steps;
                         next_guard_check = self.next_guard_check;
+                        // native/host 调用、pcall/回调可能分配对象；结果写回后
+                        // 是安全点（与原先下一轮循环顶部的 GC 检查状态一致）。
+                        if result.is_ok() {
+                            self.gc_safepoint();
+                        }
                     }
                     if let Err(err) = result
                         && let Err(err) = self.handle_error(err, inst_pc)
@@ -776,8 +802,20 @@ impl VM {
         base_depth: usize,
         cont_base: usize,
     ) -> Result<Value, RuntimeError> {
+        if self.gc_stress {
+            self.run_sync_until_depth_inner::<true>(base_depth, cont_base)
+        } else {
+            self.run_sync_until_depth_inner::<false>(base_depth, cont_base)
+        }
+    }
+
+    fn run_sync_until_depth_inner<const GC_STRESS: bool>(
+        &mut self,
+        base_depth: usize,
+        cont_base: usize,
+    ) -> Result<Value, RuntimeError> {
         loop {
-            if self.gc_stress || self.heap.should_collect() {
+            if GC_STRESS {
                 self.gc_collect_inner();
             }
             let inst_pc = self.state.pc;
@@ -806,6 +844,8 @@ impl VM {
                             continue;
                         }
                     };
+                    // 与主循环一致：返回前是安全点（结果在 R0，帧仍完整）。
+                    self.gc_safepoint();
                     let was_callback = self.state.frames.len() > base_depth
                         && self.state.frames.last().is_some_and(|frame| frame.callback);
                     let closed = self.state.close_frame();
@@ -867,11 +907,21 @@ impl VM {
                         continue;
                     }
                     self.state.jump_offset(1);
+                    self.gc_safepoint();
                 }
                 _ => {
+                    let reentrant = matches!(
+                        inst.opcode,
+                        Opcode::CallNative | Opcode::CallMethod | Opcode::CallEx
+                    );
                     if let Err(err) = self.exec_instruction(&inst) {
                         self.handle_error_until(err, inst_pc, cont_base)?;
                         continue;
+                    }
+                    // 与主循环一致：进入 native/host 调用或回调后，结果写回
+                    // 时补一个安全点；下一轮 tick_guard 仍按 1024 检查点兜底。
+                    if reentrant {
+                        self.gc_safepoint();
                     }
                 }
             }
@@ -1134,6 +1184,25 @@ impl VM {
         owned.to_value(self)
     }
 
+    /// GC 安全点：只有分配越过阈值、`Heap::gc_pending` 已置位时才真正回收。
+    ///
+    /// 调用点必须保证当前所有 VM 存活值都已在根里（结果已写入寄存器/栈、
+    /// 没有只存在于 Rust 局部变量中的 `Gc`）。当前布局：
+    /// - 基本块/循环回边边界：`Jump`/`BrIf` 后、`Ret` 前；
+    /// - 分配指令之后：`Make*`/`Range*`/`MakeIter` 把结果写入目标后；
+    /// - 调用/回调边界：`Call*` 之后、续体 `finish_continuation` 写回 R0 后；
+    /// - 长直线基本块兜底：`guard_check_slow` 的 1024 步检查点（同时先回收再查
+    ///   内存护栏）；
+    /// - `Await` 挂起/恢复边界。
+    ///
+    /// `gc_stress` 模式不依赖它：两条执行循环用 const 泛型保留每指令 GC。
+    #[inline]
+    fn gc_safepoint(&mut self) {
+        if self.heap.should_collect() {
+            self.gc_collect_inner();
+        }
+    }
+
     fn gc_collect_inner(&mut self) {
         // VM 自身实现 Trace，作为根集合
         // 使用分离借用：heap 和其他字段分别借用
@@ -1182,6 +1251,9 @@ impl VM {
     #[cold]
     #[inline(never)]
     fn guard_check_slow(&mut self) -> Result<(), RuntimeError> {
+        // 长直线基本块兜底：每 1024 步检查点先回收待处理垃圾，再做内存护栏
+        // 的 live-bytes 统计，避免垃圾在检查点之间累积或误报内存超限。
+        self.gc_safepoint();
         if let Some(limit) = self.step_limit
             && self.guard_steps > limit
         {
@@ -1350,6 +1422,9 @@ impl VM {
                 let func = operands[0].as_immd();
                 match self.function_entry(FunctionId::new(func as u32)) {
                     Some(location) => {
+                        // 调用边界（进入被调函数的新基本块前）：实参已在 R1..R8/
+                        // 溢出栈、callable 在 R0，是安全点。
+                        self.gc_safepoint();
                         self.state.open_frame(location)?;
                         return Ok(());
                     }
@@ -1398,6 +1473,7 @@ impl VM {
                     }
                     match self.function_entry(func_id) {
                         Some(location) => {
+                            self.gc_safepoint();
                             self.state.open_frame_with_closure(location, Some(obj))?;
                             return Ok(());
                         }
@@ -1413,12 +1489,15 @@ impl VM {
                     let program = self.program.clone();
                     let ret = nf.call(self, Value::Null, args.as_slice(), &program)?;
                     self.state.set_register(RETURN_REGISTER, ret)?;
+                    self.gc_safepoint();
                 }
             }
 
             Opcode::Jump => {
                 let offset = operands[0].as_immd();
                 self.state.jump_offset(offset);
+                // 基本块边界 / 循环回边安全点。
+                self.gc_safepoint();
                 return Ok(());
             }
 
@@ -1430,6 +1509,7 @@ impl VM {
                     operands[2].as_immd()
                 };
                 self.state.jump_offset(offset);
+                self.gc_safepoint();
                 return Ok(());
             }
 
@@ -1680,6 +1760,7 @@ impl VM {
                     super::object::FunctionObject::with_closure(func_id, param_count, closure);
                 let gc = self.heap.alloc(Object::Function(function));
                 self.set_value(operands[0], Value::Object(gc))?;
+                self.gc_safepoint();
             }
 
             // Collection / Structural Operations
@@ -1688,6 +1769,7 @@ impl VM {
                     .heap
                     .alloc(Object::Array(super::object::ArrayObject::new()));
                 self.set_value(operands[0], Value::Object(array))?;
+                self.gc_safepoint();
             }
 
             Opcode::ArrayPush => {
@@ -1711,6 +1793,7 @@ impl VM {
                     .heap
                     .alloc(Object::Map(super::object::MapObject::new()));
                 self.set_value(operands[0], Value::Object(map))?;
+                self.gc_safepoint();
             }
 
             Opcode::MakeTable => {
@@ -1718,6 +1801,7 @@ impl VM {
                     .heap
                     .alloc(Object::Table(super::object::TableObject::new()));
                 self.set_value(operands[0], Value::Object(table))?;
+                self.gc_safepoint();
             }
 
             Opcode::MakeSlice => {
@@ -1725,6 +1809,7 @@ impl VM {
                 let range = self.get_value(operands[2])?;
                 let slice = self.make_slice_value(object, range)?;
                 self.set_value(operands[0], slice)?;
+                self.gc_safepoint();
             }
 
             Opcode::MakeStruct => {
@@ -1742,6 +1827,7 @@ impl VM {
                             layout,
                         )));
                 self.set_value(operands[0], Value::Object(struct_obj))?;
+                self.gc_safepoint();
             }
 
             Opcode::MakeStructField => {
@@ -1782,6 +1868,7 @@ impl VM {
                     .heap
                     .alloc(Object::Enum(super::object::EnumObject::new(tag, fields)));
                 self.set_value(operands[0], Value::Object(enum_obj))?;
+                self.gc_safepoint();
             }
 
             Opcode::TypeTag => {
@@ -1956,6 +2043,7 @@ impl VM {
                 let range = Range::new(lhs, rhs)?;
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
             Opcode::RangeInclusive => {
                 let lhs = self.get_value(operands[1])?;
@@ -1963,29 +2051,34 @@ impl VM {
                 let range = Range::inclusive(lhs, rhs)?;
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
             Opcode::RangeFull => {
                 let range = Range::range_full();
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
             Opcode::RangeFrom => {
                 let lhs = self.get_value(operands[1])?;
                 let range = Range::range_from(lhs)?;
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
             Opcode::RangeTo => {
                 let lhs = self.get_value(operands[1])?;
                 let range = Range::range_to(lhs)?;
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
             Opcode::RangeToInclusive => {
                 let lhs = self.get_value(operands[1])?;
                 let range = Range::range_to_inclusive(lhs)?;
                 let range_obj = self.heap.alloc(Object::Range(range));
                 self.set_value(operands[0], Value::Object(range_obj))?;
+                self.gc_safepoint();
             }
 
             // Iteration Support
@@ -1994,6 +2087,7 @@ impl VM {
                 let iter = obj.make_iterator()?;
                 let enum_obj = self.heap.alloc(Object::Enumerator(iter));
                 self.set_value(operands[0], Value::Object(enum_obj))?;
+                self.gc_safepoint();
             }
 
             Opcode::IterNext => {
@@ -2051,6 +2145,9 @@ impl VM {
         self.state.rbp = caller.rbp;
         self.state.set_register(RETURN_REGISTER, result)?;
         self.state.pc = caller.pc + 1;
+        // 续体完成（pcall/数组高阶方法）可能刚分配结果数组；R0 已写入，
+        // 调用者栈/帧已恢复，是安全点。
+        self.gc_safepoint();
         Ok(())
     }
 
