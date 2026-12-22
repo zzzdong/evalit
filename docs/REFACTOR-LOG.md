@@ -592,3 +592,51 @@
     本次只删控制流，无 unsafe/GC/存储布局变更，未重跑 Miri；CI advisory 的 Miri/ASan 继续运行。
     若未来确实需要“无 await 时也能被宿主抢占 CPU”，再以显式 budgeted poll 或安全点预算加回，
     不默认把每指令预算放回所有路径。
+
+- GC 操作点优化：分配驱动 `gc_pending` + 安全点回收（2026-12-22）。
+  - **提交**：`6bb295f`。主循环不再每指令 `if gc_stress || heap.should_collect()`；`Heap` 增
+    `gc_pending`，`Heap::alloc` 在 `bytes_allocated >= next_gc_threshold` 时只置位（不在 alloc
+    内回收），`collect` 清除，阈值 setter（`set_gc_threshold`/`set_min_collect_threshold`）重算；
+    `should_collect()` 返回该 pending 标志。VM 新增 `gc_safepoint()`，只在安全点回收：
+    - 基本块/循环回边：`Jump`/`BrIf` 后、`Ret` 前；
+    - 分配指令结果 `set_value` 入根后：`MakeFuncObj`/`MakeArray`/`MakeMap`/`MakeTable`/
+      `MakeSlice`/`MakeStruct`/`MakeEnum`/`Range*`/`MakeIter`；
+    - 调用/回调边界：`Call`/`CallEx` 进入被调帧前、`CallEx` native 结果写回 R0 后、
+      `CallNative`/`CallMethod`/`pcall` 结果入根后、续体 `finish_continuation` 写回 R0 后；
+    - `Await` 恢复/挂起边界；
+    - 长直线基本块兜底：`guard_check_slow`（每 1024 步）开头先 `gc_safepoint()` 再查
+      step/timeout/memory，内存护栏看到回收后的 live bytes；
+    - `gc_stress` 是测试专用模式：用 `const GC_STRESS: bool` 泛型在 `poll_run_value_inner` /
+      `run_sync_until_depth_inner` 保留每指令 GC，正常热循环不再含每指令 GC 分支。
+  - **为什么不在 alloc 内直接回收**：`MakeEnum` 刚从数据栈弹出的字段、`MakeFuncObj` 的捕获
+    `Vec`、续体刚构造的结果数组/`ret` 等此时只在 Rust 局部变量里，尚未成为 GC 根；先在
+    `alloc` 置位、等结果写入寄存器/栈/续体后再回收，才能保持精确根契约。
+  - **测试**：lib 新增 `gc_pending_is_latched_by_allocation_and_cleared_by_collect`（pending 置位/
+    collect 清除/阈值调高撤销/再次置位）；system 新增
+    `straight_line_allocations_trigger_gc_at_allocation_safepoint`（120 个 `[1];`、小于 1024 步的
+    直线块，验证分配点安全点）与 `loop_back_edge_collects_gc_requested_by_host_getter`（host
+    getter 在 `PropGet` 物化数组、无分配指令 hook/`CallMethod`/1024 检查点，由循环回边消费）。
+    全量 **573 passed**（lib 176 / correctness 38 / feature 153 / performance 24+2 ignored /
+    regression 40 / smoke 13 / system 129）；基线新增 3 条（无改名/删除），README 100.00%。
+  - **验证**：`cargo test --all-targets --no-fail-fast` 573 passed；`cargo test --no-default-features`
+    （176+38+153+24+40+13+115，2 ignored + 6 doc ignored）、`cargo test --doc`、`cargo test --test
+    performance -- --ignored`、`cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`
+    通过；`EVALIT_ARTIFACT=1 tools/run-tests.sh all,lib` 573 条，`compare_artifacts.py` 无状态互换/
+    无回退；release `gc_roots` 8 passed；ASan `gc_roots` 8 passed；Miri
+    `cargo +nightly miri test --lib runtime::vm::gc::tests` 7 passed（61.73s）；未重跑完整 Miri。
+  - **基准（临时 harness，WSL2 i7-7700，`taskset -c 2`，release，base=`c83674d` vs new，交替
+    9 轮取中位数，结果均 match）**：`alloc_gc` 1.03×、`gc_churn` 1.06×、`callbacks` 0.97×
+    （15 轮复测 1.05×）、`arith_for` 1.01×、`arith_while` 1.02×、`nested_for` 1.13×（15 轮复测
+    0.94×，噪声）、`array_push` 1.04×、`table_int` 1.14×（15 轮复测 1.00×，噪声）、`array_index`
+    1.09×、`dynamic_prop` 1.02×、`string_create` 0.99×、`fib27` 1.08×（15 轮复测 1.10×）。
+    WSL2 噪声约 ±5–10%；较稳定的是 `fib27` ~1.08–1.10×、`array_index` ~1.09×、`alloc_gc`/
+    `gc_churn` ~1.03–1.06×，其余多在噪声内；没有稳定回退。GC 的 mark/sweep 成本与阈值策略未变，
+    这次只去掉每指令阈值轮询并把回收点前移到分配/回边/调用/续体/检查点；分配密集负载与 Lua 的
+    3–4.5× 差距仍需后续 GC/分配器与字节码/分派优化。
+  - **偏差/后续**：host getter 的 `PropGet` 物化没有单独分配 hook，依赖循环回边/`Ret`/1024 检查点
+    （已有回边回归）；若将来要求直线块里 host getter 分配也立即回收，可在 `PropGet` host 分支或
+    MIR 侧加安全点。`gc_pending` 仍按 `bytes_allocated`（`size_of::<Object>()` 槽位口径）判断，
+    不按对象 payload 大小改变触发；payload 由内存护栏单独计费。长直线块（无回边/调用/分配 hook，
+    如只做 host getter）由 1024 步检查点兜底，最多延迟 1024 步。文档同步：`AGENTS.md` 运行时/GC
+    契约/性能要点、`docs/GC-DESIGN.md` 4.1/4.2/INV-4/P1-F/新增「GC 操作点优化」、`docs/TESTING.md`、
+    `docs/TODO.md`、`docs/README.md`、`README` 文档数字、`docs/test-baseline.jsonl`。

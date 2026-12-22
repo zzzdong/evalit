@@ -220,9 +220,9 @@ EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden
   转源码编译，能编译的脚本带步数预算运行，不得 panic）。无 cargo-fuzz 环境时，
   `tests/correctness/robustness.rs` 的固定种子 fuzz-lite 回归作为 CI 门槛。
 - 说明：2026-12-22 已在本地 nightly（2026-12-15）跑通 Miri `cargo +nightly miri test --lib`
-  （当时 175 条）与 ASan GC stress（`gc_roots` 8 条）；GC 安全点改造后本地已重跑 ASan
-  `gc_roots`（8 条）与 release `gc_roots`，未重跑完整 Miri（CI advisory 继续运行）；`cargo-fuzz`
-  仍未安装，fuzz 目标以
+  （当时 175 条）与 ASan GC stress（`gc_roots` 8 条）；GC 安全点改造后本地已重跑 Miri
+  `runtime::vm::gc::tests`（7 条）、ASan `gc_roots`（8 条）与 release `gc_roots`（8 条），未重跑
+  完整 Miri（CI advisory 继续运行）；`cargo-fuzz` 仍未安装，fuzz 目标以
   `tests/correctness/robustness.rs` 的确定性 fuzz-lite 回归作为 CI 门槛。Miri/ASan 作业仍以
   `continue-on-error` 作 advisory。`cargo bench --bench vm_benchmark -- --test` 已验证 5 组基准
   均可编译并通过精确断言。

@@ -76,8 +76,9 @@
 - [x] 工具链：`Cargo.toml` 不再固定 `rust-version`（edition 2024 + let-chains，需 ≥1.88 工具链）；
       CI `msrv` 作业当前用 stable 跑 build/lib/smoke；Miri/ASan 以 CI advisory 作业 +
       `docs/TESTING.md` 命令说明；2026-12-22 已在本地 nightly 跑通 Miri（全 lib 175 条）与 ASan
-      `gc_roots`（8 条）；GC 安全点改造后本地重跑 release/ASan `gc_roots`（8 条）通过，未重跑
-      完整 Miri，CI advisory 继续运行。fuzz 目标在 `fuzz/`（cargo-fuzz 未安装），确定性 fuzz-lite 回归在
+      `gc_roots`（8 条）；GC 安全点改造后本地重跑 Miri `runtime::vm::gc::tests`（7 条）、
+      release/ASan `gc_roots`（8 条）通过，未重跑完整 Miri，CI advisory 继续运行。fuzz 目标在
+      `fuzz/`（cargo-fuzz 未安装），确定性 fuzz-lite 回归在
       `tests/correctness/robustness.rs`。
 
 ## 约定

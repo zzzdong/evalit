@@ -545,8 +545,9 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
   `msrv` 作业在 stable 工具链上跑 build/lib/smoke（`Cargo.toml` 不再固定 `rust-version`，但代码使用
   let-chains，需 ≥1.88 的工具链）；`nightly-advisory` 作业以 `continue-on-error`
   跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛；2026-12-22 本地已
-  跑通 Miri 全 lib（当时 175 条）与 ASan `gc_roots` 8 条；GC 安全点改造后未重跑完整 Miri，
-  CI advisory 继续运行）；fuzz 目标见
+  跑通 Miri 全 lib（当时 175 条）与 ASan `gc_roots` 8 条；GC 安全点改造后本地重跑
+  `cargo +nightly miri test --lib runtime::vm::gc::tests`（7 条）、release/ASan `gc_roots`（各 8 条），
+  未重跑完整 Miri，CI advisory 继续运行）；fuzz 目标见
   `fuzz/fuzz_targets/compile_and_run.rs`（cargo-fuzz，需 nightly），无外部依赖的确定性 fuzz-lite
   回归是 `tests/correctness/robustness.rs`；没有 bench 步骤（benchmark 手动运行，见
   `docs/TESTING.md` 的 5 组基准）。
