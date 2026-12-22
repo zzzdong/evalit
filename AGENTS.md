@@ -248,6 +248,21 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 - `Gc` **不得活过**所属 `Heap`/`VM`，随 VM 析构整片释放
 - 分配显式接收 `&mut Heap`（`vm.heap.alloc()` 或 `vm.new_xxx()`）
 - 只有分配需要接触堆，`Gc::borrow` 直接解引用
+- **句柄与槽位的内存模型（Stacked Borrows / Miri）**：
+  - `Gc` 的高 16 位 generation 标记/去标记用 `ptr.addr()` + `ptr.map_addr(...)` 完成，
+    保留指针 provenance；**禁止** `ptr as usize` 再 `as *mut Slot` 往返（Miri 会把句柄当
+    wildcard 指针，报 “no exposed tags have suitable permission”）。
+  - `Slot` 的可变状态全部由 `Cell`/`RefCell` 提供；分配/复用与 GC 清除只通过共享 `&Slot` 写字段
+    （`Slot::reuse`、`**slot.cell.borrow_mut() = obj`、`chunk.slots.iter()`）。**不得**对
+    `slots` / `slots[idx]` 取 `&mut`（`iter_mut`、`slots[idx] = Slot::new(...)` 等唯一借用会让
+    已发出的 `Gc` 句柄在 Stacked Borrows 下失效，存活对象也会被 Miri 判 UB）。
+  - `Heap.chunks` 是 `Vec<Box<Chunk>>` 而非 `Vec<Chunk>`：Chunk 自身必须地址稳定；`Vec<Chunk>`
+    扩容会移动 `Chunk`（连同 `slots: Box<[Slot; N]>` 字段），Stacked Borrows 会把这次移动当作
+    对槽位数组的 Unique retag，使已有 `Gc` 失效；`gc_handles_survive_chunk_growth_and_collect`
+    覆盖该场景。
+  - 陈旧句柄的 `try_slot`/`try_borrow_live` 只读 `state`/`generation`，不解引用旧对象；其合法性
+    依赖槽位数组随 `Box<Chunk>` 固定在堆上、存活到 `Heap` 析构，且槽位从不被唯一借用。改变槽位
+    布局/回收方式时必须重新审视该契约。
 - `Trace` 精确根协议：`VMRoots` 枚举 `data_stack[0..rsp]` / `registers` / 全局对象 /
   函数缓存 / env 物化值与 `env_slots` 预物化值 / `Root` 守卫 / `continuations` 续体值；VM 只有单一 `State` + 一个
   续体栈（`Continuation::Pcall`/`Array`），没有任务表（`HostAwaitable` 不是 GC 对象，不参与 Trace）
@@ -515,7 +530,8 @@ AST 深度检查拦截 `a + b + ...`、`else if` 链、`f()()()` 等不增加括
   `tests/system/gc_roots.rs` 的 debug + release GC stress、基线比较、golden 与栈预算检查；
   `msrv` 作业在 stable 工具链上跑 build/lib/smoke（`Cargo.toml` 不再固定 `rust-version`，但代码使用
   let-chains，需 ≥1.88 的工具链）；`nightly-advisory` 作业以 `continue-on-error`
-  跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛）；fuzz 目标见
+  跑 Miri（`cargo miri test --lib`）与 ASan GC stress（advisory，非合并门槛；2026-12-22 本地已
+  跑通 Miri 全 lib 175 条与 ASan `gc_roots` 8 条）；fuzz 目标见
   `fuzz/fuzz_targets/compile_and_run.rs`（cargo-fuzz，需 nightly），无外部依赖的确定性 fuzz-lite
   回归是 `tests/correctness/robustness.rs`；没有 bench 步骤（benchmark 手动运行，见
   `docs/TESTING.md` 的 5 组基准）。

@@ -22,6 +22,7 @@
 | P1-H 工程收尾 | 2026-12-21 | MSRV 1.88 + CI `msrv`/`nightly-advisory`（Miri/ASan）、cargo-fuzz 目标、确定性 fuzz-lite、基准拆 `compile/startup/steady/gc/host`、文档与基线刷新 |
 | 运行性能优化（P0/P1 + 寄存器 ABI） | 2026-12-21 | 定义操作数 `alloc_def` + 自拷贝 Mov 消除 + verifier `Len` 修复；主循环护栏局部计数；调用点 live-after 备份/死实参不再落槽；`Arc<str>` 常量共享；MIR 复制传播 + 块参数 live-out 活跃区间修复；宿主调用小实参缓冲；寄存器文件扩到 32 个并改用 R1..R8 寄存器传参（>8 溢出栈）+ callable R0；移除 AOT/Cranelift 占位（项目定位嵌入式脚本引擎） |
 | P2 环境槽位 + Any 收紧 + 封闭 struct 布局 | 2026-12-22 | 环境变量改为编译期槽位并预物化/缓存原生函数；`Type::Null` 独立、运行期禁止 Any 隐式数值/字符串转换、具体 struct 字段拒绝任意 Any；脚本 struct 封闭字段 + 固定布局 + `FieldGet/FieldSet` 槽位（layout 运行期守卫、宿主同名 struct 布局匹配、pattern 字段槽） |
+| Miri/Stacked Borrows GC 修复 | 2026-12-22 | `Gc` 指针标记改用 `addr()`/`map_addr` 保留 provenance；槽位分配/GC 只经共享 `&Slot` + `Cell`/`RefCell`；`Heap.chunks` 改为 `Vec<Box<Chunk>>` 固定槽位地址；新增多 chunk 回归；本地 Miri 全 lib 与 ASan `gc_roots` 通过 |
 
 ## 开放项
 
@@ -63,13 +64,14 @@
 - [x] 单测 / 集成测护栏改为显式 `Limits` / `with_*` 配置（`VM::new` 不再读取
       `EVALIT_*` 环境变量）；护栏用例见 `tests/performance/guardrails.rs` 与
       `tests/system/gc_roots.rs`。
-- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-22 环境槽位 + Any 收紧 + struct 固定布局后生成
-      （569 条全部通过，README 通过率 100.00%）；新增 16 条测试（lib 验证器 6、feature Any/null 2、
-      regression struct_layout 6、system 环境槽位 2），无旧测试删除。比较器把「基线通过但当前被删除」
-      的测试视为回退。
+- [x] 刷新 `docs/test-baseline.jsonl`：2026-12-22 环境槽位 + Any 收紧 + struct 固定布局 + Miri GC
+      修复后生成（570 条全部通过，README 通过率 100.00%）；新增 17 条测试（lib 验证器 6、feature
+      Any/null 2、regression struct_layout 6、system 环境槽位 2、lib GC 多 chunk 1），无旧测试删除。
+      比较器把「基线通过但当前被删除」的测试视为回退。
 - [x] 工具链：`Cargo.toml` 不再固定 `rust-version`（edition 2024 + let-chains，需 ≥1.88 工具链）；
       CI `msrv` 作业当前用 stable 跑 build/lib/smoke；Miri/ASan 以 CI advisory 作业 +
-      `docs/TESTING.md` 命令说明；fuzz 目标在 `fuzz/`，确定性 fuzz-lite 回归在
+      `docs/TESTING.md` 命令说明；2026-12-22 已在本地 nightly 跑通 Miri（全 lib 175 条）与 ASan
+      `gc_roots`（8 条）。fuzz 目标在 `fuzz/`（cargo-fuzz 未安装），确定性 fuzz-lite 回归在
       `tests/correctness/robustness.rs`。
 
 ## 约定

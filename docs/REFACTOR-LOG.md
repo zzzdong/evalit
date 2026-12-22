@@ -523,3 +523,42 @@
     作为解析键（依赖同一 AST 节点在两阶段 span 一致；已覆盖复合赋值/嵌套/函数参数/pattern）；layout/slot
     打包上限 65536；宿主同名 struct 只有字段全部在布局内才走槽，否则开放 map；正式 benchmark 尚未加入
     property/global-heavy 负载（微基准为临时 harness）。
+
+- P2 补丁：Miri / Stacked Borrows GC 修复（2026-12-22）。
+  - **提交**：`82b620a` 修复 `Gc` 句柄 provenance、槽位唯一借用与 chunk 地址稳定性 + 多 chunk 回归；
+    后续文档/基线提交。
+  - **背景**：CI `nightly-advisory` 的 `cargo miri test --lib` 在
+    `runtime::vm::gc::tests::gc_basic_alloc_and_collect` 报 Stacked Borrows UB：
+    `try_slot` 从 wildcard 指针 retag 失败（`no exposed tags have suitable permission`）。
+    追查后是三层问题叠加，而不是我们的 P2 改动本身引入：
+    ① `Gc::tag_pointer`/`untag_pointer` 用 `ptr as usize` 再 `as *mut Slot` 做 generation 高位
+    编解码，丢失 provenance，Miri 将其视为 wildcard 指针（并给出 int-to-pointer 警告）；
+    ② 即使保留 provenance，`Chunk::allocate` 的 `slots[idx] = Slot::new(...)` / `&mut self.slots[idx]`
+    与 `Heap::collect` 的 `chunk.slots.iter_mut()` 对槽位数组做唯一借用，Stacked Borrows 会弹出已发出的
+    `Gc` tag，导致存活与陈旧句柄后续访问都 UB；
+    ③ `Heap.chunks: Vec<Chunk>` 扩容时移动 `Chunk`（连同 `Box<[Slot; N]>` 字段），这次移动被 Miri
+    视为对槽位数组的 Unique retag，新建 chunk 的句柄在 `chunks.push(chunk)` 后立即失效——新加的
+    chunk 增长回归抓到了该问题。
+  - **修复**：generation 编解码改用 `raw.addr()` + `raw.map_addr(|addr| ...)`（保留 provenance，消除
+    int-to-pointer 警告）；`Slot` 删除 `new`、新增 `Slot::reuse(&self, obj, generation)`，`Chunk::allocate`
+    只拿共享 `&self.slots[idx]`；`Heap::collect` 清除阶段改为 `chunk.slots.iter()` 与
+    `**slot.cell.borrow_mut() = Object::Ordinary(Default::default())`（复用已有 `Box<Object>`，同时满足
+    clippy `replace_box`）；`Heap.chunks: Vec<Box<Chunk>>`（`#[allow(clippy::vec_box)]` 注明原因），新
+    chunk 先在独立 `Box<Chunk>` 中分配再 push。陈旧句柄 `try_slot` 只读 `state`/`generation`，依赖槽位
+    数组不释放、不被唯一借用、Chunk 地址固定。
+  - **回归**：`gc_handles_survive_chunk_growth_and_collect`（清空 chunk 0 free list 强制新 chunk ⇒
+    `chunks.len() == 2`，两个 chunk 各留句柄，只根两个对象，第三个回收后旧句柄失效、fresh 复用槽位；
+    覆盖 chunk 增长、跨 chunk 存活句柄、陈旧句柄探测与槽位复用）。
+  - **验证**：本地 nightly（2026-12-15，Miri 0.1.0）下 `cargo +nightly miri test --lib` **175 passed**
+    （全量单命令，1044.11s / 约 17 分钟；`runtime::vm::gc::tests` 6 条单跑 53.85s）；ASan GC stress
+    `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --test system gc_roots`
+    **8 passed**；普通 `cargo test --all-targets --no-fail-fast` **570 passed**（lib 175 / correctness 38 /
+    feature 153 / performance 24+2 ignored / regression 40 / smoke 13 / system 127）；
+    `cargo test --no-default-features`、`--doc`、release `gc_roots`、`performance -- --ignored`、
+    `cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings` 通过；`artifact.jsonl` 570 条无
+    回退，基线重建、README 100.00%；文档同步（`AGENTS.md` GC 契约、`docs/GC-DESIGN.md` INV-1/INV-6、
+    `docs/TESTING.md`、`docs/README.md`、`docs/TODO.md`）。
+  - **偏差/后续**：Miri/ASan 仍为 CI advisory；`cargo miri test --lib` 本地较慢（lib 单测含大量脚本
+    `eval`，且每个 chunk 初始化 4096 个占位 Slot/Box；CI 为单命令运行，必要时可拆子集或减少占位分配）；
+    无新增 unsafe 语义面，`Heap` 仍保持 `Send`（`Vec<Box<Chunk>>`）；若未来真正释放槽位内存、引入
+    `&mut Slot` 遍历或改回会移动 `Chunk` 的容器，必须重审 `try_slot`/句柄契约。

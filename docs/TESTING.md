@@ -208,7 +208,10 @@ EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden
   `cargo test --test smoke`。
 - **Miri**（UB/指针/借用，需 nightly + `rustup component add miri`）：
   `cargo +nightly miri test --lib`。CI 的 `nightly-advisory` 作业以 `continue-on-error` 运行，作
-  advisory 而非合并门槛。
+  advisory 而非合并门槛。2026-12-22 已在本地 nightly（2026-12-15）跑通 175 个 lib 测试；GC 的
+  `Gc` 指针标记用 `ptr.addr()`/`map_addr` 保留 provenance，槽位分配/复用/GC 清除只经共享 `&Slot` +
+  `Cell`/`RefCell` 写入（不产生 `&mut Slot`），详见 `docs/GC-DESIGN.md` 的 INV-6 与
+  `src/runtime/vm/gc.rs` 的 `Slot::reuse`。
 - **ASan**（GC stress 下的内存错误，需 nightly + `rust-src`）：
   `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --test system gc_roots`。
   同样在 `nightly-advisory` 作业中 advisory 运行。
@@ -216,9 +219,11 @@ EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden
   `cargo +nightly fuzz run compile_and_run`（目标见 `fuzz/fuzz_targets/compile_and_run.rs`：随机字节
   转源码编译，能编译的脚本带步数预算运行，不得 panic）。无 cargo-fuzz 环境时，
   `tests/correctness/robustness.rs` 的固定种子 fuzz-lite 回归作为 CI 门槛。
-- 说明：当前开发环境未预装 Miri/cargo-fuzz，Miri/ASan 作业以 advisory 形式加入 CI；本地验证以
-  全量测试 + GC stress + `--test` 基准为准。`cargo bench --bench vm_benchmark -- --test` 已验证
-  5 组基准均可编译并通过精确断言。
+- 说明：2026-12-22 已在本地 nightly（2026-12-15）跑通 Miri `cargo +nightly miri test --lib`
+  （175 条）与 ASan GC stress（`gc_roots` 8 条）；`cargo-fuzz` 仍未安装，fuzz 目标以
+  `tests/correctness/robustness.rs` 的确定性 fuzz-lite 回归作为 CI 门槛。Miri/ASan 作业仍以
+  `continue-on-error` 作 advisory。`cargo bench --bench vm_benchmark -- --test` 已验证 5 组基准
+  均可编译并通过精确断言。
 
 ## 推荐的工作顺序
 
@@ -250,7 +255,7 @@ EVALIT_ARTIFACT=1 ./tools/run-tests.sh
 
 脚本在发现回退（基线通过 → 当前失败/跳过）时返回非零退出码；新增用例
 （基线中不存在）不视为回退。`docs/test-baseline.jsonl` 会随用例扩充刷新（当前为
-2026-12-21 P1-H 收尾快照）。
+2026-12-22 P2 + Miri GC 修复快照，570 条全部通过）。
 
 ## 共享支撑代码
 

@@ -30,15 +30,15 @@ pub enum SlotState {
     Marked = 2, // 本轮已标记 (可达)
 }
 
-#[repr(C)]
-pub struct Slot {
-    pub state: Cell<SlotState>,      // 偏移 0：GC 标记阶段不借用 RefCell 即可读写
-    pub(crate) generation: Cell<u16>, // 代次：每次分配(含复用)递增
-    pub(crate) cell: RefCell<T>,      // 实际对象
+pub(crate) struct Slot {
+    state: Cell<SlotState>,       // 状态：GC 标记阶段不借用 RefCell 即可读写
+    generation: Cell<u16>,        // 代次：每次分配(含复用)递增
+    cell: RefCell<Box<Object>>,   // 实际对象
 }
 ```
 
-**不变量 INV-1**：`offset_of!(Slot, state) == 0`，从 `Gc` 裸指针取状态位零偏移。
+**不变量 INV-1**：`Slot` 的所有可变字段都是 `Cell`/`RefCell`；状态、代次与对象的写入都只经过
+共享引用 `&Slot`，**整个 `Heap` 不持有 `&mut Slot`**（见 INV-6）。
 
 ### 2.2 Gc<T> (Copy 句柄)
 
@@ -58,13 +58,16 @@ impl<T> Clone for Gc<T> { fn clone(&self) -> Self { *self } }
 **指针标记 (64 位)**：
 - 用户态地址低 48 位，高 16 位存 `generation`
 - `tag_pointer(ptr, gen)` / `untag_pointer(tagged) -> (ptr, gen)`
+- 标记/去标记用 `ptr.addr()` + `ptr.map_addr(...)` 保留 provenance；**不要** `ptr as usize`
+  再 `as *mut Slot` 往返——Miri 会把这种指针当成 wildcard，Stacked Borrows 报
+  “no exposed tags have suitable permission”。
 - 32 位平台 `generation` 恒为 0 (无高位空间)，仅靠 `state` 保护
 
 ### 2.3 Heap (分块非移动)
 
 ```rust
 pub struct Heap {
-    chunks: Vec<Chunk>,                  // 每个 Chunk 自带 Vec<usize> free list
+    chunks: Vec<Box<Chunk>>,             // 每个 Chunk 自带 Vec<usize> free list；Chunk 地址固定
     worklist: Vec<Gc<Object>>,           // 标记阶段的工作列表
     bytes_allocated: usize,
     next_gc_threshold: usize,
@@ -72,6 +75,12 @@ pub struct Heap {
 
 const CHUNK_BYTES: usize = 64 * 1024; // 按字节非槽数，适应对象大小变化
 ```
+
+**为什么 chunks 是 `Vec<Box<Chunk>>`**：`Chunk` 里的 `slots: Box<[Slot; N]>` 是 `Gc` 句柄的
+指向目标。若直接 `Vec<Chunk>`，扩容会把已有 `Chunk`（连同其 `slots` Box）搬走；在 Stacked
+Borrows 下这次移动等价于对槽位数组的 Unique retag，会让已发出的 `Gc` 句柄（包括存活对象）
+失效。把 `Chunk` 固定在外层 `Box` 里后，新增 chunk 只移动 `Box<Chunk>` 指针，槽位数组不再
+移动（`gc_handles_survive_chunk_growth_and_collect` 覆盖 2+ chunk、回收与槽位复用）。
 
 ---
 
@@ -164,6 +173,14 @@ impl<T> Gc<T> {
 | 正常 `borrow`/`borrow_mut` | `slot` | 违反契约即 bug，debug 立刻发现 |
 | `WeakMap`/`WeakSet` 遍历 | `try_slot` | 陈旧句柄合法存在，静默跳过 |
 | `FinalizationRegistry` 清理 | `try_slot` | 对象可能已死 |
+
+**陈旧句柄探测为何在 Stacked Borrows 下合法**：槽位数组在 `Heap::new`/新增 chunk 时分配，随
+`Box<Chunk>` 固定在堆上并存活到 `Heap` 析构，槽位内存不会提前释放或移动；分配/复用与 GC
+清除又只通过共享 `&Slot` + `Cell`/`RefCell` 写字段（`Slot::reuse`、`**slot.cell.borrow_mut() = obj`、
+`chunk.slots.iter()`），不会对槽位或槽位数组产生唯一借用。因此旧 `Gc` 的 tag 只要不被弹出，
+`try_slot` 读取 `state`/`generation` 后返回 `None` 就是合法的内存访问；它从不解引用已释放的旧
+对象（旧对象在清除时已被替换并析构）。若未来把槽位改成独立堆分配并真正释放内存、引入会取
+`&mut Slot` 的遍历，或把 `chunks` 改回会移动 `Chunk` 的容器，必须重新审视这条契约。
 
 ---
 
@@ -269,11 +286,12 @@ impl VM {
 
 | 编号 | 描述 | 状态 | 缓解 |
 |------|------|------|------|
-| INV-1 | `Slot.state` 偏移 0 | ✅ 设计保证 | `#[repr(C)]` + 静态断言 |
+| INV-1 | `Slot` 可变字段全部 `Cell`/`RefCell`，只经共享 `&Slot` 写 | ✅ 设计保证 | `Slot::reuse` / `**slot.cell.borrow_mut() = obj`；禁止 `&mut Slot` |
 | INV-2 | `generation` 高位编码 | ✅ 64 位平台 | 32 位平台退化为仅 `state` 保护 |
 | INV-3 | `Trace` 不可失败，`EnvCell` 借用失败静默跳过 | ⚠️ 已知风险 | 后续改 `Result`、或引入 `Root` 显式入根 |
 | INV-4 | `alloc` 内不触发 GC | ✅ 只在指令边界 | `VM::run` 循环开头安全点 |
 | INV-5 | `Gc` 不得活过 `Heap`/`VM` | ✅ 文档契约 + 测试 | 宿主异步函数只接收 owned 参数；安全入口在 VM 析构前物化成 `OwnedValue`；`HostObject` 回调只交换 owned 数据；**不要**把堆对象跨 `Interpreter::eval` 边界返回后再解引用 |
+| INV-6 | `Gc` 句柄 provenance 保留、槽位从不被唯一借用、Chunk 地址固定 | ✅ Miri 验证 | `ptr.addr()` / `ptr.map_addr(...)` 编解码 generation；`Heap.chunks: Vec<Box<Chunk>>`；分配/GC 只用共享 `&Slot`；`cargo +nightly miri test --lib` |
 
 ---
 
@@ -287,6 +305,8 @@ impl VM {
 - [x] `VM::run` 循环开头加入 `gc_safepoint()`
 - [x] 单测：`Gc` copy/drop/生成器/弱引用/循环引用/槽位复用 generation
 - [x] 压测：`VM::with_gc_stress(true)` 的 `tests/system/gc_roots.rs` 全绿
+- [x] Miri（Stacked Borrows / provenance）：`cargo +nightly miri test --lib` 本地通过（2026-12-22；
+      修复 `Gc` 指针标记与槽位唯一借用；新增多 chunk 增长/回收回归）
 - [x] 文档同步：`AGENTS.md` 运行时章节反映 GC 架构
 
 ---
