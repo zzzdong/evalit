@@ -148,10 +148,9 @@ fn account_value(
         Value::String(text) => {
             *bytes += text.len() + std::mem::size_of::<Value>();
         }
-        Value::Object(gc)
-            if visited.insert(*gc) => {
-                worklist.push(*gc);
-            }
+        Value::Object(gc) if visited.insert(*gc) => {
+            worklist.push(*gc);
+        }
         _ => {}
     }
 }
