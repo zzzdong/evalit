@@ -58,6 +58,14 @@ impl Effects {
         may_suspend: true,
         is_pure: false,
     };
+
+    /// 有副作用但不抛异常、不分配、不挂起的指令（如环境变量写入）。
+    pub const SIDE_EFFECT: Effects = Effects {
+        may_throw: false,
+        may_gc: false,
+        may_suspend: false,
+        is_pure: false,
+    };
 }
 
 /// 来源位置（字节偏移），用于运行时错误定位与调试映射。
@@ -244,6 +252,8 @@ pub enum MirInstKind {
     },
     /// dst = load_env slot（环境变量槽位，见 `MirModule::env_names`）
     LoadEnv { dst: MirValueId, slot: usize },
+    /// store_env slot, value（写环境变量槽位并同步运行期环境快照）
+    StoreEnv { slot: usize, value: MirOperand },
     /// dst = load_capture index
     LoadCapture { dst: MirValueId, index: usize },
     /// dst = load_current_closure（当前帧绑定的闭包对象）
@@ -417,6 +427,9 @@ impl fmt::Display for MirInstKind {
                 write!(f, "{dst} = load_const c{constant}")
             }
             MirInstKind::LoadEnv { dst, slot } => write!(f, "{dst} = load_env #{slot}"),
+            MirInstKind::StoreEnv { slot, value } => {
+                write!(f, "store_env #{slot} = {value}")
+            }
             MirInstKind::LoadCapture { dst, index } => {
                 write!(f, "{dst} = load_capture {index}")
             }
@@ -695,7 +708,8 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::FieldSet { .. }
         | MirInstKind::PropertySet { .. }
         | MirInstKind::IndexSet { .. }
-        | MirInstKind::ArrayPush { .. } => Vec::new(),
+        | MirInstKind::ArrayPush { .. }
+        | MirInstKind::StoreEnv { .. } => Vec::new(),
     }
 }
 
@@ -718,6 +732,7 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
         | MirInstKind::MakeStruct { .. } => {}
+        MirInstKind::StoreEnv { value, .. } => push_operand_use(&mut used, value),
         MirInstKind::MakeClosure { captures, .. } => {
             for capture in captures {
                 push_operand_use(&mut used, capture);
@@ -916,7 +931,8 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
         | MirInstKind::FieldSet { .. }
         | MirInstKind::IndexSet { .. }
         | MirInstKind::ArrayPush { .. }
-        | MirInstKind::MakeStructField { .. } => {}
+        | MirInstKind::MakeStructField { .. }
+        | MirInstKind::StoreEnv { .. } => {}
     }
 }
 
@@ -938,6 +954,7 @@ pub fn mir_inst_operands_mut<F: FnMut(&mut MirOperand)>(inst: &mut MirInst, mut 
         | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
         | MirInstKind::MakeStruct { .. } => {}
+        MirInstKind::StoreEnv { value, .. } => visit_operand(&mut f, value),
         MirInstKind::MakeClosure { captures, .. } => {
             for capture in captures {
                 visit_operand(&mut f, capture);

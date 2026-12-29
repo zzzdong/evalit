@@ -178,11 +178,15 @@ Restore」。
 
 ### 环境槽位与脚本 struct 固定布局
 
-**环境槽位（`LoadEnv`）**：
-- 语义分析/lowering 知道所有外部名字；`MirBuilder::load_external_variable` 在
-  `MirModule.env_names` 中按首次引用顺序分配槽位，`MirInstKind::LoadEnv { dst, slot }` 不再携带字符串常量
-  （`MirConstant` 池也不再放环境变量名）。codegen 发 `load_env dst, slot`；`Module.env_names` 保存
-  `Arc<str>` 名字表，同时用于宿主错误信息/`Session` 同步。
+**环境槽位（`LoadEnv` / `StoreEnv`）**：
+- 语义分析/lowering 知道所有外部名字；`MirBuilder::load_external_variable` / `store_external_variable` 在
+  `MirModule.env_names` 中按首次引用顺序分配槽位，`MirInstKind::LoadEnv { dst, slot }` /
+  `MirInstKind::StoreEnv { slot, value }` 不再携带字符串常量
+  （`MirConstant` 池也不再放环境变量名）。codegen 发 `load_env dst, slot` / `store_env slot, value`；
+  `Module.env_names` 保存 `Arc<str>` 名字表，同时用于宿主错误信息/`Session` 同步。
+- 脚本对标识符赋值/复合赋值时，若名字解析为环境变量（局部/捕获优先）则发 `StoreEnv`
+  而不是对 `LoadEnv` 产生的 SSA 值做 `Move`；`StoreEnv` 先写 `env_slots`（GC 根）再同步
+  `env.symbols` 为 `Value`，因此 `Session::get_global` 能看到脚本写回的新值。
 - VM 启动（`ensure_prepared`）时执行 `prepare_env_slots`：按 `Module.env_names` 从 `Environment` 预物化
   `env_slots: Vec<Option<Value>>`——普通值克隆；**函数型全局只分配一次 `Object::NativeFunction` 并缓存**
   （旧实现每次 `LoadEnv` 都做 `BTreeMap<String, EnvVariable>` 字符串查找并 `heap.alloc` 一个新对象）。
@@ -190,7 +194,7 @@ Restore」。
 - `LoadEnv` 只读槽并写目标寄存器；缺失槽（编译期环境有、运行期环境没有）在读取时报
   `RuntimeError::internal("undefined variable")`。`Session::set_global` / `VM::set_global_owned` 先更新
   `env_slots`（GC 根）再同步 `env` 快照；`Session::get_global` 仍读 `env` 快照（函数型全局按原语义报错）。
-  手写/稀疏 `Module` 的 `env_names` 为空即没有可用槽，`verifier` 检查 `LoadEnv` 槽位范围。
+  手写/稀疏 `Module` 的 `env_names` 为空即没有可用槽，`verifier` 检查 `LoadEnv` / `StoreEnv` 槽位范围。
 
 **脚本 `struct`：封闭字段 + 固定布局 + 字段槽**：
 - 用户裁决：脚本 `struct` 是**封闭字段模型**（不能动态增删字段）。`TypeContext::StructDef.fields` 按字段名

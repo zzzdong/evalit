@@ -801,6 +801,7 @@ fn required_effects(kind: &MirInstKind) -> crate::compiler::mir::inst::Effects {
         | MirInstKind::Move { .. }
         | MirInstKind::TypeTag { .. } => Effects::PURE,
         MirInstKind::LoadEnv { .. } | MirInstKind::LoadCurrentClosure { .. } => Effects::THROW,
+        MirInstKind::StoreEnv { .. } => Effects::SIDE_EFFECT,
         MirInstKind::MakeClosure { .. }
         | MirInstKind::MakeArray { .. }
         | MirInstKind::MakeMap { .. }
@@ -1146,6 +1147,17 @@ fn check_inst_refs(
                     len: module.env_names.len(),
                 });
             }
+        }
+        MirInstKind::StoreEnv { slot, value } => {
+            if *slot >= module.env_names.len() {
+                return Err(MirVerifyError::InvalidEnvSlot {
+                    function: function_id,
+                    block: block.id.as_u32(),
+                    slot: *slot,
+                    len: module.env_names.len(),
+                });
+            }
+            check_operand(value)?;
         }
         MirInstKind::LoadCapture { .. } => {}
         MirInstKind::LoadCurrentClosure { .. } => {}

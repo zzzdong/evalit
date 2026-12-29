@@ -131,6 +131,36 @@ fn session_reads_and_writes_globals() {
     );
 }
 
+/// 脚本可以通过赋值/复合赋值写回环境变量，且 Session::get_global 看到新值。
+#[test]
+fn script_assignment_updates_environment_slots() {
+    let env = Environment::new().with_variable("value", 10i64);
+    let script =
+        Script::compile("value += 5; value = value * 2; return value;", env).expect("compiles");
+    let mut session = Session::from_script(script).expect("valid session");
+    assert_eq!(
+        session.run_blocking().expect("run"),
+        Some(OwnedValue::Int(30))
+    );
+    assert_eq!(
+        session.get_global("value").expect("read global"),
+        Some(OwnedValue::Int(30))
+    );
+
+    // 局部变量遮蔽同名环境变量时写的是局部，不应污染 env。
+    let env = Environment::new().with_variable("x", 1i64);
+    let script = Script::compile("let x = 100; x += 1; return x;", env).expect("compiles");
+    let mut session = Session::from_script(script).expect("valid session");
+    assert_eq!(
+        session.run_blocking().expect("run"),
+        Some(OwnedValue::Int(101))
+    );
+    assert_eq!(
+        session.get_global("x").expect("read global"),
+        Some(OwnedValue::Int(1))
+    );
+}
+
 /// 原生函数型全局在 VM 启动时预物化为一个缓存的 `NativeFunction` 对象：
 /// 多次 `load_env` 返回同一对象（身份稳定），GC stress 下仍存活。
 #[test]

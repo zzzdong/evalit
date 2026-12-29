@@ -176,6 +176,11 @@ pub trait InstBuilder {
         dst
     }
 
+    fn store_external_variable(&mut self, name: String, value: MirOperand) {
+        let slot = self.module_mut().intern_env_slot(&name);
+        self.emit_inst(MirInstKind::StoreEnv { slot, value }, Effects::SIDE_EFFECT);
+    }
+
     fn make_closure(&mut self, func: MirFunctionId, captures: Vec<MirOperand>) -> MirOperand {
         let dst = self.alloc();
         self.emit_inst(

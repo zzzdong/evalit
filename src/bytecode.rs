@@ -292,6 +292,8 @@ pub enum Opcode {
     LoadConst,
     /// load_env dst, name
     LoadEnv,
+    /// store_env slot, value
+    StoreEnv,
     /// halt
     Halt,
     /// push src
@@ -437,6 +439,7 @@ impl fmt::Display for Opcode {
             Opcode::Ret => write!(f, "ret"),
             Opcode::LoadConst => write!(f, "load_const"),
             Opcode::LoadEnv => write!(f, "load_env"),
+            Opcode::StoreEnv => write!(f, "store_env"),
             Opcode::Mov => write!(f, "mov"),
             Opcode::Not => write!(f, "not"),
             Opcode::Neg => write!(f, "neg"),

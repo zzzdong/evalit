@@ -1714,6 +1714,15 @@ impl VM {
                 }
             }
 
+            Opcode::StoreEnv => {
+                let slot = operands[0].as_immd();
+                if slot < 0 || slot as usize >= self.env_slots.len() {
+                    return Err(RuntimeError::internal("invalid env slot"));
+                }
+                let value = self.get_value(operands[1])?;
+                self.store_env_slot(slot as usize, value)?;
+            }
+
             Opcode::LoadCapture => {
                 let index = operands[1].as_immd();
                 if index < 0 {
@@ -2721,6 +2730,22 @@ impl VM {
             // 先写入槽位（GC 根），再同步 env 快照。
             self.env_slots[index] = Some(value.clone());
         }
+        self.env
+            .symbols
+            .insert(name.to_string(), EnvVariable::Value(value));
+        Ok(())
+    }
+
+    /// 写入环境变量槽位（脚本 `store_env`）：先更新 GC 根 `env_slots`，再同步
+    /// `env` 快照，使 `Session::get_global` 能看到脚本写入的新值。
+    fn store_env_slot(&mut self, slot: usize, value: Value) -> Result<(), RuntimeError> {
+        let name = self
+            .program
+            .env_names
+            .get(slot)
+            .cloned()
+            .ok_or_else(|| RuntimeError::internal("invalid env slot"))?;
+        self.env_slots[slot] = Some(value.clone());
         self.env
             .symbols
             .insert(name.to_string(), EnvVariable::Value(value));

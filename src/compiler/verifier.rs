@@ -429,6 +429,16 @@ impl<'a> Verifier<'a> {
                     });
                 }
             }
+            Opcode::StoreEnv => {
+                let slot = expect_immd(pc, operands[0])?;
+                if slot < 0 || slot as usize >= self.module.env_names.len() {
+                    return Err(VerifyError::InvalidEnvSlot {
+                        pc,
+                        slot,
+                        len: self.module.env_names.len(),
+                    });
+                }
+            }
             // PropGet: dst, object, prop_const；PropSet 的常量在 operands[1]。
             Opcode::PropGet => check_constant(operands[2])?,
             Opcode::PropSet => check_constant(operands[1])?,
@@ -769,6 +779,7 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         Opcode::Ret => vec![Operand::Register(RETURN_REGISTER)],
         // 数据搬运
         Opcode::Mov => vec![operands[1]],
+        Opcode::StoreEnv => vec![operands[1]],
         Opcode::Push => vec![operands[0]],
         // 算术 / 比较 / 逻辑：dst, src1, src2
         Opcode::Not

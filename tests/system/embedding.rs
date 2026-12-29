@@ -209,3 +209,21 @@ fn pcall_catches_host_function_errors() {
     let report = run_vm(program, env).unwrap();
     assert_eq!(report, true);
 }
+
+#[test]
+fn script_writes_environment_variable_from_closure() {
+    init_logger();
+
+    let mut env = Environment::new();
+    env.insert("counter", 0i64);
+    let script = r#"
+    let bump = || { counter += 1; };
+    bump();
+    bump();
+    counter = counter + 10;
+    return counter;
+    "#;
+    let program = compile(script, &env).unwrap();
+    let result = run_vm(program, env).unwrap();
+    assert_eq!(result, 12i64);
+}

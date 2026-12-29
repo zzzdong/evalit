@@ -617,7 +617,7 @@ fn local_flags(function: &MirFunction) -> MirFunctionFlags {
                     flags.has_await = true;
                     flags.has_spawn_or_suspend = true;
                 }
-                MirInstKind::LoadEnv { .. } => {
+                MirInstKind::LoadEnv { .. } | MirInstKind::StoreEnv { .. } => {
                     flags.uses_host = true;
                     flags.uses_environment_lookup = true;
                 }
@@ -651,6 +651,7 @@ fn collect_function_operand_refs(inst: &super::inst::MirInst, out: &mut BTreeSet
                 visit_function_ref(operand, out);
             }
         }
+        MirInstKind::StoreEnv { value, .. } => visit_function_ref(value, out),
         MirInstKind::Move { src, .. } => visit_function_ref(src, out),
         MirInstKind::Unary { src, .. } => visit_function_ref(src, out),
         MirInstKind::Binary { lhs, rhs, .. } => {

@@ -1053,6 +1053,16 @@ impl<'a> ASTLower<'a> {
         let AssignExpression { object, op, value } = expr;
 
         let Some(op) = op else {
+            // 环境变量写入：编译期槽位在运行期有 StoreEnv，不能再像局部变量
+            // 那样只 Move 到一个刚 LoadEnv 出来的 SSA 值（那样写回会静默丢失）。
+            if let Expression::Identifier(ident) = &object.node
+                && self.is_env_binding(ident.name())
+            {
+                let value = self.lower_expression(*value);
+                self.builder
+                    .store_external_variable(ident.name().to_string(), value);
+                return value;
+            }
             // 普通赋值：目标只能是标识符（semantic 已保证）。
             let object = self.lower_expression(*object);
             let value = self.lower_expression(*value);
@@ -1073,12 +1083,17 @@ impl<'a> ASTLower<'a> {
         // 求值顺序与普通赋值/索引赋值一致：目标（对象 → 索引）→ 右值。
         let target = *object;
         match target.node.clone() {
-            Expression::Identifier(_) => {
+            Expression::Identifier(ident) => {
                 let old = self.lower_expression(target.clone());
                 let rhs = self.lower_expression(*value);
                 let result = self.builder.binop(mir_op, old, rhs);
-                let dst = self.lower_expression(target);
-                self.builder.assign(dst, result);
+                if self.is_env_binding(ident.name()) {
+                    self.builder
+                        .store_external_variable(ident.name().to_string(), result);
+                } else {
+                    let dst = self.lower_expression(target);
+                    self.builder.assign(dst, result);
+                }
                 result
             }
             Expression::PropertyGet(prop) => {
@@ -1214,6 +1229,17 @@ impl<'a> ASTLower<'a> {
             LiteralExpression::Char(c) => self.builder.constant_operand(MirConstant::Char(c)),
             LiteralExpression::String(s) => self.builder.load_constant_string(&s),
         }
+    }
+
+    /// 标识符是否解析为环境变量绑定（局部/外层捕获优先于环境，与
+    /// `lower_identifier` 的名字解析顺序一致）。
+    fn is_env_binding(&self, name: &str) -> bool {
+        self.symbols.lookup(name).is_none()
+            && !self
+                .outer_symbols
+                .as_ref()
+                .is_some_and(|outer| outer.lookup(name).is_some())
+            && self.env.get(name).is_some()
     }
 
     fn lower_identifier(&mut self, identifier: IdentifierExpression) -> Value {

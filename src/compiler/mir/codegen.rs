@@ -399,6 +399,14 @@ impl MirCodegen {
                     Operand::new_immd(*slot as isize),
                 ));
             }
+            MirInstKind::StoreEnv { slot, value } => {
+                let value_op = self.gen_operand(value, ctx)?;
+                self.codes.push(Bytecode::double(
+                    Opcode::StoreEnv,
+                    Operand::new_immd(*slot as isize),
+                    value_op,
+                ));
+            }
             MirInstKind::LoadCapture { dst, index } => {
                 let dst_op = self.gen_value_operand(*dst)?;
                 self.codes.push(Bytecode::double(
