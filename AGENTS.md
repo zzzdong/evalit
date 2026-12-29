@@ -265,6 +265,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   不得在 `alloc` 内回收（`MakeEnum` 刚弹出的字段、续体 Rust `Vec` 等尚未入根）。回收只发生在
   `gc_safepoint()`：`Jump`/`BrIf` 后、`Ret` 前、分配指令 `set_value` 后、`Call*`/native/回调/
   续体结果入根后、`Await` 边界、1024 步 `guard_check_slow`；`gc_stress` 用 const 泛型保留每指令慢路径。
+  若 `Heap::collect` 开始时发现任一存活槽位被 `RefCell::borrow_mut` 占用（宿主持有可变借用），
+  立即放弃本次回收并保持 `gc_pending`（不设 Marked），借用释放后的下一个安全点重试；
+  `Gc::try_borrow_live` 使用 `try_borrow`，借用冲突时返回 `None` 而不是 panic。
 - **句柄与槽位的内存模型（Stacked Borrows / Miri）**：
   - `Gc` 的高 16 位 generation 标记/去标记用 `ptr.addr()` + `ptr.map_addr(...)` 完成，
     保留指针 provenance；**禁止** `ptr as usize` 再 `as *mut Slot` 往返（Miri 会把句柄当
@@ -295,7 +298,8 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 - **可观测与配置**：`VM::gc_collect()` 显式回收、`VM::gc_stats() -> GcStats`（live_objects /
   live_bytes / slot_bytes / 阈值 / collections / allocations / roots）、`VM::with_gc_threshold` /
   `Limits::with_gc_threshold` / `Script::with_gc_threshold` 配置触发阈值；根守卫可命名
-  （`VM::root_named` / `Root::name` / `VM::root_names`）
+  （`VM::root_named` / `Root::name` / `VM::root_names`）；`Root` 只是保活订阅（可跨线程 drop），
+  不提供取回 `Value` 的访问器，调用方需在所属 VM 存活期内使用创建守卫时的原 `Value`。
 - `HostObject` 的字段 getter/setter 与方法实参/返回值都是 `OwnedValue`，宿主数据里不出现
   属于 VM 的 `Gc`；VM 在 `PropGet` / `PropSet` / 宿主方法边界做快照与物化
 

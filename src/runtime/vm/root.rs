@@ -15,9 +15,14 @@
 //!
 //! ```ignore
 //! let guard = vm.root(&value);      // 期间 value 不会被回收
-//! async move { /* 用 value 的地方 */ }
+//! async move { /* 在同一 VM 存活期内使用 value */ }
 //! // guard drop 时自动解除
 //! ```
+//!
+//! `Root` 只是「保活订阅」（registrar）：它**不提供**重新取回 `Value` 的访问器，
+//! 因此无法在 VM 销毁后从守卫里构造悬垂 `Gc`。需要使用时请保留创建守卫时传入
+//! 的 `Value`（并遵守 `Value`/`Gc` 不得活过所属 VM 的契约）；`Root` 可以在别的
+//! 线程 drop，但只能做根集合的增删，不能读取任何对象。
 use std::sync::{Arc, Mutex};
 
 use crate::runtime::Object;
@@ -49,12 +54,12 @@ pub struct Root {
 
 impl Root {
     /// 把一个值钉成根。非对象值（数字、字符串等）不需要根，返回 `None`。
-    pub fn new(value: &Value, stack: RootStack) -> Option<Self> {
+    pub(crate) fn new(value: &Value, stack: RootStack) -> Option<Self> {
         Self::new_inner(value, stack, None)
     }
 
     /// 带名字的根守卫（诊断/GC 观测用，例如 `"host-future-arg"`）。
-    pub fn named(value: &Value, stack: RootStack, name: impl Into<String>) -> Option<Self> {
+    pub(crate) fn named(value: &Value, stack: RootStack, name: impl Into<String>) -> Option<Self> {
         Self::new_inner(value, stack, Some(name.into()))
     }
 
@@ -74,11 +79,6 @@ impl Root {
             stack,
             name,
         })
-    }
-
-    /// 被钉住的值。
-    pub fn value(&self) -> Value {
-        Value::Object(self.gc)
     }
 
     /// 根守卫的名字（未命名时为 `None`）。

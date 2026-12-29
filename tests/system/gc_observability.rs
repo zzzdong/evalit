@@ -160,6 +160,41 @@ fn root_guard_can_be_dropped_on_another_thread() {
     assert!(vm.gc_stats().live_objects <= 2);
 }
 
+/// VM 先于根守卫销毁时，Root drop 只操作根栈 Arc，不解引用已释放的堆/槽位；
+/// Root 不再提供 `value()` 访问器，因此无法在 VM 销毁后重新拿到悬垂 `Gc`。
+#[test]
+fn root_guard_drop_after_vm_teardown_is_safe() {
+    let module = compile("return [1, 2];", &Environment::new()).expect("compiles");
+    let mut vm = VM::try_new(module, Environment::new()).expect("valid module");
+    let value = vm.run().expect("run").expect("value");
+    let root = vm.root_named("outlives-vm", &value).expect("root");
+    drop(vm);
+    drop(root);
+}
+
+/// 对象正被可变借用时，`gc_collect` 必须安全延后（不能 RefCell panic 留下 Marked
+/// 状态），借用释放后的下一次回收正常完成。
+#[test]
+fn gc_collect_while_object_is_mutably_borrowed_is_deferred() {
+    let module = compile("return [1, 2, 3];", &Environment::new()).expect("compiles");
+    let mut vm = VM::try_new(module, Environment::new()).expect("valid module");
+    let value = vm.run().expect("run").expect("value");
+    let root = vm.root(&value).expect("root");
+    let gc = value.as_object().expect("array object");
+    let before = vm.gc_stats().collections;
+    let borrowed = gc.borrow_mut();
+    vm.gc_collect();
+    assert_eq!(
+        vm.gc_stats().collections,
+        before,
+        "collection must be deferred while a live slot is mutably borrowed"
+    );
+    drop(borrowed);
+    vm.gc_collect();
+    assert!(vm.gc_stats().collections > before);
+    drop(root);
+}
+
 /// 分配驱动 + 分配点安全点：没有分支/循环的直线基本块，只要分配越过阈值也会
 /// 在 `MakeArray` 结果入根后回收，不依赖 1024 步检查点或循环回边。
 #[test]

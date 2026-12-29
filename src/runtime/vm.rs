@@ -1011,7 +1011,9 @@ impl VM {
     /// 把一个值钉成根，直到返回的守卫被 drop。
     ///
     /// 宿主注册的异步函数若捕获了 `Value`，必须用它在 future 存活期间保住对象
-    /// ——否则脚本在 `await` 之前继续执行时，GC 可能回收它。
+    /// ——否则脚本在 `await` 之前继续执行时，GC 可能回收它。守卫只负责保活，
+    /// 不提供取回 `Value` 的访问器（避免 VM 销毁后构造悬垂 `Gc`）；调用方应使用
+    /// 创建守卫时的原 `Value`，并保证它在所属 VM 存活期内使用。
     pub fn root(&self, value: &Value) -> Option<Root> {
         Root::new(value, Arc::clone(&self.roots))
     }

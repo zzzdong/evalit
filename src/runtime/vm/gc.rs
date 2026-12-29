@@ -172,9 +172,8 @@ impl Gc<Object> {
         if !slot.is_live() {
             return None;
         }
-        Some(std::cell::Ref::map(slot.cell.borrow(), |boxed| {
-            boxed.as_ref()
-        }))
+        let borrowed = slot.cell.try_borrow().ok()?;
+        Some(std::cell::Ref::map(borrowed, |boxed| boxed.as_ref()))
     }
 }
 
@@ -384,8 +383,28 @@ impl Heap {
         self.bytes_allocated
     }
 
+    /// 是否有存活槽位正被可变借用（`RefCell::borrow_mut`，例如宿主读改写宿主
+    /// 可见对象时）。GC 需要共享借用每个对象展开子引用；若此时强行回收会 panic
+    /// 并在堆里留下半标记状态，因此预先检测并放弃本次回收。
+    fn any_live_slot_borrowed(&self) -> bool {
+        self.chunks.iter().any(|chunk| {
+            chunk
+                .slots
+                .iter()
+                .any(|slot| slot.state.get() != SlotState::Free && slot.cell.try_borrow().is_err())
+        })
+    }
+
     /// 执行标记-清除 GC。
+    ///
+    /// 若宿主正持有某个存活对象的可变借用，本次回收直接延后（保持
+    /// `gc_pending`），不修改任何槽位状态；借用释放后的下一个安全点会重试。
     pub fn collect(&mut self, roots: &mut impl Trace) {
+        if self.any_live_slot_borrowed() {
+            self.gc_pending = true;
+            return;
+        }
+
         // 1. 标记阶段
         self.worklist.clear();
         roots.trace(&mut self.worklist);
