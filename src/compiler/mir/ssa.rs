@@ -120,6 +120,12 @@ pub fn convert_function_to_ssa(function: &mut MirFunction) -> Result<(), MirSsaE
     // 1. 收集定义/使用。
     let var_info = collect_var_info(function);
 
+    // 1.5. 定义可达性（必定义分析）：任何使用都必须所有到达路径上已定义。
+    // 前端 lowering 会给 `let x;` 填 null、按作用域隐藏块内局部变量，因此正常
+    // 产物都满足；这里把手写/异常 MIR 的“部分路径未定义”变成明确 SSA 错误，
+    // 而不是在重命名/验证阶段留下旧 id 或报缺失前驱版本。
+    validate_definite_assignment(function, &block_ids, &preds)?;
+
     // 2. 确定 phi 放置点并做 pruned SSA 剪枝。
     let mut phi_placements = determine_phi_nodes(&var_info, &dominance_frontier, &preds);
     prune_dead_phi_placements(function, &mut phi_placements);
@@ -215,6 +221,110 @@ fn collect_var_info(function: &MirFunction) -> BTreeMap<MirValueId, VariableInfo
         }
     }
     map
+}
+
+/// 必定义分析（definite assignment / reaching definitions 的 must 版本）。
+///
+/// 对每个块计算 `in = ∩ out[pred]`（入口块为空，块参数在入口定义），顺序扫描
+/// 指令时先检查 uses 再纳入 defs；任何 use 不在 `in ∪ 本块更早 defs` 中说明
+/// 某条到达路径没有定义该变量，返回明确错误。
+fn validate_definite_assignment(
+    function: &MirFunction,
+    block_ids: &[MirBlockId],
+    preds: &BTreeMap<MirBlockId, Vec<MirBlockId>>,
+) -> Result<(), MirSsaError> {
+    let empty = BTreeSet::new();
+    // must 分析从「所有变量都视为已定义」的顶元素开始向下收敛（入口仍为空），
+    // 否则从空集做交集会把循环回边首次迭代前的定义错误地抹掉。
+    let mut universe: BTreeSet<MirValueId> = BTreeSet::new();
+    for block in &function.blocks {
+        universe.extend(block.params.iter().copied());
+        for inst in &block.insts {
+            for def in mir_inst_defs(inst) {
+                universe.insert(def);
+            }
+        }
+    }
+    let mut out_defs: BTreeMap<MirBlockId, BTreeSet<MirValueId>> =
+        block_ids.iter().map(|id| (*id, universe.clone())).collect();
+
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            let mut in_defs: BTreeSet<MirValueId> = match preds.get(&block.id) {
+                Some(list) if !list.is_empty() => out_defs
+                    .get(&list[0])
+                    .cloned()
+                    .unwrap_or_else(|| empty.clone()),
+                _ => empty.clone(),
+            };
+            if let Some(list) = preds.get(&block.id) {
+                for pred in list.iter().skip(1) {
+                    let pred_out = out_defs.get(pred);
+                    in_defs.retain(|value| pred_out.is_some_and(|set| set.contains(value)));
+                }
+            }
+            in_defs.extend(block.params.iter().copied());
+            let mut block_out = in_defs;
+            for inst in &block.insts {
+                for def in mir_inst_defs(inst) {
+                    block_out.insert(def);
+                }
+            }
+            if out_defs.get(&block.id) != Some(&block_out) {
+                out_defs.insert(block.id, block_out);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for block in &function.blocks {
+        let mut defined: BTreeSet<MirValueId> = match preds.get(&block.id) {
+            Some(list) if !list.is_empty() => out_defs
+                .get(&list[0])
+                .cloned()
+                .unwrap_or_else(|| empty.clone()),
+            _ => empty.clone(),
+        };
+        if let Some(list) = preds.get(&block.id) {
+            for pred in list.iter().skip(1) {
+                let pred_out = out_defs.get(pred);
+                defined.retain(|value| pred_out.is_some_and(|set| set.contains(value)));
+            }
+        }
+        defined.extend(block.params.iter().copied());
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            for used in mir_inst_uses(inst) {
+                if !defined.contains(&used) {
+                    return Err(MirSsaError::new(
+                        function.id,
+                        format!(
+                            "value {used} used in block {} instruction {inst_index} is not defined on all paths",
+                            block.id.as_u32()
+                        ),
+                    ));
+                }
+            }
+            for def in mir_inst_defs(inst) {
+                defined.insert(def);
+            }
+        }
+        for used in mir_terminator_uses_vec(&block.terminator) {
+            if !defined.contains(&used) {
+                return Err(MirSsaError::new(
+                    function.id,
+                    format!(
+                        "value {used} used in block {} terminator is not defined on all paths",
+                        block.id.as_u32()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn determine_phi_nodes(
@@ -809,5 +919,40 @@ mod tests {
         assert!(convert_function_to_ssa(&mut func).is_ok());
         // 循环汇合点应产生 block params（x 或 i）
         assert!(!func.blocks[1].params.is_empty());
+    }
+
+    #[test]
+    fn partially_defined_variable_is_reported_as_ssa_error() {
+        let mut module = MirModule::new();
+        let mut func = MirFunction::new(MirFunctionId::new(0), Some("main".into()), 0);
+        let x;
+        {
+            let mut builder = MirBuilder::new(&mut module, &mut func);
+            let entry = builder.create_block("entry");
+            let then_block = builder.create_block("then");
+            let else_block = builder.create_block("else");
+            let merge = builder.create_block("merge");
+            builder.set_entry(entry);
+            builder.switch_to_block(entry);
+            let cond = builder.constant_operand(MirConstant::Bool(true));
+            builder.br_if(cond, then_block, else_block);
+
+            builder.switch_to_block(then_block);
+            x = builder.alloc();
+            let one = builder.constant_operand(MirConstant::Int(1));
+            builder.assign(x, one);
+            builder.jump(merge);
+
+            builder.switch_to_block(else_block);
+            builder.jump(merge);
+
+            builder.switch_to_block(merge);
+            builder.return_(Some(x));
+        }
+        let err = convert_function_to_ssa(&mut func).expect_err("partial definition must fail");
+        assert!(
+            err.message.contains("not defined on all paths"),
+            "unexpected error: {err}"
+        );
     }
 }
