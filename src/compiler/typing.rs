@@ -262,7 +262,8 @@ impl TypeContext {
         for stmt in stmts {
             match &stmt.node {
                 Statement::Item(ItemStatement::Function(func)) => {
-                    self.check_function_item(func)?;
+                    self.check_function_item(func)
+                        .map_err(|err| err.with_span(stmt.span()))?;
                 }
                 Statement::Item(ItemStatement::Struct(item)) => {
                     self.check_struct_item(item)?;
@@ -296,7 +297,11 @@ impl TypeContext {
                 .transpose()?,
         };
 
+        let mut seen_params = BTreeSet::new();
         for param in params {
+            if !seen_params.insert(param.name.as_str()) {
+                return Err(ErrKind::DuplicateName(param.name.clone()).into());
+            }
             let param_type = param
                 .ty
                 .as_ref()
@@ -305,6 +310,9 @@ impl TypeContext {
             func.params.push((param.name.clone(), param_type));
         }
 
+        if self.functions.contains_key(name) {
+            return Err(ErrKind::DuplicateName(name.clone()).into());
+        }
         self.functions.insert(name.clone(), Box::new(func));
 
         Ok(())
@@ -531,6 +539,13 @@ impl<'a> TypeChecker<'a> {
         self.symbols.enter_scope();
 
         for stmt in &block.0 {
+            if matches!(&stmt.node, Statement::Item(ItemStatement::Function(_))) {
+                self.symbols.leave_scope();
+                return Err(
+                    ErrKind::Message("nested function item is not supported".into())
+                        .with_span(stmt.span),
+                );
+            }
             self.check_statement(stmt)?;
         }
 
@@ -600,14 +615,26 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_pattern(&mut self, pattern: &Pattern) -> Result<(), TypeError> {
+        let mut names = BTreeSet::new();
+        self.check_pattern_into(pattern, &mut names)
+    }
+
+    fn check_pattern_into(
+        &mut self,
+        pattern: &Pattern,
+        names: &mut BTreeSet<String>,
+    ) -> Result<(), TypeError> {
         match pattern {
             Pattern::Identifier(identifier) => {
+                if !names.insert(identifier.name().to_string()) {
+                    return Err(ErrKind::DuplicateName(identifier.name().to_string()).into());
+                }
                 self.symbols.insert(identifier.name(), Type::Any);
                 Ok(())
             }
             Pattern::Tuple(tuple) => {
                 for pattern in tuple {
-                    self.check_pattern(pattern)?;
+                    self.check_pattern_into(pattern, names)?;
                 }
                 Ok(())
             }
@@ -658,7 +685,13 @@ impl<'a> TypeChecker<'a> {
         let old_return_type = self.current_function_return_type.clone();
         self.symbols.enter_scope();
 
+        let mut seen_params = BTreeSet::new();
         for param in &func_item.params {
+            if !seen_params.insert(param.name.as_str()) {
+                self.symbols.leave_scope();
+                self.current_function_return_type = old_return_type;
+                return Err(ErrKind::DuplicateName(param.name.clone()).into());
+            }
             let param_type = match param.ty.as_ref() {
                 Some(ty) => self.type_cx.resolve_type(ty)?,
                 None => Type::Any,
@@ -729,7 +762,7 @@ impl<'a> TypeChecker<'a> {
             Expression::Path(path) => self.check_path(path),
             Expression::Tuple(tuple) => self.check_tuple(tuple),
             Expression::Array(arr) => self.check_array(arr),
-            Expression::Map(_map) => Ok(Type::Any), // 暂定Map类型为Any
+            Expression::Map(map) => self.check_map(map),
             Expression::Table(table) => self.check_table(table),
             Expression::Closure(closure) => self.check_closure(closure),
             Expression::Slice(slice) => self.check_slice(slice),
@@ -772,9 +805,19 @@ impl<'a> TypeChecker<'a> {
         Ok(Type::Tuple)
     }
 
-    fn check_array(&mut self, _arr: &ArrayExpression) -> Result<Type, TypeError> {
-        // 数组类型解析逻辑
+    fn check_array(&mut self, arr: &ArrayExpression) -> Result<Type, TypeError> {
+        for element in &arr.0 {
+            self.check_expression(element)?;
+        }
         Ok(Type::Array)
+    }
+
+    fn check_map(&mut self, map: &MapExpression) -> Result<Type, TypeError> {
+        for (key, value) in &map.0 {
+            self.check_expression(key)?;
+            self.check_expression(value)?;
+        }
+        Ok(Type::Any)
     }
 
     fn check_table(&mut self, table: &TableExpression) -> Result<Type, TypeError> {
@@ -798,7 +841,13 @@ impl<'a> TypeChecker<'a> {
         // 外层函数返回类型约束。闭包表达式整体类型仍为 Any（动态调用）。
         let old_return_type = self.current_function_return_type.take();
         self.symbols.enter_scope();
+        let mut seen_params = BTreeSet::new();
         for param in &closure.params {
+            if !seen_params.insert(param.name.as_str()) {
+                self.symbols.leave_scope();
+                self.current_function_return_type = old_return_type;
+                return Err(ErrKind::DuplicateName(param.name.clone()).into());
+            }
             self.symbols.insert(param.name.clone(), Type::Any);
         }
         let result = self.check_block_statement(&closure.body);
@@ -811,6 +860,22 @@ impl<'a> TypeChecker<'a> {
     fn check_slice(&mut self, slice: &SliceExpression) -> Result<Type, TypeError> {
         // 字符串切片返回字符串；数组切片当前运行期尚未物化，交给 Any。
         let object_type = self.check_expression(&slice.object)?;
+        for bound in [
+            slice.range.node.begin.as_deref(),
+            slice.range.node.end.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let bound_type = self.check_expression(bound)?;
+            if !matches!(bound_type, Type::Integer | Type::Any) {
+                return Err(ErrKind::TypeMismatch {
+                    expected: Type::Integer,
+                    actual: bound_type,
+                }
+                .with_span(bound.span()));
+            }
+        }
         if object_type.is_string() {
             Ok(Type::String)
         } else {
@@ -1293,7 +1358,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<(), TypeError> {
         let mut rows = Vec::new();
         for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
-            for pattern in expand_pattern_alternatives(&arm.pattern) {
+            let expanded = expand_pattern_alternatives(&arm.pattern, MAX_PATTERN_ALTERNATIVES)?;
+            if rows.len() > MAX_PATTERN_ALTERNATIVES - expanded.len() {
+                return Err(pattern_expansion_limit_error());
+            }
+            for pattern in expanded {
                 rows.push(vec![pattern]);
             }
         }
@@ -1610,7 +1679,22 @@ impl<'a> TypeChecker<'a> {
 
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lhs_type == rhs_type {
+                let valid = match op {
+                    BinOp::Add => matches!(
+                        (&lhs_type, &rhs_type),
+                        (Type::Byte, Type::Byte)
+                            | (Type::Integer, Type::Integer)
+                            | (Type::Float, Type::Float)
+                            | (Type::String, Type::String)
+                    ),
+                    _ => matches!(
+                        (&lhs_type, &rhs_type),
+                        (Type::Byte, Type::Byte)
+                            | (Type::Integer, Type::Integer)
+                            | (Type::Float, Type::Float)
+                    ),
+                };
+                if valid {
                     Ok(lhs_type)
                 } else {
                     Err(ErrKind::Message(format!(
@@ -1750,6 +1834,14 @@ impl<'a> TypeChecker<'a> {
 
         let func_type = self.check_expression(&call.func)?;
 
+        // 不论被调者是否已知签名/动态 Any，实参表达式都必须逐个做类型检查：
+        // 否则 `let f = anyValue; f(1 + true)` 之类会绕过编译期检查。
+        let arg_types = call
+            .args
+            .iter()
+            .map(|arg| self.check_expression(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+
         // Handle Type::Any as compatible with any type
         if func_type == Type::Any {
             return Ok(Type::Any);
@@ -1768,10 +1860,11 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // Check each argument type
-                for (i, (_param_name, param_type)) in func_def.params.iter().enumerate() {
-                    let arg_type = self.check_expression(&call.args[i])?;
+                for (i, ((_param_name, param_type), arg_type)) in
+                    func_def.params.iter().zip(arg_types.iter()).enumerate()
+                {
                     if let Some(expected_type) = param_type
-                        && !Self::field_type_compatible(expected_type, &arg_type)
+                        && !Self::field_type_compatible(expected_type, arg_type)
                     {
                         return Err(ErrKind::Message(format!(
                             "Argument {} has type {:?}, but expected {:?}",
@@ -1818,31 +1911,51 @@ enum MatchConstructorKind {
     Struct(TypeId),
 }
 
+/// 匹配穷尽性展开允许的最大候选模式行数（防止 or-pattern 笛卡尔积指数爆炸）。
+const MAX_PATTERN_ALTERNATIVES: usize = 1024;
+
+fn pattern_expansion_limit_error() -> TypeError {
+    TypeError::from(ErrKind::Message(format!(
+        "match pattern expansion exceeds {MAX_PATTERN_ALTERNATIVES} alternatives"
+    )))
+}
+
 /// 把模式里任意层级的 or-pattern 展开成不含 `Pattern::Or` 的候选模式。
-fn expand_pattern_alternatives(pattern: &Pattern) -> Vec<Pattern> {
+fn expand_pattern_alternatives(pattern: &Pattern, limit: usize) -> Result<Vec<Pattern>, TypeError> {
     match pattern {
-        Pattern::Or(alternatives) => alternatives
-            .iter()
-            .flat_map(expand_pattern_alternatives)
-            .collect(),
-        Pattern::Wildcard | Pattern::Identifier(_) | Pattern::Literal(_) => vec![pattern.clone()],
-        Pattern::Tuple(items) => expand_pattern_list(items)
+        Pattern::Or(alternatives) => {
+            let mut expanded_all = Vec::new();
+            for alternative in alternatives {
+                let expanded = expand_pattern_alternatives(alternative, limit)?;
+                if expanded_all.len() > limit.saturating_sub(expanded.len()) {
+                    return Err(pattern_expansion_limit_error());
+                }
+                expanded_all.extend(expanded);
+            }
+            Ok(expanded_all)
+        }
+        Pattern::Wildcard | Pattern::Identifier(_) | Pattern::Literal(_) => {
+            Ok(vec![pattern.clone()])
+        }
+        Pattern::Tuple(items) => Ok(expand_pattern_list(items, limit)?
             .into_iter()
             .map(Pattern::Tuple)
-            .collect(),
-        Pattern::Struct(struct_pattern) => expand_pattern_fields(&struct_pattern.fields)
-            .into_iter()
-            .map(|fields| {
-                Pattern::Struct(StructPattern {
-                    name: struct_pattern.name.clone(),
-                    fields,
-                    rest: struct_pattern.rest,
+            .collect()),
+        Pattern::Struct(struct_pattern) => {
+            Ok(expand_pattern_fields(&struct_pattern.fields, limit)?
+                .into_iter()
+                .map(|fields| {
+                    Pattern::Struct(StructPattern {
+                        name: struct_pattern.name.clone(),
+                        fields,
+                        rest: struct_pattern.rest,
+                    })
                 })
-            })
-            .collect(),
+                .collect())
+        }
         Pattern::Enum(enum_pattern) => match &enum_pattern.fields {
-            PatternFields::Unit => vec![pattern.clone()],
-            PatternFields::Tuple(items) => expand_pattern_list(items)
+            PatternFields::Unit => Ok(vec![pattern.clone()]),
+            PatternFields::Tuple(items) => Ok(expand_pattern_list(items, limit)?
                 .into_iter()
                 .map(|items| {
                     Pattern::Enum(EnumPattern {
@@ -1850,8 +1963,8 @@ fn expand_pattern_alternatives(pattern: &Pattern) -> Vec<Pattern> {
                         fields: PatternFields::Tuple(items),
                     })
                 })
-                .collect(),
-            PatternFields::Struct { fields, rest } => expand_pattern_fields(fields)
+                .collect()),
+            PatternFields::Struct { fields, rest } => Ok(expand_pattern_fields(fields, limit)?
                 .into_iter()
                 .map(|fields| {
                     Pattern::Enum(EnumPattern {
@@ -1862,46 +1975,63 @@ fn expand_pattern_alternatives(pattern: &Pattern) -> Vec<Pattern> {
                         },
                     })
                 })
-                .collect(),
+                .collect()),
         },
     }
 }
 
-fn expand_pattern_list(patterns: &[Pattern]) -> Vec<Vec<Pattern>> {
+fn expand_pattern_list(patterns: &[Pattern], limit: usize) -> Result<Vec<Vec<Pattern>>, TypeError> {
     let mut rows = vec![Vec::new()];
     for pattern in patterns {
-        let alternatives = expand_pattern_alternatives(pattern);
-        rows = rows
-            .into_iter()
-            .flat_map(|row| {
-                alternatives.iter().map(move |alternative| {
-                    let mut next = row.clone();
-                    next.push(alternative.clone());
-                    next
-                })
-            })
-            .collect();
+        let alternatives = expand_pattern_alternatives(pattern, limit)?;
+        if alternatives.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total = rows
+            .len()
+            .checked_mul(alternatives.len())
+            .filter(|total| *total <= limit)
+            .ok_or_else(pattern_expansion_limit_error)?;
+        let mut next_rows = Vec::with_capacity(total);
+        for row in rows {
+            for alternative in &alternatives {
+                let mut next = row.clone();
+                next.push(alternative.clone());
+                next_rows.push(next);
+            }
+        }
+        rows = next_rows;
     }
-    rows
+    Ok(rows)
 }
 
-fn expand_pattern_fields(fields: &[PatternField]) -> Vec<Vec<PatternField>> {
+fn expand_pattern_fields(
+    fields: &[PatternField],
+    limit: usize,
+) -> Result<Vec<Vec<PatternField>>, TypeError> {
     let mut rows = vec![Vec::new()];
     for field in fields {
-        let alternatives = expand_pattern_alternatives(&field.pattern);
-        rows = rows
-            .into_iter()
-            .flat_map(|row| {
-                alternatives.iter().map(move |alternative| {
-                    let mut next = row.clone();
-                    next.push(PatternField {
-                        name: field.name.clone(),
-                        pattern: alternative.clone(),
-                    });
-                    next
-                })
-            })
-            .collect();
+        let alternatives = expand_pattern_alternatives(&field.pattern, limit)?;
+        if alternatives.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total = rows
+            .len()
+            .checked_mul(alternatives.len())
+            .filter(|total| *total <= limit)
+            .ok_or_else(pattern_expansion_limit_error)?;
+        let mut next_rows = Vec::with_capacity(total);
+        for row in rows {
+            for alternative in &alternatives {
+                let mut next = row.clone();
+                next.push(PatternField {
+                    name: field.name.clone(),
+                    pattern: alternative.clone(),
+                });
+                next_rows.push(next);
+            }
+        }
+        rows = next_rows;
     }
-    rows
+    Ok(rows)
 }

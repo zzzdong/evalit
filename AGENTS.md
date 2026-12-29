@@ -519,7 +519,10 @@ Cranelift 占位或为 AOT 预留的抽象；除非用户改口，不要重新�
   `check_index_set`/`check_call_method` 检查全部子表达式（元素/返回类型仍为 `Any`，接收者错误
   维持运行期 `MissingMethod`）；`check_for_statement` 给循环变量建独立作用域；复合赋值复用
   `check_binary_types` 推导结果类型并检查可写回。`for` 循环变量在 semantic/lowering/typechecker
-  三层都不泄漏。
+  三层都不泄漏。数组/Map 字面量元素、切片上下界、动态 `Any` 被调者的实参都参与检查；
+  算术仅允许同型数值（Byte/Integer/Float）与 `String + String`（比较仍要求同型）；
+  重复函数定义/重复参数/for 重复绑定报编译错误，块内嵌套 `fn` 声明被语义层显式拒绝；
+  穷尽性 or-pattern 展开受 `MAX_PATTERN_ALTERNATIVES = 1024` 预算限制。
 - **Any / null 收紧（2026-12-22 裁决）**：`Type::Null` 是独立类型；`let x = null` 保持推断动态 `Any`
   （`let x: any = null` 合法；`let x: int = null` 拒绝），`null` 可赋给 `any` 字段或结构体/枚举引用字段
   （可空 let/返回/字段/实参），不参与算术/字符串拼接；`null == null`、`null` 与任意类型 `==/!=` 返回

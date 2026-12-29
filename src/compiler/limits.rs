@@ -155,22 +155,22 @@ fn stmt_ok(stmt: &StatementNode, depth: usize) -> DepthResult {
         Statement::For(for_stmt) => {
             pattern_ok(&for_stmt.pat, child)?;
             expr_ok(&for_stmt.iterable, child)?;
-            block_ok(&for_stmt.body, depth)
+            block_ok(&for_stmt.body, child)
         }
         Statement::While(while_stmt) => {
             expr_ok(&while_stmt.condition, child)?;
-            block_ok(&while_stmt.body, depth)
+            block_ok(&while_stmt.body, child)
         }
-        Statement::Loop(loop_stmt) => block_ok(&loop_stmt.body, depth),
+        Statement::Loop(loop_stmt) => block_ok(&loop_stmt.body, child),
         Statement::Repeat(repeat_stmt) => {
-            block_ok(&repeat_stmt.body, depth)?;
+            block_ok(&repeat_stmt.body, child)?;
             expr_ok(&repeat_stmt.condition, child)
         }
         Statement::If(if_stmt) => {
             expr_ok(&if_stmt.condition, child)?;
-            block_ok(&if_stmt.then_branch, depth)?;
+            block_ok(&if_stmt.then_branch, child)?;
             if let Some(else_branch) = &if_stmt.else_branch {
-                block_ok(else_branch, depth)?;
+                block_ok(else_branch, child)?;
             }
             Ok(())
         }
@@ -218,7 +218,7 @@ fn item_ok(item: &ItemStatement, depth: usize) -> DepthResult {
         ItemStatement::Function(func) => {
             params_ok(&func.params, child)?;
             type_opt_ok(&func.return_ty, child)?;
-            block_ok(&func.body, depth)
+            block_ok(&func.body, child)
         }
     }
 }
@@ -271,7 +271,7 @@ fn expr_ok(expr: &ExpressionNode, depth: usize) -> DepthResult {
         }
         Expression::Closure(closure) => {
             params_ok(&closure.params, child)?;
-            block_ok(&closure.body, depth)
+            block_ok(&closure.body, child)
         }
         Expression::Slice(slice) => {
             expr_ok(&slice.object, child)?;
@@ -329,7 +329,7 @@ fn expr_ok(expr: &ExpressionNode, depth: usize) -> DepthResult {
                 opt_expr_ok(&arm.guard, child)?;
                 match &arm.body {
                     MatchArmBody::Expression(body) => expr_ok(body, child)?,
-                    MatchArmBody::Block(block) => block_ok(block, depth)?,
+                    MatchArmBody::Block(block) => block_ok(block, child)?,
                 }
             }
             Ok(())

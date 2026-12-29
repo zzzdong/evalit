@@ -242,3 +242,68 @@ fn outer_closure_and_captured_function_calls_work() {
     .expect_err("forward call to capturing function must be a compile error");
     assert!(matches!(err, evalit::Error::Compile(_)), "got {err:?}");
 }
+
+/// 类型检查补漏：数组/Map 字面量、切片边界、Any 可调用值实参与算术规则。
+#[test]
+fn type_checker_rejects_invalid_literal_elements_slices_any_calls_and_arithmetic() {
+    let invalid = [
+        // 数组/Map 字面量元素。
+        "let a = [1 + true]; return a;",
+        "let m = {\"a\": 1 + true}; return m;",
+        // 切片边界表达式。
+        "return \"abc\"[1 + true..2];",
+        "return \"abc\"[1..2 + true];",
+        // Any 可调用值的实参仍要检查（索引结果是 Any）。
+        "let f = [|x| { return x; }][0]; return f(1 + true);",
+        // 算术仅允许同型数值与字符串拼接（Add）。
+        "return true + false;",
+        "return \"a\" - \"b\";",
+        "return 'a' * 'b';",
+    ];
+    for script in invalid {
+        let result = Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_err(),
+            "expected compile/type error for `{script}`, got {result:?}"
+        );
+    }
+    // 合法字符串拼接、数值算术与切片仍通过。
+    assert_eq!(eval("return \"a\" + \"b\";"), "ab");
+    assert_eq!(eval("return \"abc\"[1..2];"), "b");
+}
+
+/// 声明与模式作用域的编译期诊断：重复函数/参数/for 绑定、嵌套函数、
+/// or-pattern 展开预算。
+#[test]
+fn duplicate_declarations_and_pattern_budget_are_rejected() {
+    let invalid = [
+        "fn f() { return 1; } fn f() { return 2; } return f();",
+        "fn f(a, a) { return a; } return f(1, 2);",
+        "let f = |a, a| { return a; }; return f(1, 2);",
+        "for (a, a) in [1] { return a; } return 0;",
+        "if true { fn inner() { return 1; } return inner(); } return 0;",
+    ];
+    for script in invalid {
+        let result = Interpreter::eval(script, Environment::new());
+        assert!(
+            result.is_err(),
+            "expected compile/type error for `{script}`, got {result:?}"
+        );
+    }
+
+    // 1500 个 or-pattern 候选超过 1024 的穷尽性展开预算：必须报编译错误而不是
+    // 物化全部候选（更不用说嵌套元组 or-pattern 的指数爆炸）。
+    let alternatives = vec!["0"; 1500].join("|");
+    let script = format!("match 0 {{ {alternatives} => 0, _ => 1 }}");
+    let err = Interpreter::eval(&script, Environment::new())
+        .expect_err("over-budget or-pattern must be rejected");
+    match err {
+        evalit::Error::Compile(compile_err) => {
+            assert!(
+                compile_err.to_string().contains("alternatives"),
+                "unexpected compile error: {compile_err}"
+            );
+        }
+        other => panic!("expected compile error, got {other:?}"),
+    }
+}

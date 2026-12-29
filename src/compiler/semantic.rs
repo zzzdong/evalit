@@ -239,27 +239,43 @@ impl<'a> SemanticAnalyzer<'a> {
     ) -> Result<(), SemanticError> {
         self.analyze_expression(expr)?;
 
+        let mut names = std::collections::BTreeSet::new();
+        self.analyze_pattern_bindings(pattern, &mut names)?;
+        for name in names {
+            self.symbol_table.insert(name, ());
+        }
+        Ok(())
+    }
+
+    fn analyze_pattern_bindings(
+        &mut self,
+        pattern: &Pattern,
+        names: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(), SemanticError> {
         match pattern {
-            Pattern::Wildcard => {}
+            Pattern::Wildcard => Ok(()),
             Pattern::Identifier(ident) => {
-                // 将变量添加到符号表中
-                self.symbol_table.insert(ident.name(), ());
+                if !names.insert(ident.name().to_string()) {
+                    return Err(ErrKind::InvalidPattern(format!(
+                        "identifier `{}` is bound more than once in this pattern",
+                        ident.name()
+                    ))
+                    .into());
+                }
+                Ok(())
             }
             Pattern::Tuple(patterns) => {
                 for pattern in patterns {
-                    self.analyze_pattern(pattern, expr)?;
+                    self.analyze_pattern_bindings(pattern, names)?;
                 }
+                Ok(())
             }
             // `for 1 in ...` 会落到 lower_pattern 的 unimplemented!。
-            Pattern::Literal(_) => {
-                return Err(ErrKind::Unsupported("literal pattern").into());
-            }
+            Pattern::Literal(_) => Err(ErrKind::Unsupported("literal pattern").into()),
             Pattern::Struct(_) | Pattern::Enum(_) | Pattern::Or(_) => {
-                return Err(ErrKind::Unsupported("struct/enum/or pattern in for loop").into());
+                Err(ErrKind::Unsupported("struct/enum/or pattern in for loop").into())
             }
         }
-
-        Ok(())
     }
 
     /// 分析Break语句
@@ -297,6 +313,12 @@ impl<'a> SemanticAnalyzer<'a> {
 
         // 分析块中的所有语句
         for stmt in &block.0 {
+            // 块内嵌套函数声明 lowering/SSA 只有半套支持（函数名不进入语义/类型
+            // 作用域），这里明确拒绝，避免降到 lowering 后才出现未定义变量。
+            if matches!(&stmt.node, Statement::Item(ItemStatement::Function(_))) {
+                self.symbol_table.leave_scope();
+                return Err(ErrKind::Unsupported("nested function item").with_span(stmt.span));
+            }
             self.analyze_statement(stmt)?;
         }
 
@@ -314,8 +336,18 @@ impl<'a> SemanticAnalyzer<'a> {
         self.loop_depth = 0;
         self.symbol_table.enter_scope();
 
-        // 添加参数到环境
+        // 添加参数到环境（重复参数名编译期拒绝）
+        let mut seen_params = std::collections::BTreeSet::new();
         for param in &func.params {
+            if !seen_params.insert(param.name.as_str()) {
+                self.symbol_table.leave_scope();
+                self.loop_depth = saved_loop_depth;
+                return Err(ErrKind::InvalidPattern(format!(
+                    "parameter `{}` is bound more than once",
+                    param.name
+                ))
+                .into());
+            }
             self.symbol_table.insert(&param.name, ());
         }
 
@@ -820,7 +852,17 @@ impl<'a> SemanticAnalyzer<'a> {
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 0;
         self.symbol_table.enter_scope();
+        let mut seen_params = std::collections::BTreeSet::new();
         for param in &closure.params {
+            if !seen_params.insert(param.name.as_str()) {
+                self.symbol_table.leave_scope();
+                self.loop_depth = saved_loop_depth;
+                return Err(ErrKind::InvalidPattern(format!(
+                    "parameter `{}` is bound more than once",
+                    param.name
+                ))
+                .into());
+            }
             self.symbol_table.insert(&param.name, ());
         }
         let result = self.analyze_block(&closure.body);
