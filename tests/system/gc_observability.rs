@@ -195,6 +195,25 @@ fn gc_collect_while_object_is_mutably_borrowed_is_deferred() {
     drop(root);
 }
 
+/// `with_limits` 是全量替换：重新应用默认 Limits 会清掉之前的低内存/低阈值配置。
+#[test]
+fn with_limits_replaces_previous_limit_configuration() {
+    let module = compile("return 1;", &Environment::new()).expect("compiles");
+    let vm = VM::new(module, Environment::new()).with_memory_limit(64 * 1024);
+    assert_eq!(vm.gc_stats().min_collect_threshold, 64 * 1024);
+
+    let vm = vm.with_limits(Limits::new());
+    let stats = vm.gc_stats();
+    assert_eq!(stats.min_collect_threshold, 1024 * 1024);
+    assert_eq!(stats.next_collect_threshold, 1024 * 1024);
+
+    // 重新设置低内存限制后再次应用 Limits 也能清掉阈值。
+    let vm = vm.with_gc_threshold(8 * 1024);
+    assert_eq!(vm.gc_stats().min_collect_threshold, 8 * 1024);
+    let vm = vm.with_limits(Limits::new().with_memory_limit(32 * 1024));
+    assert_eq!(vm.gc_stats().min_collect_threshold, 32 * 1024);
+}
+
 /// 分配驱动 + 分配点安全点：没有分支/循环的直线基本块，只要分配越过阈值也会
 /// 在 `MakeArray` 结果入根后回收，不依赖 1024 步检查点或循环回边。
 #[test]

@@ -10,11 +10,12 @@
 //! - Effects：声明为 pure 的指令不得带副作用；
 //! - flags：函数体含 Await 时 `has_await` 必须为 true。
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::runtime::vm::builtin::BuiltinMethod;
 
+use super::cfg::{compute_dominators, compute_reachable};
 use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
 use super::inst::{
     MirInst, MirInstKind, MirMethodTarget, MirOperand, MirTerminator, mir_inst_defs, mir_inst_uses,
@@ -509,9 +510,18 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
             }
         }
     }
-    // 函数参数：若参数值由入口 LoadArg 指令定义（正常 lowering 路径），
-    // 它是同一 SSA 定义的元数据别名，不重复登记；否则按函数参数定义登记
-    // （兼容手工构造的 MIR 入口约定）。
+    // 函数参数：正常 lowering 参数是入口块 `LoadArg { index: i }` 的结果别名；
+    // 仅在该入口 LoadArg 确实存在且 dst == param 时允许跳过重复登记。手工 MIR
+    // 若没有对应 LoadArg，则只在值未被其他定义占用时登记为 FunctionParam；参数
+    // 与任意指令结果/块参数别名直接拒绝（避免 DCE/CopyProp 误保活/误传播）。
+    // 入口块与块 id 稠密性已在前面校验，可直接按下标取。
+    let entry_block = &function.blocks[function.entry.as_usize()];
+    let mut entry_load_args: BTreeMap<usize, MirValueId> = BTreeMap::new();
+    for inst in &entry_block.insts {
+        if let MirInstKind::LoadArg { dst, index } = &inst.kind {
+            entry_load_args.entry(*index).or_insert(*dst);
+        }
+    }
     let mut seen_params: BTreeSet<MirValueId> = BTreeSet::new();
     for (index, param) in function.params.iter().enumerate() {
         if !seen_params.insert(*param) {
@@ -522,8 +532,25 @@ fn verify_function(module: &MirModule, function: &MirFunction) -> MirVerifyResul
                 kind: "function parameter".into(),
             });
         }
+        match entry_load_args.get(&index) {
+            Some(load_dst) if *load_dst == *param => continue,
+            Some(_) => {
+                return Err(MirVerifyError::DuplicateValueDefinition {
+                    function: function_id,
+                    block: function.entry.as_u32(),
+                    value: param.as_u32(),
+                    kind: "function parameter does not match entry LoadArg".into(),
+                });
+            }
+            None => {}
+        }
         if value_defs.contains_key(param) {
-            continue;
+            return Err(MirVerifyError::DuplicateValueDefinition {
+                function: function_id,
+                block: function.entry.as_u32(),
+                value: param.as_u32(),
+                kind: "function parameter aliases another definition".into(),
+            });
         }
         value_defs.insert(*param, ValueDef::FunctionParam(index));
     }
@@ -703,87 +730,6 @@ fn check_value_use(
             }
         }
     }
-}
-
-fn compute_reachable(function: &MirFunction) -> BTreeSet<MirBlockId> {
-    let mut reachable = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    reachable.insert(function.entry);
-    queue.push_back(function.entry);
-    while let Some(id) = queue.pop_front() {
-        let Some(block) = function.blocks.get(id.as_usize()) else {
-            continue;
-        };
-        for succ in block.terminator.successors() {
-            if reachable.insert(succ) {
-                queue.push_back(succ);
-            }
-        }
-    }
-    reachable
-}
-
-fn compute_dominators(
-    function: &MirFunction,
-    reachable: &BTreeSet<MirBlockId>,
-) -> BTreeMap<MirBlockId, BTreeSet<MirBlockId>> {
-    // 前驱表（只计可达边）。
-    let mut predecessors: BTreeMap<MirBlockId, BTreeSet<MirBlockId>> = BTreeMap::new();
-    for &block_id in reachable {
-        predecessors.entry(block_id).or_default();
-    }
-    for &block_id in reachable {
-        let Some(block) = function.blocks.get(block_id.as_usize()) else {
-            continue;
-        };
-        for succ in block.terminator.successors() {
-            if reachable.contains(&succ) {
-                predecessors.entry(succ).or_default().insert(block_id);
-            }
-        }
-    }
-
-    let mut dominators: BTreeMap<MirBlockId, BTreeSet<MirBlockId>> = BTreeMap::new();
-    for &block_id in reachable {
-        if block_id == function.entry {
-            let mut set = BTreeSet::new();
-            set.insert(block_id);
-            dominators.insert(block_id, set);
-        } else {
-            dominators.insert(block_id, reachable.clone());
-        }
-    }
-
-    loop {
-        let mut changed = false;
-        for &block_id in reachable {
-            if block_id == function.entry {
-                continue;
-            }
-            let preds = &predecessors[&block_id];
-            let mut new_set: Option<BTreeSet<MirBlockId>> = None;
-            for pred in preds {
-                let pred_dom = &dominators[pred];
-                match &mut new_set {
-                    None => new_set = Some(pred_dom.clone()),
-                    Some(set) => {
-                        set.retain(|item| pred_dom.contains(item));
-                    }
-                }
-            }
-            let mut new_set = new_set.unwrap_or_default();
-            new_set.insert(block_id);
-            if new_set != dominators[&block_id] {
-                dominators.insert(block_id, new_set);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    dominators
 }
 
 /// 指令语义要求的最小 effects 下界。
@@ -1795,5 +1741,43 @@ mod tests {
         module.constants.push(MirConstant::Int(1));
         module.constants.push(MirConstant::Int(2));
         verify_mir(&module).expect("parallel copy edge must verify");
+    }
+
+    #[test]
+    fn function_param_aliasing_instruction_definition_is_rejected() {
+        let mut module = make_module(vec![MirFunction {
+            id: func(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 1,
+            },
+            params: vec![value(0)],
+            blocks: vec![MirBlock {
+                id: block(0),
+                params: vec![],
+                insts: vec![MirInst {
+                    kind: MirInstKind::Move {
+                        dst: value(0),
+                        src: MirOperand::Constant(MirConstantId::new(0)),
+                    },
+                    effects: Effects::PURE,
+                    span: None,
+                }],
+                terminator: MirTerminator::Return { value: None },
+            }],
+            entry: block(0),
+            flags: MirFunctionFlags::default(),
+        }]);
+        module.constants.push(MirConstant::Null);
+        match verify_mir(&module).unwrap_err() {
+            MirVerifyError::DuplicateValueDefinition { kind, .. } => {
+                assert!(
+                    kind.contains("function parameter"),
+                    "unexpected kind: {kind}"
+                );
+            }
+            other => panic!("expected DuplicateValueDefinition, got {other:?}"),
+        }
     }
 }

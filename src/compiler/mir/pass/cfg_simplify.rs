@@ -8,10 +8,11 @@
 //! - 结构化改动后始终重新编号为稠密 id（`id == index`），两阶段映射避免前向边 panic；
 //! - 首版不做复杂 jump threading。
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::MirPass;
 use super::PassResult;
+use crate::compiler::mir::cfg::compact_reachable;
 use crate::compiler::mir::ids::*;
 use crate::compiler::mir::inst::*;
 use crate::compiler::mir::module::*;
@@ -194,59 +195,9 @@ impl CfgSimplify {
         }
 
         // ------------------------------------------------------------------
-        // 4. 删除不可达块并重新编号（两阶段：先构建完整映射再改写跳转）。
+        // 4. 删除不可达块并重新编号（复用共享 `cfg::compact_reachable`）。
         // ------------------------------------------------------------------
-        let reachable = self.compute_reachable(func);
-        let needs_renumber = reachable.len() != func.blocks.len()
-            || func
-                .blocks
-                .iter()
-                .enumerate()
-                .any(|(index, block)| block.id.as_u32() as usize != index);
-
-        if needs_renumber {
-            let mut sorted_blocks: Vec<MirBlock> = func
-                .blocks
-                .iter()
-                .filter(|b| reachable.contains(&b.id))
-                .cloned()
-                .collect();
-            sorted_blocks.sort_by_key(|b| b.id);
-
-            let mut old_to_new: BTreeMap<MirBlockId, MirBlockId> = BTreeMap::new();
-            for (new_index, block) in sorted_blocks.iter().enumerate() {
-                old_to_new.insert(block.id, MirBlockId::new(new_index as u32));
-            }
-
-            let mut new_blocks: Vec<MirBlock> = Vec::with_capacity(sorted_blocks.len());
-            for mut block in sorted_blocks {
-                block.id = old_to_new[&block.id];
-                match &mut block.terminator {
-                    MirTerminator::Jump { target, .. } => {
-                        if let Some(&new_target) = old_to_new.get(target) {
-                            *target = new_target;
-                        }
-                    }
-                    MirTerminator::BrIf {
-                        true_block,
-                        false_block,
-                        ..
-                    } => {
-                        if let Some(&new_target) = old_to_new.get(true_block) {
-                            *true_block = new_target;
-                        }
-                        if let Some(&new_target) = old_to_new.get(false_block) {
-                            *false_block = new_target;
-                        }
-                    }
-                    _ => {}
-                }
-                new_blocks.push(block);
-            }
-            if let Some(&new_entry) = old_to_new.get(&func.entry) {
-                func.entry = new_entry;
-            }
-            func.blocks = new_blocks;
+        if compact_reachable(func) {
             changed = true;
         }
 
@@ -255,31 +206,6 @@ impl CfgSimplify {
         } else {
             PassResult::Unchanged
         }
-    }
-
-    /// 从 entry 开始 BFS，计算所有可达块 ID。
-    fn compute_reachable(&self, func: &MirFunction) -> BTreeSet<MirBlockId> {
-        let mut reachable = BTreeSet::new();
-        let mut queue: VecDeque<MirBlockId> = VecDeque::new();
-        let block_by_id: BTreeMap<MirBlockId, &MirBlock> =
-            func.blocks.iter().map(|b| (b.id, b)).collect();
-
-        if block_by_id.contains_key(&func.entry) {
-            reachable.insert(func.entry);
-            queue.push_back(func.entry);
-        }
-
-        while let Some(id) = queue.pop_front() {
-            let Some(block) = block_by_id.get(&id) else {
-                continue;
-            };
-            for target in block.terminator.successors() {
-                if block_by_id.contains_key(&target) && reachable.insert(target) {
-                    queue.push_back(target);
-                }
-            }
-        }
-        reachable
     }
 }
 

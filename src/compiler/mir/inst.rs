@@ -937,9 +937,9 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
 }
 
 fn visit_operand<F: FnMut(&mut MirOperand)>(f: &mut F, operand: &mut MirOperand) {
-    if matches!(operand, MirOperand::Value(_)) {
-        f(operand);
-    }
+    // 访问所有操作数（包括常量/函数引用）；SSA 版本化回调只改写 Value 分支，
+    // 但 flags / 函数引用分析需要能看到 Function 操作数。
+    f(operand);
 }
 
 /// 对指令使用的所有值操作数调用 `f`（常量/函数引用不进入 SSA 版本栈）。

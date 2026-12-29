@@ -473,6 +473,14 @@ impl Heap {
         self.gc_pending = self.bytes_allocated >= self.next_gc_threshold;
     }
 
+    /// 恢复默认 GC 阈值（`VM::with_limits(Limits::new())` 全量替换语义）。
+    pub fn reset_collect_threshold(&mut self) {
+        const DEFAULT_THRESHOLD: usize = 1024 * 1024;
+        self.min_collect_threshold = DEFAULT_THRESHOLD;
+        self.next_gc_threshold = DEFAULT_THRESHOLD;
+        self.gc_pending = self.bytes_allocated >= self.next_gc_threshold;
+    }
+
     /// 当前堆统计；存活对象数由 chunk 槽位实时统计，避免只依赖 GC 后的缓存。
     pub fn stats(&self) -> HeapStats {
         let live_objects = self

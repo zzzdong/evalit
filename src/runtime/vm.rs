@@ -303,20 +303,20 @@ impl VM {
         self
     }
 
-    /// 一次性应用显式 [`Limits`] 配置。
+    /// 一次性应用显式 [`Limits`] 配置（全量替换语义：`None` 字段清除既有配置，
+    /// 不会残留之前的 deadline / memory limit / GC 阈值）。
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.step_limit = limits.step_limit;
-        if let Some(timeout) = limits.timeout {
-            self.deadline = Some(Instant::now() + timeout);
-        }
-        if let Some(bytes) = limits.memory_limit_bytes {
-            self.memory_limit_bytes = Some(bytes);
-            self.heap.set_min_collect_threshold(bytes);
-        }
+        self.deadline = limits.timeout.map(|timeout| Instant::now() + timeout);
+        self.memory_limit_bytes = limits.memory_limit_bytes;
+        self.gc_stress = limits.gc_stress;
         if let Some(bytes) = limits.gc_threshold_bytes {
             self.heap.set_gc_threshold(bytes);
+        } else if let Some(bytes) = limits.memory_limit_bytes {
+            self.heap.set_min_collect_threshold(bytes);
+        } else {
+            self.heap.reset_collect_threshold();
         }
-        self.gc_stress = limits.gc_stress;
         self
     }
 
@@ -759,6 +759,15 @@ impl VM {
         let saved_registers = self.state.registers.clone();
         let base_depth = self.state.frames.len();
         let cont_base = self.continuations.len();
+
+        // 先一次性检查保存寄存器 + 溢出实参所需栈空间，避免中途 `?` 返回时
+        // rsp/寄存器已半写入、调用者现场被破坏；通过预检后下面的 push/set_register
+        // 不会失败（set_register 只校验寄存器编号，ARG_REGISTERS 恒合法）。
+        let overflow = args.len().saturating_sub(ARG_REGISTER_COUNT);
+        let needed = saved_registers.len() + overflow;
+        if self.state.rsp.saturating_add(needed) > STACK_MAX {
+            return Err(RuntimeError::StackOverflow);
+        }
 
         // 把旧寄存器压进数据栈，作为嵌套执行期间的 GC 根。
         for value in &saved_registers {

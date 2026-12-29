@@ -755,120 +755,14 @@ fn visit_function_ref(operand: &MirOperand, out: &mut BTreeSet<MirFunctionId>) {
 }
 
 fn collect_function_operand_refs(inst: &super::inst::MirInst, out: &mut BTreeSet<MirFunctionId>) {
-    match &inst.kind {
-        MirInstKind::MakeClosure { captures, .. } => {
-            for operand in captures {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::StoreEnv { value, .. } => visit_function_ref(value, out),
-        MirInstKind::Move { src, .. } => visit_function_ref(src, out),
-        MirInstKind::Unary { src, .. } => visit_function_ref(src, out),
-        MirInstKind::Binary { lhs, rhs, .. } => {
-            visit_function_ref(lhs, out);
-            visit_function_ref(rhs, out);
-        }
-        MirInstKind::Await { promise, .. } => visit_function_ref(promise, out),
-        MirInstKind::CallDirect { args, .. } => {
-            for operand in args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::CallIndirect { callable, args, .. } => {
-            visit_function_ref(callable, out);
-            for operand in args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::CallNative { func, args, .. } => {
-            visit_function_ref(func, out);
-            for operand in args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::CallMethod { object, args, .. } => {
-            visit_function_ref(object, out);
-            for operand in args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::PropertyGet { object, .. } => visit_function_ref(object, out),
-        MirInstKind::PropertySet { object, value, .. } => {
-            visit_function_ref(object, out);
-            visit_function_ref(value, out);
-        }
-        MirInstKind::IndexGet { object, index, .. } => {
-            visit_function_ref(object, out);
-            visit_function_ref(index, out);
-        }
-        MirInstKind::IndexSet {
-            object,
-            index,
-            value,
-        } => {
-            visit_function_ref(object, out);
-            visit_function_ref(index, out);
-            visit_function_ref(value, out);
-        }
-        MirInstKind::ArrayPush { array, value } => {
-            visit_function_ref(array, out);
-            visit_function_ref(value, out);
-        }
-        MirInstKind::MakeSlice { object, range, .. } => {
-            visit_function_ref(object, out);
-            visit_function_ref(range, out);
-        }
-        MirInstKind::MakeStructField { object, value, .. } => {
-            visit_function_ref(object, out);
-            visit_function_ref(value, out);
-        }
-        MirInstKind::MakeEnum { fields, .. } => {
-            for operand in fields {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirInstKind::TypeTag { object, .. } => visit_function_ref(object, out),
-        MirInstKind::EnumField { object, .. } => visit_function_ref(object, out),
-        MirInstKind::MakeRange { begin, end, .. } => {
-            if let Some(begin) = begin {
-                visit_function_ref(begin, out);
-            }
-            if let Some(end) = end {
-                visit_function_ref(end, out);
-            }
-        }
-        MirInstKind::MakeIterator { src, .. } => visit_function_ref(src, out),
-        MirInstKind::IterateNext { iter, .. } => visit_function_ref(iter, out),
-        _ => {}
-    }
+    // 统一复用所有操作数遍历入口，避免每条新增 MIR 指令都漏改这里。
+    let mut clone = inst.clone();
+    mir_inst_operands_mut(&mut clone, |operand| visit_function_ref(operand, out));
 }
 
 fn collect_terminator_function_refs(term: &MirTerminator, out: &mut BTreeSet<MirFunctionId>) {
-    match term {
-        MirTerminator::Jump { args, .. } => {
-            for operand in args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirTerminator::BrIf {
-            cond,
-            true_args,
-            false_args,
-            ..
-        } => {
-            visit_function_ref(cond, out);
-            for operand in true_args {
-                visit_function_ref(operand, out);
-            }
-            for operand in false_args {
-                visit_function_ref(operand, out);
-            }
-        }
-        MirTerminator::Return { value: Some(value) } => {
-            visit_function_ref(value, out);
-        }
-        _ => {}
-    }
+    let mut clone = term.clone();
+    mir_terminator_operands_mut(&mut clone, |operand| visit_function_ref(operand, out));
 }
 
 #[cfg(test)]

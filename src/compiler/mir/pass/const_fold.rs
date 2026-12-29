@@ -80,7 +80,12 @@ impl MirPass for ConstFold {
                         }
                     }
                     MirInstKind::Move { dst, src } => {
-                        if let Some(value) = operand_constant(src, &env, constants) {
+                        if inst.effects.is_pure
+                            && !inst.effects.may_throw
+                            && !inst.effects.may_gc
+                            && !inst.effects.may_suspend
+                            && let Some(value) = operand_constant(src, &env, constants)
+                        {
                             env.insert(*dst, value);
                         }
                     }

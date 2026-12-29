@@ -167,23 +167,23 @@ pub fn predecessors(func: &MirFunction) -> BTreeMap<MirBlockId, Vec<MirBlockId>>
 pub fn compute_reachable(func: &MirFunction) -> BTreeSet<MirBlockId> {
     let mut reachable = BTreeSet::new();
     let mut queue = VecDeque::new();
-    let mut block_exists: BTreeSet<MirBlockId> = func.blocks.iter().map(|block| block.id).collect();
-    if !block_exists.contains(&func.entry) {
+    let block_by_id: BTreeMap<MirBlockId, &MirBlock> =
+        func.blocks.iter().map(|block| (block.id, block)).collect();
+    if !block_by_id.contains_key(&func.entry) {
         return reachable;
     }
     reachable.insert(func.entry);
     queue.push_back(func.entry);
     while let Some(id) = queue.pop_front() {
-        let Some(block) = func.blocks.get(id.as_usize()) else {
+        let Some(block) = block_by_id.get(&id) else {
             continue;
         };
         for target in block.terminator.successors() {
-            if block_exists.contains(&target) && reachable.insert(target) {
+            if block_by_id.contains_key(&target) && reachable.insert(target) {
                 queue.push_back(target);
             }
         }
     }
-    block_exists.clear();
     reachable
 }
 
@@ -196,8 +196,10 @@ pub fn compute_dominators(
     for &block_id in reachable {
         pred_map.entry(block_id).or_default();
     }
+    let block_by_id: BTreeMap<MirBlockId, &MirBlock> =
+        func.blocks.iter().map(|block| (block.id, block)).collect();
     for &block_id in reachable {
-        let Some(block) = func.blocks.get(block_id.as_usize()) else {
+        let Some(block) = block_by_id.get(&block_id) else {
             continue;
         };
         for target in block.terminator.successors() {

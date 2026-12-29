@@ -347,7 +347,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 函数 / 常量引用、Effects（含**下界**：分配必须 `may_gc`、调用必须 `may_throw+may_gc`、`Await`
 必须完整 `SUSPEND` 等，见 `required_effects`）、flags、`LoadArg` 只能在入口块且 index 合法、
 入口块无前驱/无块参数、`LoadEnv` 槽位与
-`MakeStruct/MakeStructField/FieldGet/FieldSet` 的 layout/slot 范围；`src/compiler/verifier.rs`
+`MakeStruct/MakeStructField/FieldGet/FieldSet` 的 layout/slot 范围；`function.params[i]`
+必须对应入口块 `LoadArg { index: i }` 的 dst（手工 MIR 无对应 LoadArg 时仅在值未被其他
+定义占用时登记为 FunctionParam，不得与任意指令结果/块参数别名）；`src/compiler/verifier.rs`
 的 `verify(&Module)` 从**主程序与所有函数入口**做数据流遍历：栈高一致、寄存器活跃按入边取交、
 跳转不跨函数、函数体内部坏指令同样被拦截、`Call*` 视为破坏全部通用寄存器（只重新定义 R0）、
 `LoadEnv` 槽位与字段访问 packed 立即数的 layout/slot 范围；立即数类操作数（`AddC`/`SubC`

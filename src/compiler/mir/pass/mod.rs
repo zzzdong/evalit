@@ -114,10 +114,6 @@ impl PassManager {
                 if result.changed() {
                     pass_changed = PassResult::Changed;
                 }
-
-                if self.verify_after_each {
-                    super::verify::verify_mir(module)?;
-                }
             }
 
             // 模块级 pass。
@@ -126,7 +122,8 @@ impl PassManager {
                 pass_changed = PassResult::Changed;
             }
 
-            if self.verify_after_each && module_result.changed() {
+            // 每个 pass 对整模块统一验证一次，而不是每处理一个函数就全模块验证。
+            if self.verify_after_each && pass_changed.changed() {
                 super::verify::verify_mir(module)?;
             }
 
