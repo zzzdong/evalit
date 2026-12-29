@@ -4,7 +4,13 @@
 //!
 //! - [`ToValue`]：Rust 值 → 脚本值。**需要 VM**：数组、map、宿主对象都要
 //!   在堆上分配，而堆属于 VM。
-//! - [`FromValue`]：脚本值 → Rust 值。**不需要 VM**：读值不碰堆。
+//! - [`FromValue`]：脚本值 → Rust 值。函数本身不接收 VM，但读取容器
+//!   （数组 / map / struct）会解引用 `Gc`，因此**必须在所属 VM 仍存活时调用**；
+//!   跨 VM 边界请先快照成 [`crate::OwnedValue`]。
+//!
+//! `Value` 与 `OwnedValue` 之间有意**不提供** `ToValue` / `FromValue`：前者会
+//! 让一个 VM 的 `Gc` 句柄被复制进另一个 VM，或让 `eval::<Value>` 在 VM 析构后
+//! 返回悬垂句柄；需要宿主持有的结果一律走 `OwnedValue`。
 //!
 //! # 为什么 `ToValue` 要 VM
 //!
@@ -108,18 +114,6 @@ impl FromValue for String {
 impl ToValue for &str {
     fn to_value(&self, _vm: &mut VM) -> Result<Value, RuntimeError> {
         Ok(Value::from(*self))
-    }
-}
-
-impl ToValue for Value {
-    fn to_value(&self, _vm: &mut VM) -> Result<Value, RuntimeError> {
-        Ok(self.clone())
-    }
-}
-
-impl FromValue for Value {
-    fn from_value(value: &Value) -> Result<Self, RuntimeError> {
-        Ok(value.clone())
     }
 }
 

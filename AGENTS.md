@@ -342,7 +342,12 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 `LoadEnv` 槽位与字段访问 packed 立即数的 layout/slot 范围；立即数类操作数（`AddC`/`SubC`
 增量、`MakeFuncObj`/`MakeEnum` 计数必须非负，`CallEx`/`CallNative`/`CallMethod` 的 argc 必须
 在 `0..=STACK_MAX`）在验证阶段拒绝，避免宿主畸形模块在 VM 里整数截断或巨量预分配；
-`FieldSet` 读 `[object, value]`（`packed` 立即数在 `[2]`，不参与读取）。
+`FieldSet` 读 `[object, value]`（`packed` 立即数在 `[2]`，不参与读取）；`Operand::Stack`
+必须落在当前函数帧窗口内——正偏移 `< 入口 AddC 帧大小`，负偏移只允许被调函数读取超出 8
+个参数的溢出实参时的 `Mov dst, [rbp-neg]`（`-(param_count-8) <= neg < 0`）。
+`mir::codegen::compile_module` 是公开入口时先调用 `verify_mir`；`MirCodegen::generate_function`
+每次调用前清空上次产物状态；main（`MirFunctionId(0)`）没有 bytecode `FunctionId`
+（`bytecode_function_id(0) == None`，不能作为函数值/直接调用/闭包目标）。
 两者都在 `compile_inner` 里接上了，CLI 是 `examples/verify.rs`；公共入口 `Module::verify()`、
 `Script::from_module`、`VM::try_new` 都会先验证。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、
 边实参缺失时明确报错。**改动 codegen / SSA 时要保证验证器不报新的错**。
@@ -422,9 +427,13 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 
 - `Value` 与 `OwnedValue` 实现 `Serialize`，**不实现** `Deserialize`（反序列化要造堆对象，
   而 `Deserialize` 手上没有 VM）。`from_value` 是脚本值 → Rust 结构体的**直通**反序列化，
-  不经过 `serde_json::Value` 中转；只有确实是 JSON 边界时才走 `json_to_value` /
+  不经过 `serde_json::Value` 中转；反序列化前先做有界值图检查（环与 128 层深度上限返回
+  `RuntimeError::RangeError`，不会因脚本自引用容器爆栈）；只有确实是 JSON 边界时才走 `json_to_value` /
   `value_to_json`（`Value`）或 `OwnedValue::to_json`（宿主侧 owned 结果）。`to_value` /
   `from_value` 是低层 VM 绑定接口，宿主优先用 `insert_serde` / `run_blocking_serde`。
+- `Value` 不再实现 `ToValue`/`FromValue`：`eval::<Value>` 或把某个 VM 的 `Gc` 克隆进另一个
+  VM 会在类型层面被拒绝；跨 VM 边界只走 `OwnedValue`。`FromValue` 读取容器仍要求所属 VM
+  堆存活（`Script::run_blocking_as` / `run_as` 在 VM 析构前完成转换）。
 - 宿主对象的数据放在 `Arc<Mutex<..>>` 里，因此可 `Clone`、克隆体共享同一份数据，
   脚本改了字段宿主立刻能看到。字段 getter/setter 与方法实参 / 返回值都走 `OwnedValue`
   （VM 在调用边界做快照 / 物化，宿主数据里不会出现属于某个 VM 的 `Gc`）；宿主读回修改用

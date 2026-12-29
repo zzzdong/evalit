@@ -272,3 +272,32 @@ fn script_run_serde_can_return_a_json_value() {
         .expect("script returns a value");
     assert_eq!(json, serde_json::Value::from(42));
 }
+
+#[test]
+fn from_value_rejects_cyclic_and_overdeep_values() {
+    let module =
+        evalit::compile("let a = []; a.push(a); return a;", &Environment::new()).expect("compiles");
+    let mut vm = VM::new(module, Environment::new());
+    let value = vm.run().expect("run").expect("value");
+    let err = from_value::<serde_json::Value>(&value)
+        .expect_err("cyclic array must not recurse without bound");
+    assert!(
+        matches!(err.inner(), evalit::RuntimeError::RangeError(_)),
+        "expected RangeError for cycle, got {err:?}"
+    );
+
+    // 129 层嵌套数组：深度超过 128 上限。
+    let mut source = String::from("let a: any = 0; ");
+    for _ in 0..129 {
+        source.push_str("a = [a]; ");
+    }
+    source.push_str("return a;");
+    let module = evalit::compile(&source, &Environment::new()).expect("compiles");
+    let mut vm = VM::new(module, Environment::new());
+    let value = vm.run().expect("run").expect("value");
+    let err = from_value::<serde_json::Value>(&value).expect_err("overdeep value must be rejected");
+    assert!(
+        matches!(err.inner(), evalit::RuntimeError::RangeError(_)),
+        "expected RangeError for deep value, got {err:?}"
+    );
+}

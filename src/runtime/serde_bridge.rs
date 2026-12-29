@@ -45,7 +45,7 @@ use crate::RuntimeError;
 use crate::runtime::Object;
 use crate::runtime::OwnedValue;
 use crate::runtime::Value;
-use crate::runtime::gc::Gc;
+use crate::runtime::gc::{Gc, Trace};
 use crate::runtime::vm::VM;
 
 impl ser::Error for RuntimeError {
@@ -65,8 +65,48 @@ pub fn to_value<T: Serialize + ?Sized>(value: &T, vm: &mut VM) -> Result<Value, 
     value.serialize(ValueSerializer { vm })
 }
 
+/// serde 反序列化允许的最大嵌套深度（与 `Serialize` 侧保持一致）。
+const MAX_DESERIALIZE_DEPTH: usize = 128;
+
+/// 在反序列化前检查值图的环与最大深度。
+///
+/// `ValueDeserializer` 会递归遍历数组/map/struct；脚本可以构造自引用容器
+/// （`let a = []; a.push(a)`），无保护时会直接耗尽宿主栈。这里先做一次
+/// 有界遍历：`active` 只记录当前递归路径（共享 DAG 合法），超深或成环返回
+/// `RangeError`，由 `from_value` 转成 serde 错误。
+fn validate_value_graph(
+    value: &Value,
+    active: &mut BTreeSet<Gc<Object>>,
+    depth: usize,
+) -> Result<(), RuntimeError> {
+    let Value::Object(gc) = value else {
+        return Ok(());
+    };
+    if depth >= MAX_DESERIALIZE_DEPTH {
+        return Err(RuntimeError::RangeError(format!(
+            "deserialize nesting depth exceeds {MAX_DESERIALIZE_DEPTH}"
+        )));
+    }
+    if !active.insert(*gc) {
+        return Err(RuntimeError::RangeError(
+            "circular reference in value deserialization".to_string(),
+        ));
+    }
+    let mut children = Vec::new();
+    {
+        let obj = gc.borrow();
+        obj.trace(&mut children);
+    }
+    for child in children {
+        validate_value_graph(&Value::Object(child), active, depth + 1)?;
+    }
+    active.remove(gc);
+    Ok(())
+}
+
 /// 脚本值 → 任意 `T: DeserializeOwned`。
 pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, RuntimeError> {
+    validate_value_graph(value, &mut BTreeSet::new(), 0)?;
     T::deserialize(ValueDeserializer { value })
 }
 

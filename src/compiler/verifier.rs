@@ -75,6 +75,12 @@ pub enum VerifyError {
     },
     /// 调用了符号表中不存在的函数 id。
     UnknownFunction { pc: usize, function: u32 },
+    /// `Operand::Stack(offset)` 不在当前函数的帧窗口内。
+    InvalidStackSlot {
+        pc: usize,
+        offset: isize,
+        frame_size: usize,
+    },
 }
 
 impl fmt::Display for VerifyError {
@@ -148,6 +154,14 @@ impl fmt::Display for VerifyError {
             VerifyError::UnknownFunction { pc, function } => {
                 write!(f, "pc {pc}: function {function} is not in the symbol table")
             }
+            VerifyError::InvalidStackSlot {
+                pc,
+                offset,
+                frame_size,
+            } => write!(
+                f,
+                "pc {pc}: stack slot offset {offset} is outside the frame window (size {frame_size})"
+            ),
         }
     }
 }
@@ -167,6 +181,8 @@ struct Verifier<'a> {
     entries: Vec<usize>,
     /// 每个函数的指令区间 `[start, end)`。
     ranges: Vec<(usize, usize)>,
+    /// 与 `ranges` 对齐的帧信息：`(frame_size, param_count)`。
+    frames: Vec<(usize, usize)>,
     /// 跳转目标 pc（块入口）。这些位置不继承任何寄存器状态。
     targets: BTreeSet<usize>,
 }
@@ -177,6 +193,7 @@ impl<'a> Verifier<'a> {
             module,
             entries: Vec::new(),
             ranges: Vec::new(),
+            frames: Vec::new(),
             targets: BTreeSet::new(),
         }
     }
@@ -219,6 +236,34 @@ impl<'a> Verifier<'a> {
             self.ranges.push((*start, end));
         }
 
+        // 帧大小：入口第一条指令通常是 codegen 生成的 `AddC rsp, rsp, N`。
+        // 手写模块没有 prologue 时帧大小为 0（任何 Stack 操作数都会被拒绝）。
+        let mut frames = Vec::with_capacity(self.ranges.len());
+        for (start, _) in &self.ranges {
+            let start = *start;
+            let frame_size = match self.module.instructions.get(start) {
+                Some(inst) if inst.opcode == Opcode::AddC && operands_are_alloc(inst.operands) => {
+                    match inst.operands[2] {
+                        Operand::Immd(n) if n >= 0 => n as usize,
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            };
+            let param_count = if start == 0 {
+                0
+            } else {
+                self.module
+                    .symtab
+                    .iter()
+                    .find(|(_, function_entry)| **function_entry == start)
+                    .and_then(|(id, _)| self.module.param_counts.get(id).copied())
+                    .unwrap_or(0)
+            };
+            frames.push((frame_size, param_count));
+        }
+        self.frames = frames;
+
         // 跳转目标。
         for (pc, inst) in self.module.instructions.iter().enumerate() {
             match inst.opcode {
@@ -246,6 +291,48 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        Ok(())
+    }
+
+    /// 校验 `Operand::Stack(offset)` 落在当前函数的帧窗口内。
+    ///
+    /// - 正偏移：`0 <= offset < frame_size`（局部槽，由入口 `AddC` 分配）。
+    /// - 负偏移：仅允许被调函数读取溢出实参时的 `Mov dst, [rbp-neg]`
+    ///   （`-(param_count - 8) <= offset < 0`），对应第 9 个及之后的实参。
+    fn check_stack_operands(
+        &self,
+        pc: usize,
+        opcode: Opcode,
+        operands: &[Operand; 3],
+    ) -> VerifyResult {
+        let (frame_size, param_count) = self
+            .ranges
+            .iter()
+            .position(|(start, end)| pc >= *start && pc < *end)
+            .and_then(|index| self.frames.get(index).copied())
+            .unwrap_or((0, 0));
+        let overflow = param_count.saturating_sub(ARG_REGISTER_COUNT);
+        for (operand_index, operand) in operands.iter().enumerate() {
+            let Operand::Stack(offset) = *operand else {
+                continue;
+            };
+            let valid = if offset >= 0 {
+                (offset as usize) < frame_size
+            } else {
+                opcode == Opcode::Mov
+                    && operand_index == 1
+                    && overflow > 0
+                    && offset >= -(overflow as isize)
+                    && offset < 0
+            };
+            if !valid {
+                return Err(VerifyError::InvalidStackSlot {
+                    pc,
+                    offset,
+                    frame_size,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -522,6 +609,7 @@ impl<'a> Verifier<'a> {
             let opcode = inst.opcode;
 
             self.check_operand_bounds(pc, opcode, &inst.operands)?;
+            self.check_stack_operands(pc, opcode, &inst.operands)?;
 
             // 读寄存器：必须已经写过。
             for operand in read_operands(opcode, &inst.operands) {
@@ -625,6 +713,17 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+}
+
+/// 是否是 `AddC/SubC rsp, rsp, ...` 的寄存器形式。
+fn operands_are_alloc(operands: [Operand; 3]) -> bool {
+    matches!(
+        (operands[0], operands[1]),
+        (
+            Operand::Register(Register::Rsp),
+            Operand::Register(Register::Rsp)
+        )
+    )
 }
 
 /// 调用实参个数必须是 `0..=STACK_MAX` 内的立即数；否则 VM 侧转成 usize 后
@@ -1267,6 +1366,130 @@ mod tests {
         assert!(matches!(
             verify(&module).unwrap_err(),
             VerifyError::JumpTargetOutOfBounds { pc: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn field_set_reads_object_and_value_operands() {
+        let packed = encode_field_access(0, 0);
+        let module = module_with_layouts(
+            vec![
+                Bytecode::double(Opcode::MakeStruct, reg(Register::R0), Operand::Immd(0)),
+                Bytecode::triple(
+                    Opcode::FieldSet,
+                    reg(Register::R0),
+                    reg(Register::R2),
+                    Operand::Immd(packed),
+                ),
+                Bytecode::empty(Opcode::Halt),
+            ],
+            vec![sample_layout()],
+        );
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::UninitializedRegister {
+                pc: 1,
+                register: Register::R2
+            }
+        ));
+    }
+
+    #[test]
+    fn stack_operands_must_fit_the_function_frame() {
+        // 主程序 prologue 分配 4 个槽，[rbp+4] 越界。
+        let out_of_frame = module(vec![
+            Bytecode::triple(
+                Opcode::AddC,
+                Operand::Register(Register::Rsp),
+                Operand::Register(Register::Rsp),
+                Operand::Immd(4),
+            ),
+            Bytecode::double(Opcode::Mov, reg(Register::R0), Operand::Stack(4)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&out_of_frame).unwrap_err(),
+            VerifyError::InvalidStackSlot {
+                pc: 1,
+                offset: 4,
+                frame_size: 4
+            }
+        ));
+
+        // 没有 prologue 时（frame_size 0）任何 Stack 偏移都非法。
+        let no_frame = module(vec![
+            Bytecode::double(Opcode::Mov, reg(Register::R0), Operand::Stack(0)),
+            Bytecode::empty(Opcode::Halt),
+        ]);
+        assert!(matches!(
+            verify(&no_frame).unwrap_err(),
+            VerifyError::InvalidStackSlot {
+                pc: 0,
+                offset: 0,
+                frame_size: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn negative_stack_operand_only_for_overflow_arguments() {
+        let function_code = vec![
+            // main: pc 0
+            Bytecode::empty(Opcode::Halt),
+            // function id 0: pc 1..4，9 个参数 => 允许读取 [rbp-1] 的溢出实参。
+            Bytecode::triple(
+                Opcode::AddC,
+                Operand::Register(Register::Rsp),
+                Operand::Register(Register::Rsp),
+                Operand::Immd(4),
+            ),
+            Bytecode::double(Opcode::Mov, reg(Register::R0), Operand::Stack(-1)),
+            Bytecode::empty(Opcode::Ret),
+        ];
+        let mut module = module_with_functions(function_code, &[(0, 1)]);
+        module
+            .param_counts
+            .insert(crate::bytecode::FunctionId::new(0), 9);
+        assert_eq!(verify(&module), Ok(()));
+
+        // 同样结构但只有 8 个参数：没有溢出实参，[rbp-1] 必须被拒绝。
+        module
+            .param_counts
+            .insert(crate::bytecode::FunctionId::new(0), 8);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidStackSlot {
+                pc: 2,
+                offset: -1,
+                ..
+            }
+        ));
+
+        // 负偏移只允许出现在 Mov 源操作数；Push [rbp-1] 非法。
+        let mut module = module_with_functions(
+            vec![
+                Bytecode::empty(Opcode::Halt),
+                Bytecode::triple(
+                    Opcode::AddC,
+                    Operand::Register(Register::Rsp),
+                    Operand::Register(Register::Rsp),
+                    Operand::Immd(4),
+                ),
+                Bytecode::single(Opcode::Push, Operand::Stack(-1)),
+                Bytecode::empty(Opcode::Ret),
+            ],
+            &[(0, 1)],
+        );
+        module
+            .param_counts
+            .insert(crate::bytecode::FunctionId::new(0), 9);
+        assert!(matches!(
+            verify(&module).unwrap_err(),
+            VerifyError::InvalidStackSlot {
+                pc: 2,
+                offset: -1,
+                ..
+            }
         ));
     }
 }

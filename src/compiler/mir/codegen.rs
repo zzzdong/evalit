@@ -37,10 +37,15 @@ struct MirCodegenCtx<'a> {
 
 /// MIR 函数 id → 旧 bytecode `FunctionId`。
 ///
-/// 约定：main 固定为 `MirFunctionId(0)`；第 i 个普通函数为
-/// `MirFunctionId(i + 1)`，对应旧 `FunctionId(i)`。
-pub fn bytecode_function_id(id: MirFunctionId) -> FunctionId {
-    FunctionId::new(id.as_u32().saturating_sub(1))
+/// 约定：main 固定为 `MirFunctionId(0)`，没有 bytecode `FunctionId`（返回 `None`）；
+/// 第 i 个普通函数为 `MirFunctionId(i + 1)`，对应旧 `FunctionId(i)`。
+pub fn bytecode_function_id(id: MirFunctionId) -> Option<FunctionId> {
+    let raw = id.as_u32();
+    if raw == 0 {
+        None
+    } else {
+        Some(FunctionId::new(raw - 1))
+    }
 }
 
 fn mir_constant_to_primitive(constant: &MirConstant) -> Result<Primitive, String> {
@@ -191,7 +196,11 @@ impl MirCodegen {
                 }
             }
             MirOperand::Function(func) => Ok(Operand::new_symbol(
-                bytecode_function_id(*func).as_usize() as u32,
+                bytecode_function_id(*func)
+                    .ok_or_else(|| {
+                        format!("main function {func} cannot be used as a function value")
+                    })?
+                    .as_usize() as u32,
             )),
         }
     }
@@ -254,6 +263,14 @@ impl MirCodegen {
         module: &MirModule,
         const_map: &BTreeMap<u32, ConstantId>,
     ) -> Result<Vec<Bytecode>, String> {
+        // 支持同一 MirCodegen 连续生成多个函数：清空上一次的产物与回填状态。
+        self.codes.clear();
+        self.block_map.clear();
+        self.locked.clear();
+        self.patches.clear();
+        self.debug.clear();
+        self.spans.clear();
+        self.live_slots.clear();
         let ctx = MirCodegenCtx { module, const_map };
         let layout = MirBlockLayout::from_function(func);
         self.reg_alloc.arrange(func, &layout);
@@ -407,7 +424,13 @@ impl MirCodegen {
                 self.codes.push(Bytecode::triple(
                     Opcode::MakeFuncObj,
                     dst_op,
-                    Operand::new_immd(bytecode_function_id(*func).as_isize()),
+                    Operand::new_immd(
+                        bytecode_function_id(*func)
+                            .ok_or_else(|| {
+                                format!("main function {func} cannot be captured as a closure")
+                            })?
+                            .as_isize(),
+                    ),
                     Operand::new_immd(captures.len() as isize),
                 ));
             }
@@ -931,7 +954,11 @@ impl MirCodegen {
         self.spill_live_registers_for_call();
         self.codes.push(Bytecode::single(
             Opcode::Call,
-            Operand::new_immd(bytecode_function_id(func).as_isize()),
+            Operand::new_immd(
+                bytecode_function_id(func)
+                    .ok_or_else(|| format!("main function {func} cannot be called directly"))?
+                    .as_isize(),
+            ),
         ));
         self.finish_call(overflow, result)
     }
@@ -1054,6 +1081,7 @@ fn field_access_operand(layout: u32, slot: usize) -> Result<Operand, String> {
 /// 把 `MirModule` 完整编译成 `bytecode::Module`（常量池、符号表、指令流、
 /// 调试信息）。这是新编译主线的最终产物组装入口。
 pub fn compile_module(module: &MirModule) -> Result<Module, String> {
+    super::verify_mir(module).map_err(|error| format!("MIR verify: {error}"))?;
     if module.main.as_u32() != 0 {
         return Err(format!(
             "MIR main function must have id 0, got {}",
@@ -1138,10 +1166,18 @@ pub fn compile_module(module: &MirModule) -> Result<Module, String> {
         }
         let func_offset = offset;
         let (codes, spans, slots) = generate(func, func_offset)?;
-        let bc_id = bytecode_function_id(func.id);
+        let bc_id = bytecode_function_id(func.id)
+            .ok_or_else(|| format!("function {} has no bytecode id", func.id))?;
         symtab.insert(bc_id, func_offset);
         param_counts.insert(bc_id, func.signature.param_count);
         if let Some(name) = &func.name {
+            if let Some(existing) = function_names.get(name)
+                && *existing != bc_id
+            {
+                return Err(format!(
+                    "duplicate script function name `{name}` (bytecode ids {existing} and {bc_id})"
+                ));
+            }
             function_names.insert(name.clone(), bc_id);
         }
         offset += codes.len();
@@ -1215,5 +1251,86 @@ mod tests {
         assert_eq!(module.instructions[0].opcode, Opcode::AddC);
         assert_eq!(module.instructions[1].opcode, Opcode::Halt);
         assert!(module.symtab.is_empty());
+    }
+
+    #[test]
+    fn compile_module_rejects_invalid_mir() {
+        let mut module = MirModule::new();
+        module.functions.push(MirFunction {
+            id: MirFunctionId::new(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: vec![],
+            blocks: vec![MirBlock {
+                id: MirBlockId::new(0),
+                params: vec![],
+                insts: vec![],
+                // 目标块 9 不存在，MIR verifier 必须拒绝，而不是让 codegen panic。
+                terminator: MirTerminator::Jump {
+                    target: MirBlockId::new(9),
+                    args: vec![],
+                },
+            }],
+            entry: MirBlockId::new(0),
+            flags: Default::default(),
+        });
+        assert!(compile_module(&module).is_err());
+    }
+
+    #[test]
+    fn generate_function_resets_codegen_state_between_functions() {
+        let mut module = MirModule::new();
+        let main = MirFunction {
+            id: MirFunctionId::new(0),
+            name: Some("main".into()),
+            signature: MirSignature {
+                name: Some("main".into()),
+                param_count: 0,
+            },
+            params: vec![],
+            blocks: vec![MirBlock {
+                id: MirBlockId::new(0),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Halt,
+            }],
+            entry: MirBlockId::new(0),
+            flags: Default::default(),
+        };
+        let func = MirFunction {
+            id: MirFunctionId::new(1),
+            name: Some("f".into()),
+            signature: MirSignature {
+                name: Some("f".into()),
+                param_count: 0,
+            },
+            params: vec![],
+            blocks: vec![MirBlock {
+                id: MirBlockId::new(0),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: None },
+            }],
+            entry: MirBlockId::new(0),
+            flags: Default::default(),
+        };
+        module.functions.push(main);
+        module.functions.push(func);
+        let const_map = BTreeMap::new();
+        let mut codegen = MirCodegen::new(&Register::allocatable());
+        let first = codegen
+            .generate_function(&module.functions[0], &module, &const_map)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        let second = codegen
+            .generate_function(&module.functions[1], &module, &const_map)
+            .unwrap();
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(|inst| inst.opcode != Opcode::Halt));
+        assert_eq!(codegen.spans().len(), 0);
+        assert_eq!(codegen.debug_insts().len(), 1);
     }
 }

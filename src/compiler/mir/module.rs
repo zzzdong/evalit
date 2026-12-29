@@ -235,7 +235,7 @@ impl MirModule {
     pub fn find_function_by_name(&self, name: &str) -> Option<&MirFunction> {
         self.functions
             .iter()
-            .find(|f| f.name.as_deref() == Some(name))
+            .find(|f| f.id != self.main && f.name.as_deref() == Some(name))
     }
 
     /// 前端用：预留 main 函数占位（id 固定为 0，name 暂为 None，避免与
@@ -256,7 +256,9 @@ impl MirModule {
     pub fn declare_function(&mut self, name: Option<String>, param_count: usize) -> MirFunctionId {
         if let Some(ref name) = name
             && let Some(existing) = self.functions.iter().find(|f| {
-                f.name.as_deref() == Some(name.as_str()) && f.signature.param_count == param_count
+                f.id != self.main
+                    && f.name.as_deref() == Some(name.as_str())
+                    && f.signature.param_count == param_count
             })
         {
             return existing.id;
