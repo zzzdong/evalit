@@ -1,8 +1,12 @@
 # evalit 全项目审查报告（2026-12-29）
 
-> 审查基线：`18c1e7b`（审查开始前的 HEAD），审查期间落地的修复提交为 `df50bb7`。
+> 审查基线：`18c1e7b`（审查开始前的 HEAD）。审查期间落地的修复提交：`df50bb7`（首轮崩溃/验证器/
+> 并行复制）、`0eaba98`（本报告）、`cf612b8`（H4–H6/H8）、`b980d84`（H2）、`28ace8b` + `fc8cc3d`
+> （H3 闭包调用与环境函数路径）、`8186fd3`（H1/H10）、`502aebd`（H9）、`bde09fa`（H7）。
 > 文档目的：给下一阶段重构提供一份**完整、可执行**的问题清单与改造路线图；本报告区分
 > 「本次已修复」与「尚未修复 / 需要重构」两类，未修复项包含精确位置、影响和验收建议。
+> §3 的高优先级 H1–H10 已在后续提交中全部处理（状态见 §2.1），剩余中/低优先级事项保留在
+> §4–§6 作为下一阶段重构输入。
 
 ---
 
@@ -109,11 +113,31 @@ return a * 10 + b;
 6. 数组搜索方法由“转字符串比较”改为值语义；`sort` 对不同类型元素改为确定全序。
 7. `AGENTS.md` 同步更新了并行复制、`BrIf` 跳板与字节码验证器立即数/`FieldSet` 契约。
 
+### 2.1 高优先级 H1–H10 后续处理状态
+
+| 项 | 状态 | 提交 | 处理概要 |
+|---|---|---|---|
+| H1 `Root` 生命周期/线程安全 | 已处理 | `8186fd3` | 移除 `Root::value()` 访问器，守卫只做保活订阅（保留跨线程 drop），无法在 VM 销毁后从 `Root` 取出 `Gc`；新增 VM 先销毁后 drop Root 测试 |
+| H2 环境变量赋值静默丢失 | 已处理 | `b980d84` | 新增 `MirInstKind::StoreEnv` / `Opcode::StoreEnv`，lowering 区分局部/捕获与环境绑定（遮蔽优先），VM 同步 `env_slots` 与 `env` 快照；新增 Session/闭包写环境变量测试 |
+| H3 外层闭包/捕获函数调用 | 已处理 | `28ace8b`、`fc8cc3d` | `lower_call` 补外层捕获发现并区分函数项符号与局部遮蔽；`MirModule.closure_functions` 标记捕获函数，捕获具名函数走闭包间接调用；前向裸引用捕获函数给编译错误；新增外层闭包/转发/互递归测试 |
+| H4 `FromValue/ToValue for Value` 泄漏 `Gc` | 已处理 | `cf612b8` | 移除两个 impl；`Value` 不能再经 `eval::<Value>`/跨 VM `to_value` 逃逸，文档明确跨边界走 `OwnedValue` |
+| H5 `from_value` 环/深度栈溢出 | 已处理 | `cf612b8` | 反序列化前 `validate_value_graph` 检查环与 128 层深度上限，返回 `RangeError`；新增环数组/129 层嵌套回归 |
+| H6 验证器 `Operand::Stack` 范围 | 已处理 | `cf612b8` | 入口 `AddC` 推导帧大小，校验正偏移 `< frame_size`、负偏移仅允许溢出实参 `Mov` 源且 `-(param_count-8)..<0`，新增 `InvalidStackSlot` 与回归测试 |
+| H7 SSA 部分路径未定义 | 已处理 | `bde09fa` | 重命名前必定义分析（must 分析顶元素向下收敛），部分定义给明确 `MirSsaError`；新增部分定义 MIR 单测 |
+| H8 `compile_module`/codegen 状态/main id | 已处理 | `cf612b8` | `compile_module` 先 `verify_mir`；`generate_function` 每次清空状态；main 不再映射 bytecode `FunctionId`（`Option`），同名函数重复在 codegen 报错；新增 codegen 负例/复用测试 |
+| H9 `pcall` 作为值/回调查无 stub | 已处理 | `502aebd` | `NativeSpec` 的 pcall 入口改调 `VM::pcall_host_sync`，覆盖 `pcall(pcall, f)`、`[...].map(pcall)`；脚本直接 pcall 仍走续体；新增回归测试 |
+| H10 GC 标记 panic 留下 `Marked` | 已处理 | `8186fd3` | `Heap::collect` 预检存活槽位 `RefCell` 可变借用，命中时保持 `gc_pending` 直接延后；`try_borrow_live` 改 `try_borrow`；新增借用中回收测试 |
+
+验证基线更新：上述提交后 `cargo test --all-targets` 共 587 条通过（lib 182 / smoke 38 /
+feature 155 / correctness 24（+2 ignored）/ regression 40 / performance 13 / system 135），
+`clippy -D warnings`、`fmt --check` 通过。
+
 ---
 
-## 3. 高优先级未修复问题（建议下一轮先做）
+## 3. 高优先级问题 H1–H10（详细描述与验收参考，均已在 §2.1 处理）
 
-> 以下问题均为审查确认的现存行为；除特别说明外，本次未修改。
+> 本节保留问题细节、位置与验收建议，作为回归护栏与后续重构参考；H1–H10 的修复状态与提交
+> 见 §2.1（部分采用「明确编译/运行错误」而非实现新特性，例如前向引用捕获函数）。
 
 ### H1. `Root` 的生命周期与线程安全缺少类型约束（Soundness / UAF）
 
@@ -354,6 +378,10 @@ return a * 10 + b;
 > 每一步独立提交、带回归测试，优先保证宿主不可被脚本打崩（no panic/no UB/no 栈溢出）。
 
 ### 阶段 A（P0：Soundness 与静默错误，建议立即排期）
+
+> 状态：A1–A6 对应的 H1–H10 已在 §2.1 的提交中完成，相关回归测试已落地。后续可在这些契约上继续
+> 深化设计（例如 `Root` 引入 lifetime/heap token、`StoreEnv` 的多 VM/宿主隔离语义、SSA 部分定义
+> 的 undef/Null 版本策略），但下一阶段可直接进入 B/C。
 
 1. **A1 收紧 `Root`/`Value`/`Gc` 生命周期边界**（H1、H4）
    - 引入 `Root<'vm>`/`RootToken`、禁止跨线程读取；移除 `FromValue/ToValue for Value`，
