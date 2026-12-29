@@ -1038,11 +1038,9 @@ impl<'a> ASTLower<'a> {
                         .and_then(|outer| outer.lookup(&name))
                         .map(|Variable(value)| *value)
                         .is_some_and(|value| value != Value::Function(func_id));
-                    if shadowed {
-                        if let Some(captured) = self.resolve_outer_capture(&name) {
-                            let arg_vals = self.lower_args(args);
-                            return self.builder.make_call(captured, arg_vals);
-                        }
+                    if shadowed && let Some(captured) = self.resolve_outer_capture(&name) {
+                        let arg_vals = self.lower_args(args);
+                        return self.builder.make_call(captured, arg_vals);
                     }
                     let arg_vals = self.lower_args(args);
                     return self.builder.call_function(func_id, arg_vals);
@@ -1062,6 +1060,11 @@ impl<'a> ASTLower<'a> {
                 let arg_vals = self.lower_args(args);
                 return self.builder.make_call(captured, arg_vals);
             }
+            // 环境变量既可能是 native 函数也可能是普通值：统一发 CallNative，
+            // 由 VM 在运行时报 InvalidOperand，而不是在编译期 panic。
+            let callable = self.builder.load_external_variable(name);
+            let arg_vals = self.lower_args(args);
+            return self.builder.make_call_native(callable, arg_vals);
         }
 
         // 任意可调用表达式：闭包字面量、调用结果等；VM 按值检查是否可调用。
