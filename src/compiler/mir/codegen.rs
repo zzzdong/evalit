@@ -211,24 +211,36 @@ impl MirCodegen {
     }
 
     /// 每条边把实参写进目标块参数的固定栈槽，并作废参数在寄存器里的旧副本。
-    /// 顺序必须与旧 `Codegen::store_jump_args` 一致（逐个生成操作数）。
+    ///
+    /// 并行复制语义：先把所有实参依次求值并 Push 到数据栈，再逆序 Pop 到目标
+    /// 参数槽，避免 `swap(x, y)` 这类交叉实参按顺序写槽时覆盖尚未读取的源值。
+    /// Push/Pop 在终结符内部成对出现（净栈高为 0），中间没有 GC 安全点。
     fn store_jump_args(
         &mut self,
         params: &[MirValueId],
         args: &[MirOperand],
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
-        for (param, arg) in params.iter().zip(args.iter()) {
+        if params.len() != args.len() {
+            return Err(format!(
+                "jump edge passes {} args for {} target params",
+                args.len(),
+                params.len()
+            ));
+        }
+        for arg in args {
             let arg_op = self.gen_operand(arg, ctx)?;
+            self.codes.push(Bytecode::single(Opcode::Push, arg_op));
+            // 实参已压栈；后续实参可驱逐其源寄存器。
+            self.locked.clear();
+        }
+        for param in params.iter().rev() {
             let slot = self.reg_alloc.stack_slot(*param);
-            self.codes.push(Bytecode::double(
-                Opcode::Mov,
-                Operand::Stack(slot as isize),
-                arg_op,
+            self.codes.push(Bytecode::single(
+                Opcode::Pop,
+                Operand::new_stack(slot as isize),
             ));
             self.reg_alloc.invalidate(*param);
-            // 每条边实参写完目标槽后即完成本次使用，后续实参可以驱逐
-            // 其源寄存器，避免一条边上的大量 phi 实参耗尽寄存器。
             self.locked.clear();
         }
         Ok(())
@@ -680,6 +692,18 @@ impl MirCodegen {
         Ok(())
     }
 
+    /// 发射无条件跳转到指定 MIR 块，并在布局确定后回填相对偏移。
+    fn emit_patched_jump(&mut self, target: MirBlockId) {
+        let pos = self.codes.len();
+        let target_id = target.as_usize() as isize;
+        self.patches.push(Box::new(move |this: &mut Self| {
+            let target_pc = this.block_map[&target_id];
+            this.codes[pos].operands[0] = Operand::new_immd(target_pc - pos as isize);
+        }));
+        self.codes
+            .push(Bytecode::single(Opcode::Jump, Operand::new_immd(0)));
+    }
+
     fn emit_mir_terminator(
         &mut self,
         term: &MirTerminator,
@@ -695,15 +719,7 @@ impl MirCodegen {
                     .params
                     .clone();
                 self.store_jump_args(&target_params, args, ctx)?;
-
-                let pos = self.codes.len();
-                let target_id = target.as_usize() as isize;
-                self.patches.push(Box::new(move |this: &mut Self| {
-                    let target_pc = this.block_map[&target_id];
-                    this.codes[pos].operands[0] = Operand::new_immd(target_pc - pos as isize);
-                }));
-                self.codes
-                    .push(Bytecode::single(Opcode::Jump, Operand::new_immd(0)));
+                self.emit_patched_jump(*target);
             }
             MirTerminator::BrIf {
                 cond,
@@ -724,26 +740,37 @@ impl MirCodegen {
                     .ok_or_else(|| format!("BrIf false target block {false_block} out of range"))?
                     .params
                     .clone();
-                self.store_jump_args(&true_params, true_args, ctx)?;
-                self.store_jump_args(&false_params, false_args, ctx)?;
-
                 let cond_op = self.gen_operand(cond, ctx)?;
 
-                let pos = self.codes.len();
-                let true_id = true_block.as_usize() as isize;
-                let false_id = false_block.as_usize() as isize;
-                self.patches.push(Box::new(move |this: &mut Self| {
-                    let true_pc = this.block_map[&true_id];
-                    this.codes[pos].operands[1] = Operand::new_immd(true_pc - pos as isize);
-                    let false_pc = this.block_map[&false_id];
-                    this.codes[pos].operands[2] = Operand::new_immd(false_pc - pos as isize);
-                }));
+                let br_pos = self.codes.len();
                 self.codes.push(Bytecode::triple(
                     Opcode::BrIf,
                     cond_op,
                     Operand::new_immd(0),
                     Operand::new_immd(0),
                 ));
+
+                // 两条边的实参写槽必须各自只在对应分支执行：先跳到边跳板，
+                // 在跳板里完成并行复制后再 Jump 到真实目标块。
+                self.locked.clear();
+                self.reg_alloc.begin_block();
+
+                let true_edge_pc = self.codes.len();
+                self.store_jump_args(&true_params, true_args, ctx)?;
+                self.emit_patched_jump(*true_block);
+
+                self.locked.clear();
+                self.reg_alloc.begin_block();
+                let false_edge_pc = self.codes.len();
+                self.store_jump_args(&false_params, false_args, ctx)?;
+                self.emit_patched_jump(*false_block);
+
+                self.patches.push(Box::new(move |this: &mut Self| {
+                    this.codes[br_pos].operands[1] =
+                        Operand::new_immd(true_edge_pc as isize - br_pos as isize);
+                    this.codes[br_pos].operands[2] =
+                        Operand::new_immd(false_edge_pc as isize - br_pos as isize);
+                }));
             }
             MirTerminator::Return { value } => {
                 let ret = match value {

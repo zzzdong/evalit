@@ -95,6 +95,54 @@ fn array_slice_creates_independent_array() {
         matches!(&err, evalit::Error::Runtime(e) if matches!(e.inner(), RuntimeError::InvalidOperation { .. })),
         "reversed slice must be an invalid operation: {err:?}"
     );
+
+    // 包含式范围的上界必须 < len：end == len 不能越过切片上界 panic。
+    assert_eq!(eval("return \"abc\"[..=2];"), "abc");
+    for script in [
+        "return \"abc\"[..=3];",
+        "return \"abc\"[0..=3];",
+        "let a = [1, 2, 3]; return a[..=3];",
+    ] {
+        let err = eval_err(script);
+        assert!(
+            matches!(&err, evalit::Error::Runtime(e) if matches!(e.inner(), RuntimeError::IndexOutOfBounds { .. })),
+            "inclusive slice end == len must be IndexOutOfBounds for `{script}`: {err:?}"
+        );
+    }
+}
+
+/// 循环里的并行复制（swap 实参）必须编译成功并保持语义正确。
+#[test]
+fn parallel_copy_swap_loop_compiles_and_runs() {
+    let script = r#"
+    let a = 1;
+    let b = 2;
+    let i = 0;
+    while i < 3 {
+        let t = a;
+        a = b;
+        b = t;
+        i += 1;
+    }
+    return a * 10 + b;
+    "#;
+    assert_eq!(eval(script), 21i64);
+
+    // 条件两边都有 phi 实参：if 分支汇合点不能互相覆盖。
+    let script = r#"
+    let out = 0;
+    let i = 0;
+    while i < 4 {
+        if i % 2 == 0 {
+            out = out + 10;
+        } else {
+            out = out + 1;
+        }
+        i += 1;
+    }
+    return out;
+    "#;
+    assert_eq!(eval(script), 22i64);
 }
 
 /// 类型检查不再漏掉闭包体、索引/方法实参、for 迭代器；合法闭包/捕获仍通过。

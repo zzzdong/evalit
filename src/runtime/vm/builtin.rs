@@ -490,14 +490,18 @@ fn string_text<R>(receiver: &Value, f: impl FnOnce(&str) -> R) -> Option<R> {
 
 /// 检查实参个数。
 ///
-/// `length == 0` 的方法不要求实参（与旧实现一致：它们忽略多余实参）；
-/// `length > 0` 的方法要求实参个数**精确**匹配。
+/// 用 `min_args` / `max_args` 表达精确、可选与变参方法；缺参或超参都返回
+/// `InvalidArgumentCount`，方法体因此可以安全地按已知下限取 `args[i]`。
 fn check_arity(spec: &NativeSpec, args: &[Value]) -> Result<(), RuntimeError> {
-    if spec.length > 0 && args.len() != spec.length {
-        return Err(RuntimeError::invalid_argument_count(
-            spec.length,
-            args.len(),
-        ));
+    let too_few = args.len() < spec.min_args;
+    let too_many = spec.max_args.is_some_and(|max| args.len() > max);
+    if too_few || too_many {
+        let expected = if too_few {
+            spec.min_args
+        } else {
+            spec.max_args.unwrap_or(spec.min_args)
+        };
+        return Err(RuntimeError::invalid_argument_count(expected, args.len()));
     }
     Ok(())
 }
@@ -1169,7 +1173,7 @@ fn call_substring(
 }
 
 fn call_index_of(
-    _vm: &mut VM,
+    vm: &mut VM,
     receiver: Value,
     args: &[Value],
     _module: &Module,
@@ -1177,13 +1181,13 @@ fn call_index_of(
     let spec = &SPEC_INDEX_OF;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let search = args[0]
-        .as_string()
-        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
     let from = args.get(1).and_then(|v| v.as_int()).unwrap_or(0);
 
     // 字符串 index_of
     if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let search = args[0]
+            .as_string()
+            .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
         let chars: Vec<char> = text.chars().collect();
         let search_chars: Vec<char> = search.as_ref().chars().collect();
         let from_idx = from.max(0) as usize;
@@ -1200,32 +1204,33 @@ fn call_index_of(
         return Ok(Value::Int(-1));
     }
 
-    // 数组 index_of（按字符串元素匹配）
+    // 数组 index_of（按值语义匹配任意元素）
     match receiver {
         Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => {
-                    let from_idx = from.max(0) as usize;
-                    if from_idx >= arr.len() {
-                        return Ok(Value::Int(-1));
-                    }
-                    for i in from_idx..arr.len() {
-                        if arr.as_slice()[i] == Value::String(Arc::from(search.as_ref())) {
-                            return Ok(Value::Int(i as i64));
-                        }
-                    }
-                    Ok(Value::Int(-1))
+            let elements: Vec<Value> = {
+                let obj = gc.borrow();
+                match &*obj {
+                    Object::Array(arr) => arr.as_slice().to_vec(),
+                    _ => return Err(wrong_receiver(type_name, "Array or String")),
                 }
-                _ => Err(wrong_receiver(type_name, "Array or String")),
+            };
+            let from_idx = from.max(0) as usize;
+            if from_idx >= elements.len() {
+                return Ok(Value::Int(-1));
             }
+            for (i, elem) in elements.iter().enumerate().skip(from_idx) {
+                if vm.equal_values(elem.clone(), args[0].clone())? {
+                    return Ok(Value::Int(i as i64));
+                }
+            }
+            Ok(Value::Int(-1))
         }
         _ => Err(wrong_receiver(type_name, "Array or String")),
     }
 }
 
 fn call_last_index_of(
-    _vm: &mut VM,
+    vm: &mut VM,
     receiver: Value,
     args: &[Value],
     _module: &Module,
@@ -1233,13 +1238,13 @@ fn call_last_index_of(
     let spec = &SPEC_LAST_INDEX_OF;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let search = args[0]
-        .as_string()
-        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
     let from = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
 
     // 字符串 last_index_of
     if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let search = args[0]
+            .as_string()
+            .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
         let chars: Vec<char> = text.chars().collect();
         let search_chars: Vec<char> = search.as_ref().chars().collect();
         let len = chars.len();
@@ -1257,34 +1262,35 @@ fn call_last_index_of(
         return Ok(Value::Int(-1));
     }
 
-    // 数组 last_index_of
+    // 数组 last_index_of（按值语义匹配任意元素）
     match receiver {
         Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => {
-                    let len = arr.len();
-                    if len == 0 {
-                        return Ok(Value::Int(-1));
-                    }
-                    let mut from_idx = if from < 0 { len as i64 + from } else { from };
-                    from_idx = from_idx.min(len as i64 - 1).max(0);
-                    for i in (0..=from_idx as usize).rev() {
-                        if arr.as_slice()[i] == Value::String(Arc::from(search.as_ref())) {
-                            return Ok(Value::Int(i as i64));
-                        }
-                    }
-                    Ok(Value::Int(-1))
+            let elements: Vec<Value> = {
+                let obj = gc.borrow();
+                match &*obj {
+                    Object::Array(arr) => arr.as_slice().to_vec(),
+                    _ => return Err(wrong_receiver(type_name, "Array or String")),
                 }
-                _ => Err(wrong_receiver(type_name, "Array or String")),
+            };
+            let len = elements.len();
+            if len == 0 {
+                return Ok(Value::Int(-1));
             }
+            let mut from_idx = if from < 0 { len as i64 + from } else { from };
+            from_idx = from_idx.min(len as i64 - 1).max(0);
+            for i in (0..=from_idx as usize).rev() {
+                if vm.equal_values(elements[i].clone(), args[0].clone())? {
+                    return Ok(Value::Int(i as i64));
+                }
+            }
+            Ok(Value::Int(-1))
         }
         _ => Err(wrong_receiver(type_name, "Array or String")),
     }
 }
 
 fn call_includes(
-    _vm: &mut VM,
+    vm: &mut VM,
     receiver: Value,
     args: &[Value],
     _module: &Module,
@@ -1292,30 +1298,31 @@ fn call_includes(
     let spec = &SPEC_INCLUDES;
     check_arity(spec, args)?;
     let type_name = receiver_type(&receiver);
-    let search = args[0]
-        .as_string()
-        .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
 
     // 字符串 includes
     if let Some(text) = string_text(&receiver, |t| t.to_string()) {
+        let search = args[0]
+            .as_string()
+            .ok_or_else(|| RuntimeError::invalid_argument::<String>(0, &args[0]))?;
         return Ok(Value::Bool(text.contains(search.as_ref())));
     }
 
-    // 数组 includes（按字符串元素匹配）
+    // 数组 includes（按值语义匹配任意元素）
     match receiver {
         Value::Object(gc) => {
-            let obj = gc.borrow();
-            match &*obj {
-                Object::Array(arr) => {
-                    for elem in arr.as_slice() {
-                        if elem == &Value::String(Arc::from(search.as_ref())) {
-                            return Ok(Value::Bool(true));
-                        }
-                    }
-                    Ok(Value::Bool(false))
+            let elements: Vec<Value> = {
+                let obj = gc.borrow();
+                match &*obj {
+                    Object::Array(arr) => arr.as_slice().to_vec(),
+                    _ => return Err(wrong_receiver(type_name, "Array or String")),
                 }
-                _ => Err(wrong_receiver(type_name, "Array or String")),
+            };
+            for elem in elements {
+                if vm.equal_values(elem, args[0].clone())? {
+                    return Ok(Value::Bool(true));
+                }
             }
+            Ok(Value::Bool(false))
         }
         _ => Err(wrong_receiver(type_name, "Array or String")),
     }
@@ -1532,18 +1539,37 @@ fn call_sort(
     }
 }
 
-/// 简单的值比较，用于 sort。
+/// 用于 sort 的全序比较：先按值种类分档，同档内按值比较。
+///
+/// 必须满足传递性与反对称性（`sort_by` 假定全序）；NaN 用 `total_cmp`
+/// 排序而不是当作 Equal，跨类型也有确定顺序，不能返回 `Equal` 混在一起。
 fn value_cmp(a: &Value, b: &Value) -> Ordering {
+    fn rank(value: &Value) -> u8 {
+        match value {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) | Value::Float(_) => 2,
+            Value::Char(_) => 3,
+            Value::String(_) => 4,
+            Value::Object(_) => 5,
+            Value::HostAwaitable(_) => 6,
+        }
+    }
+
+    let (rank_a, rank_b) = (rank(a), rank(b));
+    if rank_a != rank_b {
+        return rank_a.cmp(&rank_b);
+    }
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y).unwrap_or(Ordering::Less),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y).then_with(|| Ordering::Less),
         (Value::Float(x), Value::Int(y)) => {
-            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Greater)
+            x.total_cmp(&(*y as f64)).then_with(|| Ordering::Greater)
         }
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
         (Value::String(x), Value::String(y)) => x.as_ref().cmp(y.as_ref()),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Char(x), Value::Char(y)) => x.cmp(y),
         _ => Ordering::Equal,
     }
 }
@@ -1854,6 +1880,7 @@ fn call_to_fixed(
     let fraction_digits = format_digits(fraction_digits)?;
 
     match receiver {
+        Value::Int(i) if fraction_digits == 0 => Ok(Value::String(Arc::from(format!("{i}")))),
         Value::Int(i) => {
             let zeros = "0".repeat(fraction_digits);
             Ok(Value::String(Arc::from(format!("{i}.{zeros}"))))
@@ -1880,13 +1907,10 @@ fn call_to_exponential(
 
     match receiver {
         Value::Int(i) => Ok(Value::String(Arc::from(format!(
-            "{i:.fraction_digits$}e0",
-            fraction_digits = fraction_digits
+            "{:.fraction_digits$e}",
+            i as f64
         )))),
-        Value::Float(f) => Ok(Value::String(Arc::from(format!(
-            "{f:.fraction_digits$}e",
-            fraction_digits = fraction_digits
-        )))),
+        Value::Float(f) => Ok(Value::String(Arc::from(format!("{f:.fraction_digits$e}")))),
         _ => Err(wrong_receiver(type_name, "Number")),
     }
 }
@@ -2100,14 +2124,21 @@ static SPEC_CHAR_AT: NativeSpec = NativeSpec::function("char_at", call_char_at a
 static SPEC_CHAR_CODE_AT: NativeSpec =
     NativeSpec::function("char_code_at", call_char_code_at as NativeCall, 1);
 static SPEC_PAD_START: NativeSpec =
-    NativeSpec::function("pad_start", call_pad_start as NativeCall, 0);
-static SPEC_PAD_END: NativeSpec = NativeSpec::function("pad_end", call_pad_end as NativeCall, 0);
-static SPEC_SLICE: NativeSpec = NativeSpec::function("slice", call_slice as NativeCall, 0);
+    NativeSpec::function_range("pad_start", call_pad_start as NativeCall, 1, Some(2));
+static SPEC_PAD_END: NativeSpec =
+    NativeSpec::function_range("pad_end", call_pad_end as NativeCall, 1, Some(2));
+static SPEC_SLICE: NativeSpec =
+    NativeSpec::function_range("slice", call_slice as NativeCall, 1, Some(2));
 static SPEC_SUBSTRING: NativeSpec =
-    NativeSpec::function("substring", call_substring as NativeCall, 0);
-static SPEC_INDEX_OF: NativeSpec = NativeSpec::function("index_of", call_index_of as NativeCall, 0);
-static SPEC_LAST_INDEX_OF: NativeSpec =
-    NativeSpec::function("last_index_of", call_last_index_of as NativeCall, 0);
+    NativeSpec::function_range("substring", call_substring as NativeCall, 1, Some(2));
+static SPEC_INDEX_OF: NativeSpec =
+    NativeSpec::function_range("index_of", call_index_of as NativeCall, 1, Some(2));
+static SPEC_LAST_INDEX_OF: NativeSpec = NativeSpec::function_range(
+    "last_index_of",
+    call_last_index_of as NativeCall,
+    1,
+    Some(2),
+);
 static SPEC_INCLUDES: NativeSpec = NativeSpec::function("includes", call_includes as NativeCall, 1);
 static SPEC_REPLACE_ALL: NativeSpec =
     NativeSpec::function("replace_all", call_replace_all as NativeCall, 2);
@@ -2128,8 +2159,10 @@ static SPEC_REVERSE: NativeSpec = NativeSpec::function("reverse", call_reverse a
 static SPEC_SORT: NativeSpec = NativeSpec::function("sort", call_sort as NativeCall, 0);
 static SPEC_SHIFT: NativeSpec = NativeSpec::function("shift", call_shift as NativeCall, 0);
 static SPEC_UNSHIFT: NativeSpec = NativeSpec::function("unshift", call_unshift as NativeCall, 0);
-static SPEC_SPLICE: NativeSpec = NativeSpec::function("splice", call_splice as NativeCall, 0);
-static SPEC_FILL: NativeSpec = NativeSpec::function("fill", call_fill as NativeCall, 0);
+static SPEC_SPLICE: NativeSpec =
+    NativeSpec::function_range("splice", call_splice as NativeCall, 1, None);
+static SPEC_FILL: NativeSpec =
+    NativeSpec::function_range("fill", call_fill as NativeCall, 1, Some(3));
 static SPEC_EVERY: NativeSpec = NativeSpec::function("every", call_driver_builtin as NativeCall, 1);
 static SPEC_SOME: NativeSpec = NativeSpec::function("some", call_driver_builtin as NativeCall, 1);
 static SPEC_REDUCE: NativeSpec =

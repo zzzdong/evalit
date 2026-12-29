@@ -73,8 +73,8 @@ impl Range {
             }
             Range::Inclusive { begin, end } => {
                 check_index(begin, len)?;
-                check_index(end, len)?;
-                (begin, end + 1)
+                let end = inclusive_end(end, len)?;
+                (begin, end)
             }
             Range::From { begin } => {
                 check_index(begin, len)?;
@@ -85,8 +85,8 @@ impl Range {
                 (0, end)
             }
             Range::ToInclusive { end } => {
-                check_index(end, len)?;
-                (0, end + 1)
+                let end = inclusive_end(end, len)?;
+                (0, end)
             }
             Range::Full => (0, len),
         };
@@ -107,6 +107,21 @@ fn check_index(index: i64, len: i64) -> Result<(), RuntimeError> {
         return Err(RuntimeError::IndexOutOfBounds { index, length: len });
     }
     Ok(())
+}
+
+/// 包含式范围的排他上界：`end` 必须是 `0..len` 内的实际元素下标；
+/// `end + 1` 溢出或超过 `len` 都按越界处理（否则 `chars[start..end]` 会 panic）。
+fn inclusive_end(end: i64, len: i64) -> Result<i64, RuntimeError> {
+    if end < 0 || end >= len {
+        return Err(RuntimeError::IndexOutOfBounds {
+            index: end,
+            length: len,
+        });
+    }
+    end.checked_add(1).ok_or(RuntimeError::IndexOutOfBounds {
+        index: end,
+        length: len,
+    })
 }
 
 impl Trace for Range {

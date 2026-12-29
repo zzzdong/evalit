@@ -155,7 +155,7 @@ impl Value {
             Value::Null => false,
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
-            Value::Float(f) => *f != 0.0, // NaN is truthy in JS (NaN != 0.0 is true)
+            Value::Float(f) => !f.is_nan() && *f != 0.0,
             Value::Char(c) => *c != '\0',
             Value::String(s) => !s.is_empty(),
             Value::Object(_) => true,
@@ -442,7 +442,7 @@ mod tests {
         assert!(Value::Int(1).is_truthy());
         assert!(!Value::Float(0.0).is_truthy());
         assert!(Value::Float(1.0).is_truthy());
-        assert!(Value::Float(f64::NAN).is_truthy()); // NaN 在 JS 中为真
+        assert!(!Value::Float(f64::NAN).is_truthy()); // NaN 在 JS 中为假
         assert!(!Value::Char('\0').is_truthy());
         assert!(Value::Char('a').is_truthy());
         assert!(!Value::String(Arc::from("")).is_truthy());

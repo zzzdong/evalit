@@ -281,5 +281,11 @@ fn session_blocking_entry_reports_cannot_suspend_with_trace() {
     assert!(matches!(err.inner(), RuntimeError::CannotSuspend { .. }));
     let trace = err.trace().expect("CannotSuspend should carry a trace");
     assert_eq!(trace.location.as_ref().map(|loc| loc.line), Some(1));
-    assert!(!session.is_pending());
+    // VM 仍停在未完成的 await 上，单活动约束仍然成立：Session 保持 pending，
+    // call_function 必须被拒绝，直到继续 poll 到 Ready。
+    assert!(session.is_pending());
+    let err = session
+        .call_function("never", &[])
+        .expect_err("pending session must reject reentrant calls");
+    assert!(matches!(err.inner(), RuntimeError::InvalidOperation { .. }));
 }

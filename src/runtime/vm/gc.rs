@@ -435,10 +435,11 @@ impl Heap {
         self.gc_pending = false;
     }
 
-    /// 调整 GC 触发阈值下限（内存护栏用）；不会把阈值调到低于 `bytes`。
+    /// 调整 GC 触发阈值下限（内存护栏用）；阈值高于该下限时同步调低，
+    /// 否则低内存限制下垃圾会在触发 GC 前堆积到默认 1MB 阈值。
     pub fn set_min_collect_threshold(&mut self, bytes: usize) {
         self.min_collect_threshold = bytes.max(4096);
-        if self.next_gc_threshold < self.min_collect_threshold {
+        if self.next_gc_threshold > self.min_collect_threshold {
             self.next_gc_threshold = self.min_collect_threshold;
         }
         self.gc_pending = self.bytes_allocated >= self.next_gc_threshold;

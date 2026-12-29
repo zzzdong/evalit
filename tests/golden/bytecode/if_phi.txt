@@ -4,7 +4,8 @@
 0	: addc rsp, rsp, 2
 1	: mov r0, 4, 0
 2	: mov [rbp+0], r0, 0
-3	: mov [rbp+1], r0, 0
-4	: br 1, 0, 0
-5	: mov r0, [rbp+1], 0
-6	: ret 0, 0, 0
+3	: push r0, 0, 0
+4	: pop [rbp+1], 0, 0
+5	: br 1, 0, 0
+6	: mov r0, [rbp+1], 0
+7	: ret 0, 0, 0

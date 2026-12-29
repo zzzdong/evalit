@@ -117,7 +117,10 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 加速副本。块入口 `begin_block()` 清空 `reg_set`，块出口 `spill_all_bound()` 只把**仍活跃**的
 绑定值落栈（死亡绑定不再 spill，避免覆盖已复用槽位），phi 由 `store_jump_args` 每条边写槽并
 `invalidate` 旧副本——单趟按布局顺序的 codegen 无法知道真正走的是哪条前驱，编译期 `reg_set`
-在块入口不可信。`alloc` 返回**按序**的
+在块入口不可信。边实参是**并行复制**：`store_jump_args` 先把所有实参求值并 Push 到数据栈，再
+逆序 Pop 到目标参数槽（净栈高为 0，中间无 GC 安全点），支持 `swap(x, y)` 这类交叉回边；`BrIf`
+把两条边的写槽放在各自的分支跳板里（先 `BrIf` 到边跳板，再 `Jump` 到真实目标块），不能在实际
+分支前同时写两边实参。`alloc` 返回**按序**的
 `Vec<Action>`（先 Spill 被驱逐者、再 Restore 目标），`codegen.emit_actions` 必须全部发射；
 同一条 IR 指令内已生成的操作数寄存器进入 `locked`，驱逐与固定寄存器分配都不得抢占。
 活跃区间用逐块后向存活扫描构造精确 `ranges`，按 `ranges` 判重叠。**块参数在块入口定义：
@@ -332,11 +335,14 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 **MIR / 字节码验证器**：`mir::verify_mir` 在 MIR 层检查支配性、终结符使用、phi / 调用参数、
 函数 / 常量引用、Effects（含**下界**：分配必须 `may_gc`、调用必须 `may_throw+may_gc`、`Await`
 必须完整 `SUSPEND` 等，见 `required_effects`）、flags、`LoadArg` 只能在入口块且 index 合法、
-入口块无前驱/无块参数、边实参满足顺序写槽安全（`j >= i` 防并行复制覆盖）、`LoadEnv` 槽位与
+入口块无前驱/无块参数、`LoadEnv` 槽位与
 `MakeStruct/MakeStructField/FieldGet/FieldSet` 的 layout/slot 范围；`src/compiler/verifier.rs`
 的 `verify(&Module)` 从**主程序与所有函数入口**做数据流遍历：栈高一致、寄存器活跃按入边取交、
 跳转不跨函数、函数体内部坏指令同样被拦截、`Call*` 视为破坏全部通用寄存器（只重新定义 R0）、
-`LoadEnv` 槽位与字段访问 packed 立即数的 layout/slot 范围。
+`LoadEnv` 槽位与字段访问 packed 立即数的 layout/slot 范围；立即数类操作数（`AddC`/`SubC`
+增量、`MakeFuncObj`/`MakeEnum` 计数必须非负，`CallEx`/`CallNative`/`CallMethod` 的 argc 必须
+在 `0..=STACK_MAX`）在验证阶段拒绝，避免宿主畸形模块在 VM 里整数截断或巨量预分配；
+`FieldSet` 读 `[object, value]`（`packed` 立即数在 `[2]`，不参与读取）。
 两者都在 `compile_inner` 里接上了，CLI 是 `examples/verify.rs`；公共入口 `Module::verify()`、
 `Script::from_module`、`VM::try_new` 都会先验证。`mir::ssa` 会在不可达块裁剪、phi/pruned SSA、
 边实参缺失时明确报错。**改动 codegen / SSA 时要保证验证器不报新的错**。

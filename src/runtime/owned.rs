@@ -87,7 +87,7 @@ impl OwnedValue {
             OwnedValue::Null => false,
             OwnedValue::Bool(b) => *b,
             OwnedValue::Int(i) => *i != 0,
-            OwnedValue::Float(f) => *f != 0.0,
+            OwnedValue::Float(f) => !f.is_nan() && *f != 0.0,
             OwnedValue::Char(c) => *c != '\0',
             OwnedValue::String(s) => !s.is_empty(),
             _ => true,

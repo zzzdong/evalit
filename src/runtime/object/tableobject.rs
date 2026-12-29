@@ -31,10 +31,14 @@ impl TableKey {
                         "NaN cannot be used as a table key",
                     ));
                 }
+                // `i64::MAX as f64` 等于 2^63（不可精确表示），用排他上界避免
+                // 把 2^63 饱和成 i64::MAX 与整数键混淆。
+                const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+                const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
                 if value.is_finite()
                     && value.fract() == 0.0
-                    && *value >= i64::MIN as f64
-                    && *value <= i64::MAX as f64
+                    && *value >= I64_MIN_F64
+                    && *value < I64_MAX_EXCLUSIVE_F64
                 {
                     Ok(TableKey::Int(*value as i64))
                 } else {

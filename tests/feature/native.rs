@@ -462,6 +462,10 @@ fn string_index_of_and_last_index_of() {
         eval_int("return [\"a\", \"b\", \"c\"].index_of(\"z\");"),
         -1
     );
+    // 数组按值语义匹配任意元素（不强制先转字符串）。
+    assert_eq!(eval_int("return [1, 2, 3].index_of(2);"), 1);
+    assert_eq!(eval_int("return [1, 2, 3].last_index_of(2);"), 1);
+    assert_eq!(eval_int("return [\"1\"].index_of(1);"), -1);
 }
 
 #[test]
@@ -478,6 +482,9 @@ fn string_includes_and_replace_all() {
     // 数组 includes
     assert!(eval_bool("return [\"a\", \"b\"].includes(\"b\");"));
     assert!(!eval_bool("return [\"a\", \"b\"].includes(\"z\");"));
+    // 数组 includes 按值语义匹配，类型不同不相等。
+    assert!(eval_bool("return [1, 2, 3].includes(2);"));
+    assert!(!eval_bool("return [\"1\"].includes(1);"));
 }
 
 #[test]
@@ -648,7 +655,9 @@ fn number_to_fixed_and_to_exponential() {
     let v = eval("return (3.14159).to_fixed(2);");
     assert_eq!(v.as_string().unwrap().as_ref(), "3.14");
     let v = eval("return (1234).to_exponential();");
-    assert!(v.as_string().unwrap().as_ref().starts_with("1"));
+    assert_eq!(v.as_string().unwrap().as_ref(), "1e3");
+    let v = eval("return (1234.5).to_exponential(2);");
+    assert_eq!(v.as_string().unwrap().as_ref(), "1.23e3");
 }
 
 #[test]
@@ -764,6 +773,15 @@ fn native_method_bad_inputs_return_errors_instead_of_panicking() {
         "return format();",
         "return abs(-9223372036854775807 - 1);",
         "return (1).to_fixed(-1);",
+        // 可选实参方法缺必填实参：必须报参数个数错误，不能 Rust 索引 panic。
+        "return \"abc\".slice();",
+        "return \"abc\".substring();",
+        "return \"abc\".pad_start();",
+        "return \"abc\".pad_end();",
+        "return \"abc\".index_of();",
+        "return \"abc\".last_index_of();",
+        "return [1].fill();",
+        "return [1].splice();",
     ];
     for script in scripts {
         assert!(

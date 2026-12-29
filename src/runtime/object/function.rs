@@ -77,7 +77,10 @@ where
     F: Fn() -> Ret + Clone + Send + Sync + 'static,
     Ret: IntoRet,
 {
-    fn call(&self, _args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+    fn call(&self, args: &[Value]) -> Result<Option<Value>, RuntimeError> {
+        if !args.is_empty() {
+            return Err(RuntimeError::invalid_argument_count(0, args.len()));
+        }
         self().into_ret()
     }
 }

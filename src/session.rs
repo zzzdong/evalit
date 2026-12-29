@@ -78,8 +78,14 @@ impl Session {
 
     /// 同步跑完；等待未完成的 host awaitable 时返回 `CannotSuspend`（带位置/栈）。
     pub fn run_blocking(&mut self) -> Result<Option<OwnedValue>, RuntimeError> {
-        self.pending = false;
-        self.vm.run_blocking()
+        let result = self.vm.run_blocking();
+        // `CannotSuspend` 说明脚本仍挂起在未完成的 awaitable 上，单活动约束
+        // 仍然成立；不能把它当成"已结束"而放开 call_function 重入。
+        self.pending = matches!(
+            &result,
+            Err(error) if matches!(error.inner(), RuntimeError::CannotSuspend { .. })
+        );
+        result
     }
 
     /// 会话当前是否挂起在 `Pending`（仅等待 host awaitable）。

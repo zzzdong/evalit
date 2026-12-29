@@ -149,15 +149,6 @@ pub enum MirVerifyError {
         block: u32,
         params: usize,
     },
-    /// 边实参在顺序写目标块参数槽时会发生覆盖冲突（需要并行复制但后端不支持）。
-    EdgeParallelCopyConflict {
-        function: u32,
-        from: u32,
-        target: u32,
-        position: usize,
-        source_position: usize,
-        value: u32,
-    },
     CallArgCountMismatch {
         function: u32,
         block: u32,
@@ -353,17 +344,6 @@ impl fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "MIR verify: function {function}: entry block {block} must not have block params (got {params})"
-            ),
-            MirVerifyError::EdgeParallelCopyConflict {
-                function,
-                from,
-                target,
-                position,
-                source_position,
-                value,
-            } => write!(
-                f,
-                "MIR verify: function {function}: edge {from} -> {target} writes value {value} at position {position}, but that value is target block param {source_position} which is overwritten earlier (parallel-copy conflict)"
             ),
             MirVerifyError::CallArgCountMismatch {
                 function,
@@ -877,43 +857,6 @@ fn check_effects_lower_bound(
     Ok(())
 }
 
-/// 检查一条边上的 phi 实参在「按位置顺序写目标块参数槽」时是否安全。
-///
-/// 后端 `store_jump_args` 逐个把 arg_i 写入 param_i 的固定栈槽，不做临时寄存器
-/// 轮换；若 `arg_i` 正好是目标块的 param_j 且 `j < i`，写 param_i 之前的步骤已经
-/// 覆盖了 param_j 的槽位，会读到新值。要求 `j >= i`（自引用/前向引用安全）。
-fn check_edge_parallel_copy(
-    function_id: u32,
-    from: &MirBlock,
-    target: &MirBlock,
-    args: &[MirOperand],
-) -> MirVerifyResult {
-    let param_positions: BTreeMap<MirValueId, usize> = target
-        .params
-        .iter()
-        .enumerate()
-        .map(|(position, value)| (*value, position))
-        .collect();
-    for (position, arg) in args.iter().enumerate() {
-        let MirOperand::Value(value) = arg else {
-            continue;
-        };
-        if let Some(&source_position) = param_positions.get(value)
-            && source_position < position
-        {
-            return Err(MirVerifyError::EdgeParallelCopyConflict {
-                function: function_id,
-                from: from.id.as_u32(),
-                target: target.id.as_u32(),
-                position,
-                source_position,
-                value: value.as_u32(),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn verify_terminator_targets(
     function_id: u32,
     function: &MirFunction,
@@ -933,7 +876,6 @@ fn verify_terminator_targets(
                     from: block.id.as_u32(),
                 });
             }
-            check_edge_parallel_copy(function_id, block, target_block, args)?;
         }
         MirTerminator::BrIf {
             true_block,
@@ -964,8 +906,6 @@ fn verify_terminator_targets(
                     from: block.id.as_u32(),
                 });
             }
-            check_edge_parallel_copy(function_id, block, true_target, true_args)?;
-            check_edge_parallel_copy(function_id, block, false_target, false_args)?;
         }
         MirTerminator::Return { .. }
         | MirTerminator::Halt
@@ -1801,12 +1741,12 @@ mod tests {
     }
 
     #[test]
-    fn parallel_copy_conflict_on_edge_is_rejected() {
-        // block1 有两个块参数 p0,p1；入口块把 [p1,p0] 传给它：
-        // 顺序写槽时 position 1 会读到已被覆盖的 p0，属于并行复制冲突。
+    fn cross_edge_parallel_copy_is_accepted() {
+        // 循环头块 block1 的参数 (p0,p1) 在回边上交换传回 [p1,p0]；这是
+        // 合法并行复制，后端用 Push/Pop 实现，MIR 验证器不再拒绝。
         let p0 = value(0);
         let p1 = value(1);
-        let module = make_module(vec![MirFunction {
+        let mut module = make_module(vec![MirFunction {
             id: func(0),
             name: Some("main".into()),
             signature: MirSignature {
@@ -1821,31 +1761,27 @@ mod tests {
                     insts: vec![],
                     terminator: MirTerminator::Jump {
                         target: block(1),
-                        args: vec![MirOperand::Value(p1), MirOperand::Value(p0)],
+                        args: vec![
+                            MirOperand::Constant(MirConstantId::new(0)),
+                            MirOperand::Constant(MirConstantId::new(1)),
+                        ],
                     },
                 },
                 MirBlock {
                     id: block(1),
                     params: vec![p0, p1],
                     insts: vec![],
-                    terminator: MirTerminator::Return { value: None },
+                    terminator: MirTerminator::Jump {
+                        target: block(1),
+                        args: vec![MirOperand::Value(p1), MirOperand::Value(p0)],
+                    },
                 },
             ],
             entry: block(0),
             flags: MirFunctionFlags::default(),
         }]);
-        match verify_mir(&module).unwrap_err() {
-            MirVerifyError::EdgeParallelCopyConflict {
-                position,
-                source_position,
-                value: conflict_value,
-                ..
-            } => {
-                assert_eq!(position, 1);
-                assert_eq!(source_position, 0);
-                assert_eq!(conflict_value, 0);
-            }
-            other => panic!("expected EdgeParallelCopyConflict, got {other:?}"),
-        }
+        module.constants.push(MirConstant::Int(1));
+        module.constants.push(MirConstant::Int(2));
+        verify_mir(&module).expect("parallel copy edge must verify");
     }
 }

@@ -41,8 +41,10 @@ pub struct NativeSpec {
     pub call: NativeCall,
     /// 构造入口（`new` 操作符）。
     pub construct: NativeCall,
-    /// 参数个数（arity）。0 表示不要求实参。
-    pub length: usize,
+    /// 最少实参个数（`args.len() < min_args` 报 `InvalidArgumentCount`）。
+    pub min_args: usize,
+    /// 最多实参个数；`None` 表示不限制（旧行为的 0 参数 spec）。
+    pub max_args: Option<usize>,
     /// 展示名。
     pub display_name: &'static str,
 }
@@ -55,22 +57,52 @@ impl NativeSpec {
         length: usize,
         display_name: &'static str,
     ) -> Self {
+        let (min_args, max_args) = if length == 0 {
+            (0, None)
+        } else {
+            (length, Some(length))
+        };
         Self {
             name,
             call,
             construct,
-            length,
+            min_args,
+            max_args,
             display_name,
         }
     }
 
-    /// 构造一个不支持 `new` 的 spec。
+    /// 构造一个不支持 `new` 的 spec；`length > 0` 要求精确实参个数，
+    /// `length == 0` 保持旧行为（不检查实参个数）。
     pub const fn function(name: &'static str, call: NativeCall, length: usize) -> Self {
+        let (min_args, max_args) = if length == 0 {
+            (0, None)
+        } else {
+            (length, Some(length))
+        };
         Self {
             name,
             call,
             construct: unsupported_construct,
-            length,
+            min_args,
+            max_args,
+            display_name: name,
+        }
+    }
+
+    /// 构造一个带可选实参的原生函数：`min_args <= args.len() <= max_args`。
+    pub const fn function_range(
+        name: &'static str,
+        call: NativeCall,
+        min_args: usize,
+        max_args: Option<usize>,
+    ) -> Self {
+        Self {
+            name,
+            call,
+            construct: unsupported_construct,
+            min_args,
+            max_args,
             display_name: name,
         }
     }

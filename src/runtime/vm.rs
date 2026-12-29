@@ -1537,11 +1537,13 @@ impl VM {
 
             Opcode::AddC => match (operands[0], operands[1]) {
                 (Operand::Register(Register::Rsp), Operand::Register(Register::Rsp)) => {
-                    let next = self.state.rsp() as isize + operands[2].as_immd();
-                    if next < 0 || next as usize > STACK_MAX {
+                    let delta = operands[2].as_immd();
+                    let current = self.state.rsp();
+                    let next = current as isize + delta;
+                    if delta < 0 || next < current as isize || next as usize > STACK_MAX {
                         return Err(RuntimeError::StackOverflow);
                     }
-                    let frame_size = next as usize - self.state.rsp();
+                    let frame_size = next as usize - current;
                     *self.state.rsp_mut() = next as usize;
                     // 函数入口 AddC 分配局部槽：记录帧窗口大小，GC 按活跃槽扫描。
                     if let Some(frame) = self.state.frames.last_mut() {
@@ -1558,7 +1560,11 @@ impl VM {
             },
             Opcode::SubC => match (operands[0], operands[1]) {
                 (Operand::Register(Register::Rsp), Operand::Register(Register::Rsp)) => {
-                    let next = self.state.rsp() as isize - operands[2].as_immd();
+                    let delta = operands[2].as_immd();
+                    if delta < 0 {
+                        return Err(RuntimeError::StackOverflow);
+                    }
+                    let next = self.state.rsp() as isize - delta;
                     if next < 0 || next as usize > STACK_MAX {
                         return Err(RuntimeError::StackOverflow);
                     }
@@ -2581,7 +2587,11 @@ impl VM {
         // 操作数：method_key, argc；receiver 在 R0，实参在 R1..R8 / 溢出栈。
         let object = self.get_value(Operand::Register(RETURN_REGISTER))?;
         let method_key = operands[0].as_immd();
-        let arg_count = operands[1].as_immd() as usize;
+        let raw_arg_count = operands[1].as_immd();
+        if raw_arg_count < 0 {
+            return Err(RuntimeError::internal("negative argument count"));
+        }
+        let arg_count = raw_arg_count as usize;
         let args = self.take_call_args(arg_count)?;
 
         if method_key >= 0 {
@@ -2616,7 +2626,11 @@ impl VM {
     fn exec_call_native_step(&mut self, operands: &[Operand; 3]) -> Result<(), RuntimeError> {
         // 操作数：argc；callable 在 R0，实参在 R1..R8 / 溢出栈。
         let func = self.get_value(Operand::Register(RETURN_REGISTER))?;
-        let arg_count = operands[0].as_immd() as usize;
+        let raw_arg_count = operands[0].as_immd();
+        if raw_arg_count < 0 {
+            return Err(RuntimeError::internal("negative argument count"));
+        }
+        let arg_count = raw_arg_count as usize;
         let Value::Object(native_obj) = func else {
             return Err(RuntimeError::invalid_operand(operands[0]));
         };
@@ -2807,6 +2821,9 @@ impl VM {
 
     /// 从数据栈取当前调用的实参；小实参（≤4）用栈上数组，避免 Vec 分配。
     fn take_call_args(&self, argc: usize) -> Result<CallArgs, RuntimeError> {
+        if argc > STACK_MAX {
+            return Err(RuntimeError::StackOverflow);
+        }
         if argc <= INLINE_CALL_ARGS {
             let mut values = std::array::from_fn(|_| Value::Null);
             for (index, slot) in values.iter_mut().enumerate().take(argc) {

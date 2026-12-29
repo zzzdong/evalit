@@ -354,12 +354,31 @@ impl<'a> Verifier<'a> {
             }
             Opcode::MakeStructField => self.check_field_access(pc, operands[1])?,
             Opcode::FieldGet | Opcode::FieldSet => self.check_field_access(pc, operands[2])?,
-            Opcode::MakeEnum => check_constant(operands[1])?,
+            Opcode::MakeEnum => {
+                check_constant(operands[1])?;
+                let count = expect_immd(pc, operands[2])?;
+                if count < 0 {
+                    return Err(VerifyError::UnsupportedOperand {
+                        pc,
+                        operand: operands[2],
+                    });
+                }
+            }
+            Opcode::MakeFuncObj => {
+                let count = expect_immd(pc, operands[2])?;
+                if count < 0 {
+                    return Err(VerifyError::UnsupportedOperand {
+                        pc,
+                        operand: operands[2],
+                    });
+                }
+            }
             Opcode::Trap => check_constant(operands[0])?,
             Opcode::CallMethod => {
                 // 操作数：method_key, argc；receiver 与实参分别由 R0、R1..R8 传递。
                 let key = expect_immd(pc, operands[0])?;
-                let _argc = expect_immd(pc, operands[1])?;
+                let argc = expect_immd(pc, operands[1])?;
+                check_arg_count(pc, argc, operands[1])?;
                 if key < 0 {
                     // 负数编码宿主方法常量下标的补码。
                     check_constant(Operand::new_immd(-(key + 1)))?;
@@ -374,7 +393,17 @@ impl<'a> Verifier<'a> {
             }
             Opcode::CallEx | Opcode::CallNative => {
                 // 操作数：argc；callable 由 R0 传递，实参由 R1..R8 传递。
-                let _argc = expect_immd(pc, operands[0])?;
+                let argc = expect_immd(pc, operands[0])?;
+                check_arg_count(pc, argc, operands[0])?;
+            }
+            Opcode::AddC | Opcode::SubC => {
+                let delta = expect_immd(pc, operands[2])?;
+                if delta < 0 {
+                    return Err(VerifyError::UnsupportedOperand {
+                        pc,
+                        operand: operands[2],
+                    });
+                }
             }
             _ => {}
         }
@@ -528,7 +557,7 @@ impl<'a> Verifier<'a> {
             }
 
             // 栈高度。
-            let delta = stack_delta(opcode, &inst.operands)?;
+            let delta = stack_delta(pc, opcode, &inst.operands)?;
             let next_height = height + delta;
             if next_height < 0 {
                 return Err(VerifyError::StackUnderflow {
@@ -598,6 +627,15 @@ impl<'a> Verifier<'a> {
     }
 }
 
+/// 调用实参个数必须是 `0..=STACK_MAX` 内的立即数；否则 VM 侧转成 usize 后
+/// 会巨量预分配或读取越界栈槽。
+fn check_arg_count(pc: usize, argc: isize, operand: Operand) -> VerifyResult {
+    if !(0..=STACK_MAX as isize).contains(&argc) {
+        return Err(VerifyError::UnsupportedOperand { pc, operand });
+    }
+    Ok(())
+}
+
 /// 读取一个必须是立即数的操作数。
 fn expect_immd(pc: usize, operand: Operand) -> Result<isize, VerifyError> {
     match operand {
@@ -607,18 +645,20 @@ fn expect_immd(pc: usize, operand: Operand) -> Result<isize, VerifyError> {
 }
 
 /// 指令对栈高度的影响。
-fn stack_delta(opcode: Opcode, operands: &[Operand; 3]) -> Result<isize, VerifyError> {
-    match opcode {
-        Opcode::Push => Ok(1),
-        Opcode::Pop => Ok(-1),
-        Opcode::AddC => Ok(operands[2].as_immd()),
-        Opcode::SubC => Ok(-operands[2].as_immd()),
+fn stack_delta(pc: usize, opcode: Opcode, operands: &[Operand; 3]) -> Result<isize, VerifyError> {
+    let delta = match opcode {
+        Opcode::Push => 1,
+        Opcode::Pop => -1,
+        // 立即数在 check_operand_bounds 已校验为非负且不超过 STACK_MAX。
+        Opcode::AddC => expect_immd(pc, operands[2])?,
+        Opcode::SubC => -expect_immd(pc, operands[2])?,
         // 捕获值由前面的 Push 指令压栈，MakeFuncObj 把它们全部弹出。
-        Opcode::MakeFuncObj => Ok(-operands[2].as_immd()),
+        Opcode::MakeFuncObj => -expect_immd(pc, operands[2])?,
         // 枚举载荷由前面的 Push 指令压栈，MakeEnum 把它们全部弹出。
-        Opcode::MakeEnum => Ok(-operands[2].as_immd()),
-        _ => Ok(0),
-    }
+        Opcode::MakeEnum => -expect_immd(pc, operands[2])?,
+        _ => 0,
+    };
+    Ok(delta)
 }
 
 /// 指令读取的操作数。
@@ -656,7 +696,8 @@ fn read_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         Opcode::IndexGet => vec![operands[1], operands[2]],
         Opcode::IndexSet => vec![operands[0], operands[1], operands[2]],
         Opcode::MakeSlice => vec![operands[1], operands[2]],
-        Opcode::MakeStructField | Opcode::FieldSet => vec![operands[0], operands[2]],
+        Opcode::MakeStructField => vec![operands[0], operands[2]],
+        Opcode::FieldSet => vec![operands[0], operands[1]],
         Opcode::PropGet => vec![operands[1]],
         Opcode::PropSet => vec![operands[0], operands[2]],
         Opcode::FieldGet => vec![operands[1]],
