@@ -222,3 +222,23 @@ fn numeric_overflow_and_char_comparison_are_unified() {
         true
     );
 }
+
+#[test]
+fn outer_closure_and_captured_function_calls_work() {
+    assert_eq!(
+        eval("let h = |x| { return x + 1; }; fn f() { return h(1); } return f();"),
+        2i64
+    );
+    assert_eq!(
+        eval("let x = 1; fn g() { return x; } fn f() { return g(); } return f();"),
+        1i64
+    );
+    // 前向引用带捕获函数的裸直接调用没有闭包对象可用：必须给出编译期诊断，
+    // 不能落到运行期 load_current_closure outside a closure frame。
+    let err = Interpreter::eval(
+        "let x = 1; fn f() { return g(); } fn g() { return x; } return f();",
+        Environment::new(),
+    )
+    .expect_err("forward call to capturing function must be a compile error");
+    assert!(matches!(err, evalit::Error::Compile(_)), "got {err:?}");
+}

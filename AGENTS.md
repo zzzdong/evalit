@@ -522,6 +522,10 @@ Cranelift 占位或为 AOT 预留的抽象；除非用户改口，不要重新�
   `InvalidOperation`；跨类型 `==` 返回 false）；`Any` 混合运算表达式结果仍为 `Any`，不能逃出静态边界。
   测试见 `tests/feature/type_system.rs` 的 Any/null 用例。
 - 闭包捕获语义明确为**按值捕获**（创建时快照，堆对象/容器共享 Gc 身份）；见 README 语义约定。
+- 被调者解析与标识符一致：局部符号 → 外层捕获发现 → 具名函数 → 环境变量；捕获函数/
+  局部闭包走 `make_call`（间接调用，由帧绑定闭包），不能裸 `CallDirect`。`MirModule`
+  记录 `closure_functions`，codegen 对带捕获函数的裸 `CallDirect` / `MirOperand::Function`
+  返回编译错误（前向引用带捕获函数需先定义）。
 
 **编译期静态资源上限**（`src/compiler/limits.rs`，超出返回 `ErrorKind::Limit`）：源码 ≤ 1MB、
 词法括号嵌套深度（`(` `[` `{`，跳过字符串/字符/注释）≤ 128、解析后 AST 深度 ≤ 256。

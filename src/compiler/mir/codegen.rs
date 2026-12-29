@@ -195,13 +195,20 @@ impl MirCodegen {
                     other => Ok(Operand::new_primitive(mir_constant_to_primitive(other)?)),
                 }
             }
-            MirOperand::Function(func) => Ok(Operand::new_symbol(
-                bytecode_function_id(*func)
-                    .ok_or_else(|| {
-                        format!("main function {func} cannot be used as a function value")
-                    })?
-                    .as_usize() as u32,
-            )),
+            MirOperand::Function(func) => {
+                if ctx.module.requires_closure(*func) {
+                    return Err(format!(
+                        "function {func} captures outer variables and must be defined before it is used as a value"
+                    ));
+                }
+                Ok(Operand::new_symbol(
+                    bytecode_function_id(*func)
+                        .ok_or_else(|| {
+                            format!("main function {func} cannot be used as a function value")
+                        })?
+                        .as_usize() as u32,
+                ))
+            }
         }
     }
 
@@ -958,6 +965,11 @@ impl MirCodegen {
         result: MirValueId,
         ctx: &MirCodegenCtx<'_>,
     ) -> Result<(), String> {
+        if ctx.module.requires_closure(func) {
+            return Err(format!(
+                "function {func} captures outer variables; it must be defined before being called directly"
+            ));
+        }
         let overflow = self.emit_call_args(args, ctx)?;
         self.spill_live_registers_for_call();
         self.codes.push(Bytecode::single(

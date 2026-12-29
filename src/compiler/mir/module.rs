@@ -4,7 +4,7 @@
 //! AST lowering 期间 `MirBuilder` 可临时用同一 `MirValueId` 表示可重复赋值的
 //! 变量，经 `mir::ssa` 版本化后即为最终 SSA 形式（函数参数、块参数、指令结果）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::bytecode::Constant;
@@ -176,6 +176,9 @@ pub struct MirModule {
     pub env_names: Vec<String>,
     /// 脚本 `struct` 的固定布局表；下标是 layout id（`FieldGet/FieldSet` 操作数）。
     pub struct_layouts: Vec<MirStructLayout>,
+    /// 需要闭包对象才能调用的函数（捕获列表非空）：不能裸 `CallDirect` /
+    /// 作为裸 `MirOperand::Function` 值使用。
+    closure_functions: BTreeSet<MirFunctionId>,
 }
 
 impl MirModule {
@@ -187,7 +190,18 @@ impl MirModule {
             function_symbols: BTreeMap::new(),
             env_names: Vec::new(),
             struct_layouts: Vec::new(),
+            closure_functions: BTreeSet::new(),
         }
+    }
+
+    /// 标记函数带捕获（需要闭包对象）。
+    pub fn mark_closure_function(&mut self, id: MirFunctionId) {
+        self.closure_functions.insert(id);
+    }
+
+    /// 函数是否需要闭包对象（捕获列表非空）。
+    pub fn requires_closure(&self, id: MirFunctionId) -> bool {
+        self.closure_functions.contains(&id)
     }
 
     /// 为环境变量名分配/复用槽位索引（`LoadEnv` 操作数）。

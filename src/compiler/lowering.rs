@@ -765,6 +765,7 @@ impl<'a> ASTLower<'a> {
         if captures.is_empty() {
             Value::Function(func_id)
         } else {
+            self.builder.module_mut().mark_closure_function(func_id);
             let values = captures.into_iter().map(|(_, value)| value).collect();
             self.builder.make_closure(func_id, values)
         }
@@ -1027,14 +1028,40 @@ impl<'a> ASTLower<'a> {
             }
             if let Some(function) = self.builder.module().find_function_by_name(&name) {
                 let func_id = function.id;
+                let requires_closure = self.builder.module().requires_closure(func_id);
+                if !requires_closure {
+                    // 外层同名符号若是该具名函数自身的函数项绑定，直接调用；
+                    // 若外层符号是别的值（局部变量遮蔽函数名），先捕获再间接调用。
+                    let shadowed = self
+                        .outer_symbols
+                        .as_ref()
+                        .and_then(|outer| outer.lookup(&name))
+                        .map(|Variable(value)| *value)
+                        .is_some_and(|value| value != Value::Function(func_id));
+                    if shadowed {
+                        if let Some(captured) = self.resolve_outer_capture(&name) {
+                            let arg_vals = self.lower_args(args);
+                            return self.builder.make_call(captured, arg_vals);
+                        }
+                    }
+                    let arg_vals = self.lower_args(args);
+                    return self.builder.call_function(func_id, arg_vals);
+                }
+                // 带捕获的具名函数必须以闭包对象调用：捕获发现阶段从外层符号
+                // 找到它的闭包值并记录捕获；正式 lowering 会在局部符号表命中。
+                if let Some(captured) = self.resolve_outer_capture(&name) {
+                    let arg_vals = self.lower_args(args);
+                    return self.builder.make_call(captured, arg_vals);
+                }
                 let arg_vals = self.lower_args(args);
                 return self.builder.call_function(func_id, arg_vals);
             }
-            // 环境变量既可能是 native 函数也可能是普通值：统一发 CallNative，
-            // 由 VM 在运行时报 InvalidOperand，而不是在编译期 panic。
-            let callable = self.builder.load_external_variable(name);
-            let arg_vals = self.lower_args(args);
-            return self.builder.make_call_native(callable, arg_vals);
+            // 捕获发现阶段：被调者可能来自外层局部符号表（外层闭包/具名函数值）。
+            // 必须先记录捕获再间接调用，不能落到环境变量路径。
+            if let Some(captured) = self.resolve_outer_capture(&name) {
+                let arg_vals = self.lower_args(args);
+                return self.builder.make_call(captured, arg_vals);
+            }
         }
 
         // 任意可调用表达式：闭包字面量、调用结果等；VM 按值检查是否可调用。
@@ -1231,6 +1258,25 @@ impl<'a> ASTLower<'a> {
         }
     }
 
+    /// 捕获发现阶段：名字在局部符号表未命中时，从外层符号表记录捕获并返回
+    /// 对应值。正式 lowering 阶段外层符号已由 `LoadCapture` 预装载，不会走这里。
+    fn resolve_outer_capture(&mut self, name: &str) -> Option<Value> {
+        let value = self
+            .outer_symbols
+            .as_ref()
+            .and_then(|outer| outer.lookup(name))
+            .map(|Variable(value)| *value)?;
+        if !self
+            .discovered_captures
+            .iter()
+            .any(|(seen, _)| seen == name)
+        {
+            self.discovered_captures.push((name.to_string(), value));
+            self.symbols.insert(name.to_string(), Variable(value));
+        }
+        Some(value)
+    }
+
     /// 标识符是否解析为环境变量绑定（局部/外层捕获优先于环境，与
     /// `lower_identifier` 的名字解析顺序一致）。
     fn is_env_binding(&self, name: &str) -> bool {
@@ -1249,21 +1295,7 @@ impl<'a> ASTLower<'a> {
                 // 捕获发现阶段：局部未命中时查外层局部符号表。
                 // 这里返回的是外层 IR Value；发现阶段的函数体是临时 CFG，
                 // 不会进入 Module，正式 lowering 时由 LoadCapture 提供同值。
-                let captured = self
-                    .outer_symbols
-                    .as_ref()
-                    .and_then(|outer| outer.lookup(identifier.name()))
-                    .map(|Variable(value)| *value);
-                if let Some(value) = captured {
-                    let name = identifier.name().to_string();
-                    if !self
-                        .discovered_captures
-                        .iter()
-                        .any(|(seen, _)| seen == &name)
-                    {
-                        self.discovered_captures.push((name.clone(), value));
-                        self.symbols.insert(name, Variable(value));
-                    }
+                if let Some(value) = self.resolve_outer_capture(identifier.name()) {
                     return value;
                 }
                 if let Some(_env) = self.env.get(identifier.name()) {
