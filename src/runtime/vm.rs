@@ -706,9 +706,10 @@ impl VM {
         native.call(self, Value::Null, args, &program)
     }
 
-    /// 宿主通过 `VM::call_value` 调用 pcall 函数值时的同步入口（脚本内的 pcall
-    /// 走续体；这里只多一层 `call_value` 重入，回调内部仍由续体驱动）。
-    fn pcall_host_sync(&mut self, args: &[Value]) -> Result<Value, RuntimeError> {
+    /// 同步执行 `pcall(callable, args...)`：供宿主 `VM::call_value` 调用 pcall
+    /// 函数值、以及 pcall 作为参数/回调被其它调用路径（如 `pcall(pcall, f)`、
+    /// `[...].map(pcall)`）调用时使用。脚本内的直接 pcall 调用仍优先走续体。
+    pub(crate) fn pcall_host_sync(&mut self, args: &[Value]) -> Result<Value, RuntimeError> {
         let Some(callable) = args.first().cloned() else {
             return Err(RuntimeError::invalid_argument_count(1, 0));
         };

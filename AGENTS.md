@@ -104,6 +104,9 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
   删不可达块，再在 MIR 上插入 phi / 重命名，避免给同一条边追加重复实参。
 - phi 放置点必须满足「变量在块入口是活的」（pruned SSA，按 live-in 剪枝）；
   `handle_jump_args` 找不到前驱版本时要明确报错，不能静默丢实参。
+- SSA 重命名前做必定义分析（`validate_definite_assignment`，must 分析从顶元素向下收敛）：
+  任何使用都必须所有到达路径上已定义，部分路径未定义的 MIR 返回明确 `MirSsaError`，
+  而不是留下旧 id 或报缺失前驱版本。
 
 ### 寄存器分配与调用约定（32 寄存器 + 寄存器传参）
 
@@ -397,7 +400,10 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   冒泡；`Session`/`VM` 的 `call_value` 仍保留 `invoke_script_sync -> run_sync_until_depth`
   用于宿主同步重入（`cont_base` 隔离本层续体，错误不会误触发外层 pcall），`MAX_NATIVE_CALL_DEPTH`
   只约束这种宿主重入与宿主 `call_value(pcall)` 回退。旧的回调 `call_callback`/数组 builtin 同步
-  实现/`call_pcall` 已删除，`NativeSpec` 表项只是方法名/arity 占位。续体里的快照元素、谓词、
+  实现/`call_pcall` 已删除；数组高阶方法同步表项仍是占位，`pcall` 的 `NativeSpec` 入口改为
+  调 `VM::pcall_host_sync`，因此 `pcall(pcall, f)`、`[...].map(pcall)` 等把 pcall 当普通值/
+  回调的路径也按同步 `call_value` 语义返回 `[ok, value]`（受 `MAX_NATIVE_CALL_DEPTH` 约束）。
+  续体里的快照元素、谓词、
   累加器与中间结果都是 GC 根（`VMRoots`/`heap_live_bytes` 追踪）。
 - **回调内的 `await`**：脚本回调现在运行在 VM 帧上，但仍不能挂起整个内建调用；回调里 await
   已就绪 awaitable 可以完成（物化后继续），await pending awaitable 返回 `CannotSuspend`

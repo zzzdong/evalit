@@ -260,18 +260,17 @@ fn call_error(
     Err(RuntimeError::Thrown(value.to_owned_value()?))
 }
 
-/// 占位：脚本里的 `pcall` 调用（CallNative/CallEx）由 VM 续体驱动；宿主经
-/// `VM::call_value` 调用 pcall 函数值时由 `call_value_inner` 的 pcall 分支同步处理。
-/// 此函数指针仅用于全局函数名/arity 注册表，正常路径不会执行。
+/// pcall 作为普通可调用值（`pcall(pcall, f)`、`[...].map(pcall)`、宿主经
+/// `VM::call_value` 调用 pcall 函数值）时的同步入口。脚本里直接的 `pcall(...)`
+/// 调用指令仍由 VM 续体驱动（`start_pcall`）；这里的同步实现走 `call_value`
+/// 重入并受 `MAX_NATIVE_CALL_DEPTH` 约束。
 fn call_pcall_driver_stub(
-    _vm: &mut VM,
+    vm: &mut VM,
     _receiver: Value,
-    _args: &[Value],
+    args: &[Value],
     _module: &Module,
 ) -> Result<Value, RuntimeError> {
-    Err(RuntimeError::internal(
-        "pcall must be driven by the VM continuation driver",
-    ))
+    vm.pcall_host_sync(args)
 }
 
 fn call_pairs(

@@ -107,6 +107,35 @@ fn pcall_semantics_across_continuations() {
     );
 }
 
+/// pcall 作为普通可调用值传递时也必须工作，不能落到内部占位 stub。
+#[test]
+fn pcall_works_as_a_first_class_callable() {
+    // pcall(pcall, f)：外层 pcall 调用内层 pcall，内层成功得到 [true, 42]，
+    // 外层再包装成 [true, [true, 42]]。
+    assert_eq!(
+        eval("let r = pcall(pcall, || { return 42; }); return r[0] && r[1][0] && r[1][1] == 42;"),
+        true
+    );
+    // 内层失败由内层捕获，外层仍然成功。
+    assert_eq!(
+        eval(
+            "let r = pcall(pcall, || { return 1 / 0; }); return r[0] && !r[1][0] && r[1][1].len() > 0;"
+        ),
+        true
+    );
+    // pcall 作为数组高阶方法的回调值：map 把 (元素, 下标) 交给 pcall，
+    // pcall 再用元素作为 callable、下标作为实参调用它。
+    assert_eq!(
+        eval("let r = [|x| { return x + 10; }].map(pcall); return r[0][0] && r[0][1] == 10;"),
+        true
+    );
+    // 元素不可调用时 pcall 捕获错误返回 [false, message]。
+    assert_eq!(
+        eval("let r = [1].map(pcall); return !r[0][0] && r[0][1].len() > 0;"),
+        true
+    );
+}
+
 /// 回调里的错误 trace 同时包含回调帧与脚本调用者。
 #[test]
 fn callback_error_trace_has_callback_and_caller_frames() {
