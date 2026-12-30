@@ -11,14 +11,14 @@
 //! 两个入口共用同一套编译器与 VM，**没有 feature 开关**——过去 `async`
 //! feature 会让 `VM::run` 在两种配置下签名不同，对使用者是陷阱。
 //!
-//! # 推荐用法：使用 [`Script`]
+//! # 推荐用法：使用 [`Script`](crate::Script)
 //!
 //! [`Interpreter::eval`] / [`eval`] / [`eval_async`] 会在每次调用时都
 //! 重新编译脚本，不适合同一脚本重复执行的场景。对于生产环境（HTTP
-//! 网关、长期运行的服务等），推荐使用 [`Script`]：
+//! 网关、长期运行的服务等），推荐使用 [`Script`](crate::Script)：
 //!
-//! 先 [`Script::compile`] 把源码编译成字节码 `Module`（一次即可，可
-//! 缓存复用），再通过 [`Script::run_blocking`] 或 [`Script::run`] 执行。
+//! 先 [`Script::compile`](crate::Script::compile) 把源码编译成字节码 `Module`（一次即可，可
+//! 缓存复用），再通过 [`Script::run_blocking`](crate::Script::run_blocking) 或 [`Script::run`](crate::Script::run) 执行。
 //! 这样可以：
 //!
 //! - **避免重复编译**：同一脚本多次执行只编译一次；
@@ -33,7 +33,7 @@ use crate::{Error, OwnedValue, Value};
 /// 脚本里如果 `await` 了一个尚未完成的 host awaitable，会返回错误——同步上下文里
 /// 没有事件循环，等待它等于把工作线程堵死。
 ///
-/// 生产环境推荐改用 [`Script::compile`] + [`Script::run_blocking`]，
+/// 生产环境推荐改用 [`Script::compile`](crate::Script::compile) + [`Script::run_blocking`](crate::Script::run_blocking)，
 /// 避免重复编译并可挂执行护栏。
 pub fn eval<'s, T: FromValue + 'static>(
     script: &'s str,
@@ -55,7 +55,7 @@ pub fn eval<'s, T: FromValue + 'static>(
 /// 脚本 `await` 未完成的 host awaitable 时，本 future 会挂起；Resolver 完成后继续。
 /// 返回的 future 是 `Send` 的，可以直接交给 `tokio::spawn`。
 ///
-/// 生产环境推荐改用 [`Script::compile`] + [`Script::run`]，
+/// 生产环境推荐改用 [`Script::compile`](crate::Script::compile) + [`Script::run`](crate::Script::run)，
 /// 避免重复编译并可挂执行护栏。
 pub async fn eval_async<'s, T: FromValue + 'static>(
     script: &'s str,
@@ -85,14 +85,14 @@ fn extract_value<'a, T: FromValue + 'static>(v: Value) -> Result<Option<T>, Erro
 /// 与自由函数 [`eval`] / [`eval_async`] 等价，只是把「编译」和「执行」拆开，
 /// 便于复用编译产物或挂上超时 / 步数 / 内存护栏。
 ///
-/// 生产环境推荐直接使用 [`Script`] 而非 `Interpreter`，
+/// 生产环境推荐直接使用 [`Script`](crate::Script) 而非 `Interpreter`，
 /// 因为 `Script` 的 API 更完整（支持护栏、类型转换、serde 等）。
 pub struct Interpreter {}
 
 impl Interpreter {
     /// 同步求值。
     ///
-    /// 生产环境推荐改用 [`Script::compile`] + [`Script::run_blocking`]，
+    /// 生产环境推荐改用 [`Script::compile`](crate::Script::compile) + [`Script::run_blocking`](crate::Script::run_blocking)，
     /// 避免重复编译并可挂执行护栏。
     pub fn eval<'s>(script: &'s str, env: Environment) -> Result<Option<OwnedValue>, Error<'s>> {
         let module = Compiler::new().compile(script, &env)?;
@@ -103,7 +103,7 @@ impl Interpreter {
 
     /// 异步求值。
     ///
-    /// 生产环境推荐改用 [`Script::compile`] + [`Script::run`]，
+    /// 生产环境推荐改用 [`Script::compile`](crate::Script::compile) + [`Script::run`](crate::Script::run)，
     /// 避免重复编译并可挂执行护栏。
     pub async fn eval_async<'s>(
         script: &'s str,

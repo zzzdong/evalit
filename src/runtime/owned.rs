@@ -308,7 +308,7 @@ impl Value {
     /// VM 内部值 → owned 快照（深拷贝，不含 `Gc`）。
     ///
     /// 函数、原生函数、range、枚举器、awaitable 等无法脱离 VM 的值会返回错误；
-    /// 循环引用与超过 [`MAX_OWNED_DEPTH`] 的嵌套返回错误。
+    /// 循环引用与超过 `MAX_OWNED_DEPTH`（128 层）的嵌套返回错误。
     pub fn to_owned_value(&self) -> Result<OwnedValue, RuntimeError> {
         let mut path = BTreeSet::new();
         self.to_owned_inner(&mut path, 0)

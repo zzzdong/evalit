@@ -152,7 +152,7 @@ impl<T: ?Sized> Gc<T> {
     }
 }
 
-/// Gc<Object> 的专用方法。
+/// `Gc<Object>` 的专用方法。
 impl Gc<Object> {
     /// 借用内部值（不可变）。
     pub fn borrow(&self) -> std::cell::Ref<'_, Object> {

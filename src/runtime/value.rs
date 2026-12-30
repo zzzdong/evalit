@@ -1,7 +1,7 @@
-//! 运行时值表示：直接枚举 + Gc<Object> 句柄。
+//! 运行时值表示：直接枚举 + `Gc<Object>` 句柄。
 //!
 //! 设计要点：
-//! - `Value` 为 Clone 枚举，无堆分配开销（除了 Arc<str>/Gc<Object>）
+//! - `Value` 为 Clone 枚举，无堆分配开销（除了 `Arc<str>` / `Gc<Object>`）
 //! - 基本类型直存：Null、Bool、Int、Float、Char
 //! - 字符串使用 `Arc<str>` 共享不可变数据（后续可替换为 Wtf8Buf）
 //! - 对象通过 `Gc<Object>` 精确 GC 管理
