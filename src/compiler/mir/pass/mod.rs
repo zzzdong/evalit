@@ -14,6 +14,7 @@
 use super::module::{MirConstant, MirFunction, MirModule};
 
 mod cfg_simplify;
+mod const_compact;
 mod const_fold;
 mod copy_prop;
 mod dce;
@@ -157,7 +158,7 @@ impl Default for PassManager {
 }
 
 /// 构建推荐的优化管线：
-///   copy_prop → const_fold → cfg_simplify → dce
+///   copy_prop → const_fold → cfg_simplify → dce → const_compact
 /// 并在内部以固定点方式反复，直到不再变化。
 pub fn build_default_pipeline() -> PassManager {
     let mut pm = PassManager::new();
@@ -165,6 +166,7 @@ pub fn build_default_pipeline() -> PassManager {
     pm.add_pass(Box::new(const_fold::ConstFold));
     pm.add_pass(Box::new(cfg_simplify::CfgSimplify));
     pm.add_pass(Box::new(dce::Dce));
+    pm.add_pass(Box::new(const_compact::ConstCompact));
     pm
 }
 

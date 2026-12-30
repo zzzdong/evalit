@@ -121,12 +121,24 @@ fn constant_pool_contains_no_duplicates() {
         }
     }
 
-    let module = compile_script(r#"let a = "dup"; let b = "dup"; let c = "other"; return a;"#);
+    let module =
+        compile_script(r#"let a = "dup"; let b = "dup"; let c = "other"; return a + b + c;"#);
     assert!(
         !module.constants.is_empty(),
         "string literals must enter the pool"
     );
     assert_eq!(module.constants.len(), 2);
+
+    // 未被任何指令引用的字符串常量会在 MIR 常量池压缩阶段被回收，
+    // 不再无意义地进入字节码常量池。
+    let module = compile_script(r#"let a = "dup"; let dead = "unused"; return a;"#);
+    assert_eq!(module.constants.len(), 1);
+    assert!(
+        module
+            .constants
+            .iter()
+            .any(|c| c.to_string().contains("dup"))
+    );
 }
 
 /// grammar 里存在、但运行时未支持的构造，不得生成非法字节码。

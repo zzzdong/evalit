@@ -3,7 +3,7 @@
 //! 设计要点：
 //! - `Gc<T>` 为 Copy 句柄，生成计数编码在指针高 16 位（64 位平台），句柄保持 8 字节
 //! - `Heap` 由若干 `Chunk` 组成，每个 Chunk 包含固定大小的 `Slot` 数组
-//! - `Slot { state: Cell<SlotState>, generation: Cell<u16>, cell: RefCell<Box<Object>> }`
+//! - `Slot { state: Cell<SlotState>, generation: Cell<u16>, mark_epoch: Cell<u32>, cell: RefCell<Option<Box<Object>>> }`
 //! - 分配显式接收 `&mut Heap`；释放完全由 `Heap::collect` 控制
 //! - `Gc` 无 `Drop`、无引用计数，不得活过所属 `Heap`/`VM`
 //! - 只有分配需要接触堆，`Gc::borrow` 直接解引用
@@ -186,19 +186,23 @@ impl Gc<Object> {
     }
 }
 
-/// Slot 状态机。
+/// Slot 状态机：标记阶段不修改 `state`，改用 `Slot::mark_epoch` 与 `Heap::mark_epoch`
+/// 比较，避免 trace 中途 panic 留下永久的 `Marked` 槽位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotState {
     Free,
     Live,
-    Marked,
 }
 
-/// 堆槽位：存储对象、状态、generation。
+/// 堆槽位：存储对象、状态、generation、最近标记 epoch。
 #[derive(Debug)]
 pub(crate) struct Slot {
     state: Cell<SlotState>,
     generation: Cell<u16>,
+    /// 最近一次标记该槽位的 GC epoch（`Heap::mark_epoch`）；每轮 GC 递增，
+    /// 旧标记自动失效。放在独立的 `Cell` 而不是 `SlotState::Marked`，保证
+    /// 标记阶段只写这个字段，panic 展开不会破坏槽位状态机。
+    mark_epoch: Cell<u32>,
     /// 只有存活槽位持有对象；`None` 避免每个新 chunk 预分配 4096 个占位对象。
     cell: RefCell<Option<Box<Object>>>,
 }
@@ -243,6 +247,7 @@ impl Chunk {
             slots.push(Slot {
                 state: Cell::new(SlotState::Free),
                 generation: Cell::new(0),
+                mark_epoch: Cell::new(0),
                 cell: RefCell::new(None),
             });
         }
@@ -302,6 +307,9 @@ pub struct Heap {
     #[allow(clippy::vec_box)] // 见上：必须固定 Chunk 地址，避免 Vec 扩容移动 slots Box
     chunks: Vec<Box<Chunk>>,
     worklist: Vec<Gc<Object>>,
+    /// 当前标记 epoch；每轮 `collect` 递增，用于判断槽位是否在本轮可达。
+    /// 从 0 开始，递增到 0 时回绕：先把所有槽位的 `mark_epoch` 清零再从 1 开始。
+    mark_epoch: u32,
     bytes_allocated: usize,
     next_gc_threshold: usize,
     /// 分配越过阈值后置位的 GC 请求；由 VM 在安全点检查并回收。
@@ -340,6 +348,7 @@ impl Heap {
         let mut heap = Self {
             chunks: Vec::new(),
             worklist: Vec::new(),
+            mark_epoch: 0,
             bytes_allocated: 0,
             next_gc_threshold: 1024 * 1024, // 1MB 初始阈值
             gc_pending: false,
@@ -409,12 +418,46 @@ impl Heap {
     ///
     /// 若宿主正持有某个存活对象的可变借用，本次回收直接延后（保持
     /// `gc_pending`），不修改任何槽位状态；借用释放后的下一个安全点会重试。
+    ///
+    /// 标记使用独立的 epoch（`Slot::mark_epoch == Heap::mark_epoch`）而不是把
+    /// `SlotState` 改成 `Marked`：若 `Trace` 实现在标记/清除阶段 panic，展开后
+    /// 所有旧标记都不属于下一轮 epoch；panic guard 清理 worklist、保持
+    /// `gc_pending` 并按槽位实际状态重算字节计数，heap 仍保持一致，下一安全点重试。
     pub fn collect(&mut self, roots: &mut impl Trace) {
         if self.any_live_slot_borrowed() {
             self.gc_pending = true;
             return;
         }
 
+        let epoch = self.begin_mark_epoch();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.mark_and_sweep(roots, epoch);
+        }));
+        if let Err(payload) = result {
+            self.worklist.clear();
+            self.gc_pending = true;
+            self.recount_after_aborted_collect();
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// 开始新一轮标记：epoch 递增，回绕到 0 时重置所有槽位标记后从 1 开始。
+    fn begin_mark_epoch(&mut self) -> u32 {
+        let next = self.mark_epoch.wrapping_add(1);
+        if next == 0 {
+            for chunk in &self.chunks {
+                for slot in chunk.slots.iter() {
+                    slot.mark_epoch.set(0);
+                }
+            }
+            self.mark_epoch = 1;
+        } else {
+            self.mark_epoch = next;
+        }
+        self.mark_epoch
+    }
+
+    fn mark_and_sweep(&mut self, roots: &mut impl Trace, epoch: u32) {
         // 1. 标记阶段
         self.worklist.clear();
         roots.trace(&mut self.worklist);
@@ -424,11 +467,14 @@ impl Heap {
         while let Some(gc) = self.worklist.pop() {
             if let Some(slot) = gc.try_slot()
                 && slot.is_live()
+                && slot.mark_epoch.get() != epoch
             {
-                slot.state.set(SlotState::Marked);
+                slot.mark_epoch.set(epoch);
                 // 此处只借用当前对象的 cell；子引用只会被推入 worklist，
                 // 不会在这里借它们的 cell，因此不存在嵌套借用冲突。
-                if let Some(object) = slot.cell.borrow().as_deref() {
+                if let Ok(borrowed) = slot.cell.try_borrow()
+                    && let Some(object) = borrowed.as_deref()
+                {
                     object.trace(&mut self.worklist);
                 }
             }
@@ -440,20 +486,20 @@ impl Heap {
             // 只用共享引用遍历槽位；写槽位走 `Cell`/`RefCell`，避免唯一借用
             // 让已发出的 `Gc` 句柄在 Stacked Borrows 下失效（见 `Slot::reuse`）。
             for (idx, slot) in chunk.slots.iter().enumerate() {
-                match slot.state.get() {
-                    SlotState::Marked => {
-                        slot.state.set(SlotState::Live);
-                        live_bytes += mem::size_of::<Object>();
+                if slot.state.get() != SlotState::Live {
+                    continue;
+                }
+                if slot.mark_epoch.get() == epoch {
+                    live_bytes += mem::size_of::<Object>();
+                } else {
+                    // 未被标记：释放
+                    slot.state.set(SlotState::Free);
+                    slot.generation.set(slot.generation.get().wrapping_add(1));
+                    if let Ok(mut cell) = slot.cell.try_borrow_mut() {
+                        *cell = None;
                     }
-                    SlotState::Live => {
-                        // 未被标记：释放
-                        slot.state.set(SlotState::Free);
-                        slot.generation.set(slot.generation.get().wrapping_add(1));
-                        *slot.cell.borrow_mut() = None;
-                        chunk.free_list.push(idx);
-                        chunk.allocated -= 1;
-                    }
-                    SlotState::Free => {}
+                    chunk.free_list.push(idx);
+                    chunk.allocated -= 1;
                 }
             }
         }
@@ -464,6 +510,22 @@ impl Heap {
         // 动态调整下次触发阈值：2x 存活字节，最小 min_collect_threshold（默认 1MB）
         self.next_gc_threshold = (live_bytes * 2).max(self.min_collect_threshold);
         self.gc_pending = false;
+    }
+
+    /// 回收中途 panic 后的兜底：按槽位实际状态重算字节/对象计数。
+    fn recount_after_aborted_collect(&mut self) {
+        // 清除阶段只做 Cell/RefCell 写入（失败也不会 panic），因此通常不会有
+        // 半清除槽位；这里仍按实际存活槽位重算，避免计数与槽位不一致。
+        let mut live = 0usize;
+        for chunk in &self.chunks {
+            for slot in chunk.slots.iter() {
+                if slot.state.get() == SlotState::Live {
+                    live += 1;
+                }
+            }
+        }
+        self.bytes_allocated = live * mem::size_of::<Object>();
+        self.live_objects = live;
     }
 
     /// 调整 GC 触发阈值下限（内存护栏用）；阈值高于该下限时同步调低，
@@ -756,5 +818,59 @@ mod tests {
 
         heap.collect(&mut EmptyRoots);
         assert_eq!(heap.bytes_allocated(), 0);
+    }
+
+    struct PanicOnFirstTrace {
+        root: Gc<Object>,
+        panicked: std::cell::Cell<bool>,
+    }
+
+    impl Trace for PanicOnFirstTrace {
+        fn trace(&self, worklist: &mut Vec<Gc<Object>>) {
+            if !self.panicked.replace(true) {
+                panic!("simulated trace failure");
+            }
+            self.root.trace(worklist);
+        }
+    }
+
+    #[test]
+    fn gc_panic_during_trace_keeps_heap_consistent() {
+        let mut heap = Heap::new();
+        let live = new_array(&mut heap);
+        let garbage = new_array(&mut heap);
+        let mut roots = PanicOnFirstTrace {
+            root: live,
+            panicked: std::cell::Cell::new(false),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            heap.collect(&mut roots);
+        }));
+        assert!(result.is_err());
+        // panic 后保持 GC 请求、不留下半标记槽位：对象尚未清除，计数重新对齐。
+        assert!(heap.should_collect());
+        assert!(live.try_slot().is_some());
+        assert!(garbage.try_slot().is_some());
+        assert_eq!(heap.bytes_allocated(), 2 * mem::size_of::<Object>());
+
+        // 下一轮 epoch 递增，旧标记自动失效，垃圾正常回收。
+        heap.collect(&mut roots);
+        assert!(live.try_slot().is_some());
+        assert!(garbage.try_slot().is_none());
+        assert!(!heap.should_collect());
+        assert_eq!(heap.bytes_allocated(), mem::size_of::<Object>());
+    }
+
+    #[test]
+    fn gc_mark_epoch_wraps_without_losing_roots() {
+        let mut heap = Heap::new();
+        let live = new_array(&mut heap);
+        let garbage = new_array(&mut heap);
+        heap.mark_epoch = u32::MAX;
+        heap.collect(&mut Roots { root: live });
+        assert!(live.try_slot().is_some());
+        assert!(garbage.try_slot().is_none());
+        heap.collect(&mut Roots { root: live });
+        assert!(live.try_slot().is_some());
     }
 }

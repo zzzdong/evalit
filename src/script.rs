@@ -69,10 +69,10 @@
 //!
 //! `Script` 实现 `Send`（**不**实现 `Sync`：`Environment` 可以持有 VM 内部
 //! `Value`/`Gc` 句柄，`Gc` 只在所属 VM/线程内可解引用），可在线程间移动。
-//! 执行入口 `run` / `run_blocking` 及 `run_*_as` / `run_*_serde` 都按值消费
-//! `self`；需要重复执行同一脚本时先 `clone()`（共享 `Arc<Module>` 字节码，
-//! 每次执行各自物化环境与 VM）；需要跨线程共享编译产物时用 `Arc<Module>` +
-//! `Script::from_module` 分别构造。
+//! 执行入口 `run` / `run_blocking` 及 `run_*_as` / `run_*_serde` 只借用 `&self`，
+//! 可在同一 `Script` 上重复调用（每次执行各自物化环境与 VM，共享 `Arc<Module>`
+//! 字节码）；需要跨线程共享编译产物时用 `Arc<Module>` + `Script::from_module`
+//! 分别构造。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,8 +84,8 @@ use crate::{Error, OwnedValue};
 /// 一个已编译的脚本。
 ///
 /// 持有编译产物 `Arc<Module>` 与执行环境 `Environment`，可独立移动
-///（`Send`，不含 `Sync`）。既能同步执行，也能异步执行；`run*` 消费 `self`，
-/// 重复执行请先 `clone()`。
+///（`Send`，不含 `Sync`）。既能同步执行，也能异步执行；`run*` 只借用
+/// `&self`，同一脚本可重复执行。
 #[derive(Debug, Clone)]
 pub struct Script {
     module: Arc<crate::bytecode::Module>,
@@ -182,7 +182,7 @@ impl Script {
     ///
     /// 适合 CPU 密集脚本：在 tokio 里请配合 `spawn_blocking` 使用，
     /// 否则会占住工作线程。
-    pub fn run_blocking(self) -> Result<Option<OwnedValue>, Error<'static>> {
+    pub fn run_blocking(&self) -> Result<Option<OwnedValue>, Error<'static>> {
         let mut vm = self.build_vm();
         // 运行时错误不借用脚本源码，因此可以给一个 'static 的生命周期；
         // 必须原样保留错误变体，宿主才能按 `RuntimeError` 分支处理。
@@ -193,11 +193,20 @@ impl Script {
     /// **异步**执行。
     ///
     /// 脚本 `await` 未完成的 host awaitable 时，本 future 会挂起并把控制权
-    /// 交还调度器。返回的 future 是 `Send` + `'static` 的，可以直接
-    /// 交给 `tokio::spawn`。
-    pub async fn run(self) -> Result<Option<OwnedValue>, Error<'static>> {
-        let mut vm = self.build_vm();
-        vm.run_async().await.map_err(Error::from)
+    /// 交还调度器。返回的 future 是 `Send` + `'static` 的（内部先克隆
+    /// `Arc<Module>` 与 `Environment`，不借用 `self`），可以直接交给
+    /// `tokio::spawn`。
+    pub fn run(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<OwnedValue>, Error<'static>>> + Send + 'static
+    {
+        let module = Arc::clone(&self.module);
+        let env = self.env.clone();
+        let limits = self.limits;
+        async move {
+            let mut vm = VM::new(module, env).with_limits(limits);
+            vm.run_async().await.map_err(Error::from)
+        }
     }
 
     /// 同步执行并把结果转换成目标类型。
@@ -205,7 +214,7 @@ impl Script {
     /// 转换在 VM 析构**之前**完成：返回值里的对象持有指向 VM 堆的 GC 句柄，
     /// VM 一旦被丢弃，句柄就不能再解引用。
     pub fn run_blocking_as<T: crate::runtime::FromValue + 'static>(
-        self,
+        &self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
         let value = vm.run().map_err(Error::from)?;
@@ -215,14 +224,19 @@ impl Script {
     }
 
     /// 异步执行并把结果转换成目标类型（转换时 VM 仍然存活）。
-    pub async fn run_as<T: crate::runtime::FromValue + 'static>(
-        self,
-    ) -> Result<Option<T>, Error<'static>> {
-        let mut vm = self.build_vm();
-        let value = vm.run_async_value().await.map_err(Error::from)?;
-        value
-            .map(|value| T::from_value(&value).map_err(Error::from))
-            .transpose()
+    pub fn run_as<T: crate::runtime::FromValue + 'static>(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<T>, Error<'static>>> + 'static {
+        let module = Arc::clone(&self.module);
+        let env = self.env.clone();
+        let limits = self.limits;
+        async move {
+            let mut vm = VM::new(module, env).with_limits(limits);
+            let value = vm.run_async_value().await.map_err(Error::from)?;
+            value
+                .map(|value| T::from_value(&value).map_err(Error::from))
+                .transpose()
+        }
     }
 
     /// 同步执行并用 serde 把结果反序列化为任意 `T: DeserializeOwned`。
@@ -230,7 +244,7 @@ impl Script {
     /// 反序列化在 VM 析构前完成（对象值持有 VM 堆上的 GC 句柄）。
     #[cfg(feature = "serde")]
     pub fn run_blocking_serde<T: serde::de::DeserializeOwned + 'static>(
-        self,
+        &self,
     ) -> Result<Option<T>, Error<'static>> {
         let mut vm = self.build_vm();
         let value = vm.run().map_err(Error::from)?;
@@ -241,13 +255,18 @@ impl Script {
 
     /// 异步执行并用 serde 把结果反序列化为任意 `T: DeserializeOwned`。
     #[cfg(feature = "serde")]
-    pub async fn run_serde<T: serde::de::DeserializeOwned + 'static>(
-        self,
-    ) -> Result<Option<T>, Error<'static>> {
-        let mut vm = self.build_vm();
-        let value = vm.run_async_value().await.map_err(Error::from)?;
-        value
-            .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
-            .transpose()
+    pub fn run_serde<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<T>, Error<'static>>> + 'static {
+        let module = Arc::clone(&self.module);
+        let env = self.env.clone();
+        let limits = self.limits;
+        async move {
+            let mut vm = VM::new(module, env).with_limits(limits);
+            let value = vm.run_async_value().await.map_err(Error::from)?;
+            value
+                .map(|value| crate::runtime::from_value(&value).map_err(Error::from))
+                .transpose()
+        }
     }
 }

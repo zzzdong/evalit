@@ -256,3 +256,20 @@ fn register_native_macro_is_usable_from_downstream() {
     let result = Interpreter::eval("return native_add(20, 22);", env).unwrap();
     assert_eq!(result, Some(OwnedValue::Int(42)));
 }
+
+/// 同一 `Script` 可以重复执行，无需 clone 或重新编译（每次各自物化环境与 VM）。
+#[test]
+fn script_can_be_run_repeatedly_without_clone() {
+    init_logger();
+    let mut env = Environment::new();
+    env.insert("counter", 0i64);
+    let script = evalit::Script::compile("counter += 1; return counter;", env).expect("compile");
+    assert_eq!(
+        script.run_blocking().expect("first run"),
+        Some(OwnedValue::Int(1))
+    );
+    assert_eq!(
+        script.run_blocking().expect("second run"),
+        Some(OwnedValue::Int(1))
+    );
+}

@@ -63,7 +63,10 @@ stable 工具链验证 `cargo build`/`cargo test --lib`/`cargo test --test smoke
 `Environment::new()` 安装全部默认全局函数；`Environment::empty()` 不安装任何内建函数，
 `Environment::with_builtins([...])` 只安装白名单里的内建函数（未知名字返回 `SymbolNotFound`），
 用于禁用 `print` / `pcall` / `panic` 等未授予能力。
-`Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回 `Option<OwnedValue>`。
+`Interpreter::eval` / `eval_async` 与 `Script::run_blocking` / `run` 返回 `Option<OwnedValue>`；
+`Script` 的 `run_blocking` / `run` / `run_*_as` / `run_*_serde` 只借用 `&self`，同一 `Script`
+可重复执行（每次各自物化 `Environment` 与 VM，异步入口内部克隆 `Arc<Module>`/`Environment`
+并返回 `Send + 'static` future）。
 
 README 的主示例已更新为 `Script::compile` + `run_blocking`，并导入 `Environment`；
 语言语法索引（primitive type / variable / expression / control flow / fn item）仍有效。
@@ -75,7 +78,7 @@ pest `parse_file` → `TypeContext::check_type_def` → `SemanticAnalyzer::analy
 `TypeChecker::check_program` → `ASTLower::lower_program` 通过 `MirBuilder` **直接构造 MIR**
 （唯一 IR）→ `mir::ssa::convert_module_to_ssa`（支配树版本化 / block params phi / 边实参 /
 参数 / flags）→ `verify_mir` → `mir::optimize_mir`（copy_prop → const_fold → cfg_simplify →
-dce 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` →
+dce → const_compact 固定点，每 pass 后 verify）→ `mir::codegen::compile_module` 产出 `bytecode::Module` →
 字节码 `verifier::verify`。
 
 **单一 IR 约定**：旧的 `compiler/ir*`、旧 `compiler/codegen.rs`、MIR→legacy 桥接与
@@ -173,7 +176,10 @@ MIR 用**块参数表达 phi**（`MirBlock.params` 配 `MirTerminator::Jump/BrIf
 
 **MIR 优化 pass**：`copy_prop` 传播纯 `Move { dst, src }`（仅当 `dst` 不是函数/块参数；链式解析
 需先收集全部原始映射再统一解析，不能按块文本顺序边收集边解析），改写指令/终结符全部使用点
-并删除被传播的 Move；`const_fold`/`cfg_simplify`/`dce` 保持既有顺序。新增 MIR 指令/操作数
+并删除被传播的 Move；`const_fold`/`cfg_simplify`/`dce` 保持既有顺序；`const_compact` 在固定点
+管线末尾删除不再被引用的 MIR 常量并按旧下标升序重建常量池（`mir_inst_constants_mut` /
+`mir_terminator_constants_mut` 覆盖操作数 `MirOperand::Constant` 与字段名/tag/宿主方法名/trap
+消息等内嵌常量下标，收集与改写必须共用同一组 helper）。新增 MIR 指令/操作数
 位置要同步 `mir_inst_uses`/`mir_inst_operands_mut` 等 helper。
 
 异常处理（`try/catch/finally`）仍暂缓；若将来引入，handler 入口复用「清空 reg_set + 从栈槽
@@ -269,14 +275,20 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   `gc_safepoint()`：`Jump`/`BrIf` 后、`Ret` 前、分配指令 `set_value` 后、`Call*`/native/回调/
   续体结果入根后、`Await` 边界、1024 步 `guard_check_slow`；`gc_stress` 用 const 泛型保留每指令慢路径。
   若 `Heap::collect` 开始时发现任一存活槽位被 `RefCell::borrow_mut` 占用（宿主持有可变借用），
-  立即放弃本次回收并保持 `gc_pending`（不设 Marked），借用释放后的下一个安全点重试；
+  立即放弃本次回收并保持 `gc_pending`，借用释放后的下一个安全点重试；
   `Gc::try_borrow_live` 使用 `try_borrow`，借用冲突时返回 `None` 而不是 panic。
+- **标记 epoch 与 panic guard**：标记阶段**不修改 `SlotState`**，而是写入独立的
+  `Slot::mark_epoch` 并与每轮递增的 `Heap::mark_epoch` 比较（回绕到 0 时先清零所有槽位标记）；
+  因此 `Trace` 实现中途 panic 不会留下永久 `Marked` 槽位。`Heap::collect` 用
+  `catch_unwind` 包裹标记/清除，panic 时清空 worklist、保持 `gc_pending`、按槽位实际存活数
+  重算 `bytes_allocated`/`live_objects` 后 `resume_unwind`；下一安全点以新 epoch 重试。
+  清除阶段写槽位用 `try_borrow`/`try_borrow_mut`，不因借用冲突 panic。
 - **句柄与槽位的内存模型（Stacked Borrows / Miri）**：
   - `Gc` 的高 16 位 generation 标记/去标记用 `ptr.addr()` + `ptr.map_addr(...)` 完成，
     保留指针 provenance；**禁止** `ptr as usize` 再 `as *mut Slot` 往返（Miri 会把句柄当
     wildcard 指针，报 “no exposed tags have suitable permission”）。
   - `Slot` 的可变状态全部由 `Cell`/`RefCell` 提供；分配/复用与 GC 清除只通过共享 `&Slot` 写字段
-    （`Slot::reuse`、`**slot.cell.borrow_mut() = obj`、`chunk.slots.iter()`）。**不得**对
+    （`Slot::reuse`、`try_borrow_mut() = Some/None`、`chunk.slots.iter()`）。**不得**对
     `slots` / `slots[idx]` 取 `&mut`（`iter_mut`、`slots[idx] = Slot::new(...)` 等唯一借用会让
     已发出的 `Gc` 句柄在 Stacked Borrows 下失效，存活对象也会被 Miri 判 UB）。
   - `Heap.chunks` 是 `Vec<Box<Chunk>>` 而非 `Vec<Chunk>`：Chunk 自身必须地址稳定；`Vec<Chunk>`

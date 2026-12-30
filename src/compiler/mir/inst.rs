@@ -1067,3 +1067,40 @@ pub fn mir_terminator_operands_mut<F: FnMut(&mut MirOperand)>(term: &mut MirTerm
         MirTerminator::Halt | MirTerminator::Trap { .. } | MirTerminator::Unreachable => {}
     }
 }
+
+/// 对指令引用的所有常量池下标调用 `f`：覆盖操作数中的 `MirOperand::Constant`，
+/// 以及字段名 / 枚举 tag / 宿主方法名 / trap 消息等内嵌常量下标。供常量池压缩等
+/// 模块级 pass 收集与改写引用（保证收集与改写覆盖同一组位置）。
+pub fn mir_inst_constants_mut<F: FnMut(&mut MirConstantId)>(inst: &mut MirInst, mut f: F) {
+    mir_inst_operands_mut(inst, |operand| {
+        if let MirOperand::Constant(id) = operand {
+            f(id);
+        }
+    });
+    match &mut inst.kind {
+        MirInstKind::LoadConst { constant, .. } => f(constant),
+        MirInstKind::PropertyGet { property, .. } => f(property),
+        MirInstKind::PropertySet { property, .. } => f(property),
+        MirInstKind::MakeEnum { tag, .. } => f(tag),
+        MirInstKind::CallMethod {
+            target: MirMethodTarget::Host(constant),
+            ..
+        } => f(constant),
+        _ => {}
+    }
+}
+
+/// 终结符引用的常量池下标（操作数 + `Trap` 消息）。
+pub fn mir_terminator_constants_mut<F: FnMut(&mut MirConstantId)>(
+    term: &mut MirTerminator,
+    mut f: F,
+) {
+    mir_terminator_operands_mut(term, |operand| {
+        if let MirOperand::Constant(id) = operand {
+            f(id);
+        }
+    });
+    if let MirTerminator::Trap { message } = term {
+        f(message);
+    }
+}
