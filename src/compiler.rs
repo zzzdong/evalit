@@ -23,7 +23,6 @@ use crate::Environment;
 use crate::bytecode::Module;
 use crate::compiler::ast::syntax::Span;
 use crate::compiler::mir::builder::MirBuilder;
-use crate::compiler::mir::ids::MirFunctionId;
 use crate::compiler::mir::module::{MirFunction, MirModule};
 use crate::compiler::symbol::SymbolTable;
 use parser::ParseError;
@@ -301,22 +300,6 @@ impl Compiler {
 
         mir::ssa::convert_module_to_ssa(&mut module)
             .map_err(|e| ErrorKind::Verify(format!("MIR SSA: {e}")))?;
-
-        let symbols: Vec<(MirFunctionId, String)> = module
-            .functions
-            .iter()
-            .filter_map(|f| {
-                let name = if f.id == MirFunctionId::new(0) {
-                    "main".to_string()
-                } else {
-                    f.name.clone()?
-                };
-                Some((f.id, name))
-            })
-            .collect();
-        for (id, name) in symbols {
-            module.function_symbols.insert(id, name);
-        }
 
         mir::verify_mir(&module).map_err(|e| ErrorKind::Verify(format!("MIR verify: {e}")))?;
         mir::optimize_mir(&mut module)
