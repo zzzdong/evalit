@@ -59,7 +59,8 @@ jobs:
     - name: Tokio worker stack budget
       run: cargo test --test system stack_usage
 
-  # MSRV = Rust 1.88（edition 2024 + let-chains，见 Cargo.toml `rust-version`）。
+  # 实际最低工具链为 Rust 1.88（edition 2024 + let-chains）；Cargo.toml 不固定 rust-version，
+  # 本作业当前用 stable 工具链验证 build / lib / smoke。
   msrv:
     runs-on: ubuntu-latest
 
