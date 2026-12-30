@@ -112,6 +112,7 @@ impl Value {
         match self {
             Value::Object(gc) => match &*gc.borrow() {
                 Object::Array(arr) => Some(arr.iter().cloned().collect()),
+                Object::Tuple(tuple) => Some(tuple.elements().to_vec()),
                 _ => None,
             },
             _ => None,

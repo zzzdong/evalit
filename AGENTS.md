@@ -462,6 +462,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
   owned 数据与延迟值（`insert_host` / `insert_host_object` / `insert_serde`）都在 VM 首次
   执行前由 `VM::ensure_prepared` 物化。
 - **跨 VM 边界的返回值**：`Value` / `Gc` 只在 VM 内部有效。安全入口
+  `Value`/`OwnedValue` 的 `Tuple` 在宿主边界按序列处理（`as_array`、迭代、serde 序列化/
+  反序列化、JSON 导出都视为数组）。`Script` 的线程/执行边界：`Send` 不含 `Sync`，
+  `run*` 消费 `self`，重复执行需先 `clone()`。
   （`Interpreter::eval`、`Script::run_blocking`/`run`）在 VM 销毁前把结果快照成
   `OwnedValue`（深拷贝、无 `Gc`）；需要 Rust 类型时用 `run_blocking_as::<T>` /
   `run_blocking_serde::<T>` 在 VM 存活期间完成转换。低层 `VM::run` / `VM::call_value`

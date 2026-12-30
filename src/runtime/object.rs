@@ -937,6 +937,7 @@ impl Object {
     pub fn make_iterator(&self) -> Result<Enumerator, RuntimeError> {
         match self {
             Object::Array(arr) => Ok(Enumerator::from_values(arr.iter().cloned().collect())),
+            Object::Tuple(tuple) => Ok(Enumerator::from_values(tuple.elements().to_vec())),
             Object::String(s) => Ok(Enumerator::from_values(
                 s.as_str().chars().map(Value::Char).collect(),
             )),

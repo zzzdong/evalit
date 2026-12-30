@@ -216,3 +216,28 @@ fn compiled_module_can_be_run_with_owned_environment_twice() {
     assert_eq!(first, Some(OwnedValue::Int(9)));
     assert_eq!(second, Some(OwnedValue::Int(9)));
 }
+
+/// Tuple 在迭代、序列化、JSON 与宿主读回边界上按序列语义一致处理。
+#[test]
+fn tuple_is_consistent_across_host_boundaries() {
+    let tuple = OwnedValue::Tuple(vec![OwnedValue::Int(1), OwnedValue::Int(2)]);
+    let env = Environment::new().with_variable("t", tuple.clone());
+    let sum = Interpreter::eval("let s = 0; for x in t { s += x; } return s + len(t);", env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(sum, 5i64);
+
+    let env = Environment::new().with_variable("t", tuple.clone());
+    let values = Script::compile("return t;", env)
+        .expect("compile")
+        .run_blocking_as::<Vec<i64>>()
+        .expect("run")
+        .expect("value");
+    assert_eq!(values, vec![1, 2]);
+
+    let env = Environment::new().with_variable("t", tuple);
+    let json = Interpreter::eval("return json_stringify(t);", env)
+        .expect("run")
+        .expect("value");
+    assert_eq!(json, OwnedValue::from("[1,2]"));
+}

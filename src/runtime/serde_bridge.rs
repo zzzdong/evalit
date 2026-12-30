@@ -673,6 +673,7 @@ fn fields_of(obj: &Object) -> Result<Vec<(String, Value)>, RuntimeError> {
 fn items_of(obj: &Object) -> Result<Vec<Value>, RuntimeError> {
     match obj {
         Object::Array(array) => Ok(array.iter().cloned().collect()),
+        Object::Tuple(tuple) => Ok(tuple.elements().to_vec()),
         other => Err(RuntimeError::internal(format!(
             "a {} object cannot be deserialized as a sequence",
             other.type_name()
@@ -704,7 +705,9 @@ impl<'de, 'v> Deserializer<'de> for ValueDeserializer<'v> {
             Value::Object(gc) => {
                 let obj = gc.borrow();
                 match &*obj {
-                    Object::Array(_) => visitor.visit_seq(SeqValues::new(items_of(&obj)?)),
+                    Object::Array(_) | Object::Tuple(_) => {
+                        visitor.visit_seq(SeqValues::new(items_of(&obj)?))
+                    }
                     Object::String(s) => visitor.visit_str(s.as_str()),
                     Object::Map(_) | Object::Table(_) | Object::Ordinary(_) | Object::Struct(_) => {
                         visitor.visit_map(MapValues::new(fields_of(&obj)?))
@@ -1083,6 +1086,13 @@ impl Serialize for Value {
                     Object::Array(arr) => {
                         let mut seq = serializer.serialize_seq(Some(arr.len()))?;
                         for item in arr.iter() {
+                            seq.serialize_element(item)?;
+                        }
+                        seq.end()
+                    }
+                    Object::Tuple(tuple) => {
+                        let mut seq = serializer.serialize_seq(Some(tuple.len()))?;
+                        for item in tuple.elements() {
                             seq.serialize_element(item)?;
                         }
                         seq.end()

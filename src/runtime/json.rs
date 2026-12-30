@@ -132,6 +132,13 @@ fn to_json_inner(
                     }
                     Ok(serde_json::Value::Array(items))
                 }
+                Object::Tuple(tuple) => {
+                    let mut items = Vec::with_capacity(tuple.len());
+                    for item in tuple.elements() {
+                        items.push(to_json_inner(item, visited, depth + 1)?);
+                    }
+                    Ok(serde_json::Value::Array(items))
+                }
                 Object::Map(map) => {
                     let mut fields = serde_json::Map::new();
                     for (key, item) in map.entries() {
