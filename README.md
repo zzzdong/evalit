@@ -80,6 +80,8 @@ JSON 对象解析为脚本对象（字段用点号访问），数组解析为脚
 
 # syntax
 
+完整语法与语义参考见 [docs/LANGUAGE.md](docs/LANGUAGE.md)；架构契约见 [AGENTS.md](AGENTS.md)。
+
 ## primitive type
 
 ### null
