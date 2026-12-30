@@ -249,19 +249,18 @@ impl Trace for NativeFunctionObject {
 #[macro_export]
 macro_rules! register_native {
     ($name:ident, $call:expr, $len:expr) => {{
-        static SPEC: $crate::runtime::vm::native::NativeSpec =
-            $crate::runtime::vm::native::NativeSpec::function(stringify!($name), $call, $len);
+        static SPEC: $crate::NativeSpec =
+            $crate::NativeSpec::function(stringify!($name), $call, $len);
         &SPEC
     }};
     ($name:ident, $call:expr, $construct:expr, $len:expr) => {{
-        static SPEC: $crate::runtime::vm::native::NativeSpec =
-            $crate::runtime::vm::native::NativeSpec::new(
-                stringify!($name),
-                $call,
-                $construct,
-                $len,
-                stringify!($name),
-            );
+        static SPEC: $crate::NativeSpec = $crate::NativeSpec::new(
+            stringify!($name),
+            $call,
+            $construct,
+            $len,
+            stringify!($name),
+        );
         &SPEC
     }};
 }

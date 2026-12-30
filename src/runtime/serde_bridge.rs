@@ -110,13 +110,6 @@ pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, RuntimeError>
     T::deserialize(ValueDeserializer { value })
 }
 
-pub use crate::runtime::json::json_to_value;
-
-/// 脚本值 → `serde_json::Value`（JSON 边界专用，或直接返回给宿主）。
-pub fn value_to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
-    super::json::to_json(value)
-}
-
 // ---------------------------------------------------------------------------
 // Rust → Value：直接 Serializer
 // ---------------------------------------------------------------------------
@@ -175,18 +168,15 @@ impl<'a> Serializer for ValueSerializer<'a> {
     }
 
     fn serialize_u64(self, v: u64) -> Result<Value, RuntimeError> {
-        match i64::try_from(v) {
-            Ok(i) => Ok(Value::Int(i)),
-            // 与 JSON 边界一致：i64 放不下时退化为 f64。
-            Err(_) => Ok(Value::Float(v as f64)),
-        }
+        i64::try_from(v)
+            .map(Value::Int)
+            .map_err(|_| RuntimeError::internal(format!("u64 value {v} does not fit in i64")))
     }
 
     fn serialize_u128(self, v: u128) -> Result<Value, RuntimeError> {
-        match i64::try_from(v) {
-            Ok(i) => Ok(Value::Int(i)),
-            Err(_) => Ok(Value::Float(v as f64)),
-        }
+        i64::try_from(v)
+            .map(Value::Int)
+            .map_err(|_| RuntimeError::internal(format!("u128 value {v} does not fit in i64")))
     }
 
     fn serialize_f32(self, v: f32) -> Result<Value, RuntimeError> {

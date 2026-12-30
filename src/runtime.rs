@@ -18,14 +18,17 @@ pub use awaitable::{AsyncHostCallable, AsyncHostFunction, HostAwaitable, HostCon
 pub use convert::{FromValue, ToValue};
 pub use environment::{EnvVariable, Environment};
 pub use host::HostObject;
+pub use json::{json_to_value, value_to_json};
 pub use object::{Callable, Enumerator, Null, Object, Range};
 pub use owned::OwnedValue;
 #[cfg(feature = "serde")]
-pub use serde_bridge::{from_value, json_to_value, to_value, value_to_json};
+pub use serde_bridge::{from_value, to_value};
 pub use value::Value;
 pub use vm::VM;
 pub use vm::gc;
-pub use vm::native::NativeFunctionObject;
+pub use vm::gc::Gc;
+pub use vm::native::{NativeCall, NativeFunctionObject, NativeSpec};
+pub use vm::root::Root;
 pub use vm::{GcStats, Limits};
 
 /// 运行时调用栈的一帧（最内层在前）。

@@ -26,15 +26,37 @@ pub(crate) fn stringify(value: &Value) -> Result<String, RuntimeError> {
 }
 
 /// `serde_json::Value` → 脚本值（数组 / 对象在 VM 堆上分配）。
+///
+/// 与 `value_to_json` 对称，递归深度上限 `MAX_JSON_DEPTH`；超限返回 `RangeError`，
+/// 防止宿主传入超深 JSON 树打爆栈。
 pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, RuntimeError> {
+    json_to_value_at(json, vm, 0)
+}
+
+fn json_to_value_at(
+    json: &serde_json::Value,
+    vm: &mut VM,
+    depth: usize,
+) -> Result<Value, RuntimeError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RuntimeError::RangeError(format!(
+            "JSON nesting depth exceeds {MAX_JSON_DEPTH}"
+        )));
+    }
     match json {
         serde_json::Value::Null => Ok(Value::Null),
         serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(Value::Int(i))
-            } else if let Some(u) = n.as_u64().and_then(|u| i64::try_from(u).ok()) {
-                Ok(Value::Int(u))
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    Ok(Value::Int(i))
+                } else {
+                    Err(RuntimeError::internal(format!(
+                        "JSON integer {u} does not fit in i64"
+                    )))
+                }
             } else if let Some(f) = n.as_f64() {
                 Ok(Value::Float(f))
             } else {
@@ -45,14 +67,14 @@ pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, Run
         serde_json::Value::Array(items) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(json_to_value(item, vm)?);
+                values.push(json_to_value_at(item, vm, depth + 1)?);
             }
             Ok(vm.new_array(values))
         }
         serde_json::Value::Object(fields) => {
             let mut entries = BTreeMap::new();
             for (key, item) in fields {
-                entries.insert(key.clone(), json_to_value(item, vm)?);
+                entries.insert(key.clone(), json_to_value_at(item, vm, depth + 1)?);
             }
             Ok(vm.new_object(entries))
         }
@@ -63,6 +85,11 @@ pub fn json_to_value(json: &serde_json::Value, vm: &mut VM) -> Result<Value, Run
 ///
 /// 与 `serde_bridge` 的 `Serialize` 实现保持同样的对象白名单：数组、map、
 /// table、普通对象、struct、字符串包装；函数 / awaitable 等无法映射到 JSON。
+pub fn value_to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
+    to_json(value)
+}
+
+/// 脚本值 → `serde_json::Value`（内部别名）。
 pub(crate) fn to_json(value: &Value) -> Result<serde_json::Value, RuntimeError> {
     to_json_inner(value, &mut BTreeSet::new(), 0)
 }

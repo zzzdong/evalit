@@ -81,9 +81,10 @@ pub use script::Script;
 pub use session::Session;
 
 pub use runtime::{
-    Environment, GcStats, HostAwaitable, HostContext, Limits, NativeFunctionObject, Null, Object,
-    OwnedValue, Resolver, RuntimeError, RuntimeFrame, RuntimeTrace, VM, Value,
+    Callable, EnvVariable, Environment, Gc, GcStats, HostAwaitable, HostContext, Limits,
+    NativeCall, NativeFunctionObject, NativeSpec, Null, Object, OwnedValue, Resolver, Root,
+    RuntimeError, RuntimeFrame, RuntimeTrace, VM, Value, json_to_value, value_to_json,
 };
 pub use runtime::{FromValue, HostObject, ToValue};
 #[cfg(feature = "serde")]
-pub use runtime::{from_value, json_to_value, to_value, value_to_json};
+pub use runtime::{from_value, to_value};

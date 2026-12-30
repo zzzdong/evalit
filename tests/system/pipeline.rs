@@ -11,6 +11,29 @@ use evalit::{
 
 use crate::support::run_module;
 
+/// JSON 边界 API 不依赖 `serde` feature，且超深 JSON 树返回 RangeError。
+#[test]
+fn json_conversion_is_feature_independent_and_depth_limited() {
+    let env = Environment::new();
+    let module = compile("return 1;", &env).unwrap();
+    let mut vm = VM::new(module, env);
+
+    let shallow = serde_json::json!({"a": [1, 2]});
+    let value = evalit::json_to_value(&shallow, &mut vm).expect("shallow json");
+    let back = evalit::value_to_json(&value).expect("back to json");
+    assert_eq!(back, shallow);
+
+    let mut deep = serde_json::Value::from(0);
+    for _ in 0..130 {
+        deep = serde_json::Value::Array(vec![deep]);
+    }
+    let err = evalit::json_to_value(&deep, &mut vm).expect_err("overdeep json must fail");
+    assert!(
+        matches!(err.inner(), RuntimeError::RangeError(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
 fn run_vm(program: Arc<Module>, env: Environment) -> Result<OwnedValue, RuntimeError> {
     run_module(program, env)
 }

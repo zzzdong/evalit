@@ -3,7 +3,7 @@
 //! 关注「宿主 ↔ 脚本」边界上的数据往返，而不是语言特性本身。
 use std::sync::Arc;
 
-use evalit::{Environment, Module, OwnedValue, RuntimeError, VM, Value, compile};
+use evalit::{Environment, Interpreter, Module, OwnedValue, RuntimeError, VM, Value, compile};
 
 use crate::support::init_logger;
 
@@ -226,4 +226,33 @@ fn script_writes_environment_variable_from_closure() {
     let program = compile(script, &env).unwrap();
     let result = run_vm(program, env).unwrap();
     assert_eq!(result, 12i64);
+}
+
+fn native_add_call(
+    _vm: &mut VM,
+    _receiver: Value,
+    args: &[Value],
+    _module: &Module,
+) -> Result<Value, RuntimeError> {
+    if args.len() != 2 {
+        return Err(RuntimeError::invalid_argument_count(2, args.len()));
+    }
+    let lhs = args[0]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(0, &args[0]))?;
+    let rhs = args[1]
+        .as_int()
+        .ok_or_else(|| RuntimeError::invalid_argument::<i64>(1, &args[1]))?;
+    Ok(Value::Int(lhs + rhs))
+}
+
+/// `register_native!` 宏与 `NativeSpec` 必须能从下游 crate 通过公开路径使用。
+#[test]
+fn register_native_macro_is_usable_from_downstream() {
+    init_logger();
+    let mut env = Environment::new();
+    let spec = evalit::register_native!(native_add, native_add_call, 2);
+    env.define_builtin_function("native_add", spec);
+    let result = Interpreter::eval("return native_add(20, 22);", env).unwrap();
+    assert_eq!(result, Some(OwnedValue::Int(42)));
 }

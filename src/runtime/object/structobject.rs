@@ -218,8 +218,9 @@ impl StructObject {
     pub fn make_field(&mut self, name: String, value: Value) {
         if let StructFields::Map(fields) = &mut self.fields {
             fields.insert(name, value);
-        } else if let Err(err) = self.set_field(&name, value) {
-            debug_assert!(false, "make_field on closed struct failed: {err}");
+        } else {
+            // 封闭 struct 的字段集合固定，未知字段直接忽略而不是 debug panic。
+            let _ = self.set_field(&name, value);
         }
     }
 

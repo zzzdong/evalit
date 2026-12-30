@@ -274,6 +274,22 @@ fn script_run_serde_can_return_a_json_value() {
 }
 
 #[test]
+fn u64_overflow_is_reported_instead_of_degrading_to_f64() {
+    let mut vm = vm();
+    let err = to_value(&u64::MAX, &mut vm).expect_err("u64::MAX does not fit in i64");
+    assert!(
+        err.to_string().contains("does not fit in i64"),
+        "unexpected error: {err}"
+    );
+    let err = to_value(&(u128::from(u64::MAX) + 1), &mut vm)
+        .expect_err("u128 beyond i64 must be rejected");
+    assert!(
+        err.to_string().contains("does not fit in i64"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn from_value_rejects_cyclic_and_overdeep_values() {
     let module =
         evalit::compile("let a = []; a.push(a); return a;", &Environment::new()).expect("compiles");

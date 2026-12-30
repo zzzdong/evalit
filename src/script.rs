@@ -67,9 +67,12 @@
 //!
 //! # 线程安全
 //!
-//! `Script` 实现 `Send` + `Sync`，可安全地在线程间传递和共享。
-//! 编译产物 `Module` 是 `Arc` 包装，多个 `Script` 可以共享同一份
-//! 字节码，每次执行会复制一份 `Environment`，互不干扰。
+//! `Script` 实现 `Send`（**不**实现 `Sync`：`Environment` 可以持有 VM 内部
+//! `Value`/`Gc` 句柄，`Gc` 只在所属 VM/线程内可解引用），可在线程间移动。
+//! 执行入口 `run` / `run_blocking` 及 `run_*_as` / `run_*_serde` 都按值消费
+//! `self`；需要重复执行同一脚本时先 `clone()`（共享 `Arc<Module>` 字节码，
+//! 每次执行各自物化环境与 VM）；需要跨线程共享编译产物时用 `Arc<Module>` +
+//! `Script::from_module` 分别构造。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,7 +84,8 @@ use crate::{Error, OwnedValue};
 /// 一个已编译的脚本。
 ///
 /// 持有编译产物 `Arc<Module>` 与执行环境 `Environment`，可独立移动
-///（`Send` + `Sync`）。既能同步执行，也能异步执行。
+///（`Send`，不含 `Sync`）。既能同步执行，也能异步执行；`run*` 消费 `self`，
+/// 重复执行请先 `clone()`。
 #[derive(Debug, Clone)]
 pub struct Script {
     module: Arc<crate::bytecode::Module>,

@@ -341,7 +341,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 **原生函数**：`NativeFunctionObject` 分两种——`Builtin(&'static NativeSpec)`（内建，零名字
 分派）与 `Host { callable }`（宿主注册的闭包）。闭包带捕获状态，无法表示成
 `&'static NativeSpec`，因此宿主函数保留一条 trait 分派路径；`Callable`/`Function` 的
-`&mut self` 已改为 `&self`，以便用 `Rc` 共享。
+`&mut self` 已改为 `&self`，以便用 `Rc` 共享。`NativeSpec`/`NativeCall`/`EnvVariable`/
+`Gc`/`Callable`/`Root` 从 crate root 公开导出；`register_native!` 宏展开到
+`$crate::NativeSpec` 公开路径供下游 crate 使用。
 
 **MIR / 字节码验证器**：`mir::verify_mir` 在 MIR 层检查支配性、终结符使用、phi / 调用参数、
 函数 / 常量引用、Effects（含**下界**：分配必须 `may_gc`、调用必须 `may_throw+may_gc`、`Await`
@@ -470,7 +472,9 @@ VM 构造时还会建立 `env_slots` 环境槽位与 `function_cache`；`LoadEnv
 **脚本标准库**：`Environment::new()` 安装全局函数（数值 / 字符串 / 类型 / JSON 等）与内建
 方法（见 `src/runtime/vm/stdlib.rs` 与 `src/runtime/vm/builtin.rs`）。`json_parse(text)` /
 `json_stringify(value)` 无需任何 feature；JSON 对象解析为脚本对象（点号访问字段），数组
-解析为脚本数组。`serde_json` 是必需依赖。
+解析为脚本数组。`serde_json` 是必需依赖。宿主侧 `json_to_value`/`value_to_json` 同样
+无条件公开（不依赖 `serde` feature）；`json_to_value` 与 `value_to_json` 对称，超过 128 层
+返回 `RangeError`；`u64`/`u128` 超出 `i64` 的 serde 序列化返回明确错误，不再静默退化为 `f64`。
 
 ### 错误边界与未实现特性
 
