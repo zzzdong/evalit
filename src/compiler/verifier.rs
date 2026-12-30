@@ -856,7 +856,6 @@ fn write_operands(opcode: Opcode, operands: &[Operand; 3]) -> Vec<Operand> {
         | Opcode::RangeToInclusive
         | Opcode::MakeIter
         | Opcode::MakeArray
-        | Opcode::MakeMap
         | Opcode::MakeTable
         | Opcode::IndexGet
         | Opcode::MakeSlice

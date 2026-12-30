@@ -343,9 +343,6 @@ pub enum MirInstKind {
         array: MirOperand,
         value: MirOperand,
     },
-    /// dst = make_map（保留给语言/后端映射，当前 Table/Map 语法统一降为 MakeTable）
-    #[allow(dead_code)]
-    MakeMap { dst: MirValueId },
     /// dst = make_table
     MakeTable { dst: MirValueId },
     /// dst = object[range]
@@ -512,7 +509,6 @@ impl fmt::Display for MirInstKind {
             MirInstKind::ArrayPush { array, value } => {
                 write!(f, "array_push {array}, {value}")
             }
-            MirInstKind::MakeMap { dst } => write!(f, "{dst} = make_map"),
             MirInstKind::MakeTable { dst } => write!(f, "{dst} = make_table"),
             MirInstKind::MakeSlice { dst, object, range } => {
                 write!(f, "{dst} = make_slice {object}[{range}]")
@@ -694,7 +690,6 @@ pub fn mir_inst_defs(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::FieldGet { dst, .. }
         | MirInstKind::IndexGet { dst, .. }
         | MirInstKind::MakeArray { dst, .. }
-        | MirInstKind::MakeMap { dst, .. }
         | MirInstKind::MakeTable { dst, .. }
         | MirInstKind::MakeSlice { dst, .. }
         | MirInstKind::MakeStruct { dst, .. }
@@ -729,7 +724,6 @@ pub fn mir_inst_uses(inst: &MirInst) -> Vec<MirValueId> {
         | MirInstKind::LoadCapture { .. }
         | MirInstKind::LoadCurrentClosure { .. }
         | MirInstKind::MakeArray { .. }
-        | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
         | MirInstKind::MakeStruct { .. } => {}
         MirInstKind::StoreEnv { value, .. } => push_operand_use(&mut used, value),
@@ -914,7 +908,6 @@ pub fn mir_inst_defs_mut<F: FnMut(&mut MirValueId)>(inst: &mut MirInst, mut f: F
         | MirInstKind::FieldGet { dst, .. }
         | MirInstKind::IndexGet { dst, .. }
         | MirInstKind::MakeArray { dst, .. }
-        | MirInstKind::MakeMap { dst, .. }
         | MirInstKind::MakeTable { dst, .. }
         | MirInstKind::MakeSlice { dst, .. }
         | MirInstKind::MakeStruct { dst, .. }
@@ -951,7 +944,6 @@ pub fn mir_inst_operands_mut<F: FnMut(&mut MirOperand)>(inst: &mut MirInst, mut 
         | MirInstKind::LoadCapture { .. }
         | MirInstKind::LoadCurrentClosure { .. }
         | MirInstKind::MakeArray { .. }
-        | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
         | MirInstKind::MakeStruct { .. } => {}
         MirInstKind::StoreEnv { value, .. } => visit_operand(&mut f, value),

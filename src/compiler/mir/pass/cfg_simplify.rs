@@ -36,12 +36,7 @@ impl MirPass for CfgSimplify {
         "cfg_simplify"
     }
 
-    fn run_fn(
-        &mut self,
-        _func_index: usize,
-        func: &mut MirFunction,
-        constants: &mut Vec<MirConstant>,
-    ) -> PassResult {
+    fn run_fn(&mut self, func: &mut MirFunction, constants: &mut Vec<MirConstant>) -> PassResult {
         let mut changed = PassResult::Unchanged;
         let max_rounds = func.blocks.len() * 2 + 4;
         for _ in 0..max_rounds {
@@ -275,7 +270,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1, block2]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut constants.clone());
+        let result = simplify.run_fn(&mut func, &mut constants.clone());
 
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
@@ -312,7 +307,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1, block2]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut constants.clone());
+        let result = simplify.run_fn(&mut func, &mut constants.clone());
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
         assert_eq!(func.blocks[0].id, block(0));
@@ -332,7 +327,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
         assert_eq!(func.blocks[0].id, block(0));
@@ -369,7 +364,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1, block2, block3]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 3);
         for (index, b) in func.blocks.iter().enumerate() {
@@ -398,7 +393,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1, block2, block3]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 3);
         for (index, b) in func.blocks.iter().enumerate() {
@@ -424,7 +419,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
         assert_eq!(func.blocks[0].id, block(0));
@@ -449,7 +444,7 @@ mod tests {
 
         let mut func = make_function_with_blocks(vec![block0, block1, block2]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(!result.changed());
     }
 
@@ -467,7 +462,7 @@ mod tests {
         let mut func = make_function_with_blocks(vec![block0, block1]);
         func.entry = block(0);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
         assert_eq!(func.blocks[0].id, block(0));
@@ -488,7 +483,7 @@ mod tests {
         );
         let mut func = make_function_with_blocks(vec![block0, block1]);
         let mut simplify = CfgSimplify::new();
-        let result = simplify.run_fn(0, &mut func, &mut vec![]);
+        let result = simplify.run_fn(&mut func, &mut vec![]);
         assert!(result.changed());
         assert_eq!(func.blocks.len(), 1);
         assert!(func.blocks.iter().all(|b| b.id.as_usize() != 1));

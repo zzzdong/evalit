@@ -70,12 +70,7 @@ impl MirPass for CopyProp {
         "copy_prop"
     }
 
-    fn run_fn(
-        &mut self,
-        _func_index: usize,
-        func: &mut MirFunction,
-        _constants: &mut Vec<MirConstant>,
-    ) -> PassResult {
+    fn run_fn(&mut self, func: &mut MirFunction, _constants: &mut Vec<MirConstant>) -> PassResult {
         let mut non_copyable: BTreeSet<MirValueId> = func.params.iter().copied().collect();
         for block in &func.blocks {
             non_copyable.extend(block.params.iter().copied());
@@ -235,7 +230,7 @@ mod tests {
 
         let mut pass = CopyProp::new();
         assert!(
-            pass.run_fn(0, &mut module.functions[0], &mut module.constants)
+            pass.run_fn(&mut module.functions[0], &mut module.constants)
                 .changed()
         );
         let insts = &module.functions[0].blocks[0].insts;
@@ -275,7 +270,7 @@ mod tests {
 
         let mut pass = CopyProp::new();
         assert!(
-            pass.run_fn(0, &mut module.functions[0], &mut module.constants)
+            pass.run_fn(&mut module.functions[0], &mut module.constants)
                 .changed()
         );
         let insts = &module.functions[0].blocks[0].insts;
@@ -317,7 +312,7 @@ mod tests {
 
         let mut pass = CopyProp::new();
         assert!(
-            pass.run_fn(0, &mut module.functions[0], &mut module.constants)
+            pass.run_fn(&mut module.functions[0], &mut module.constants)
                 .changed()
         );
         assert_eq!(module.functions[0].blocks[0].insts.len(), 1);
@@ -365,7 +360,7 @@ mod tests {
 
         let mut pass = CopyProp::new();
         assert!(
-            pass.run_fn(0, &mut module.functions[0], &mut module.constants)
+            pass.run_fn(&mut module.functions[0], &mut module.constants)
                 .changed()
         );
         let blocks = &module.functions[0].blocks;
@@ -399,7 +394,7 @@ mod tests {
         let mut pass = CopyProp::new();
         assert!(
             !pass
-                .run_fn(0, &mut module.functions[0], &mut module.constants)
+                .run_fn(&mut module.functions[0], &mut module.constants)
                 .changed()
         );
         assert_eq!(module.functions[0].blocks[0].insts.len(), 2);

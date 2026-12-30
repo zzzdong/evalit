@@ -750,7 +750,6 @@ fn required_effects(kind: &MirInstKind) -> crate::compiler::mir::inst::Effects {
         MirInstKind::StoreEnv { .. } => Effects::SIDE_EFFECT,
         MirInstKind::MakeClosure { .. }
         | MirInstKind::MakeArray { .. }
-        | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. }
         | MirInstKind::MakeStruct { .. }
         | MirInstKind::MakeEnum { .. } => Effects::GC,
@@ -1079,7 +1078,6 @@ fn check_inst_refs(
     match &inst.kind {
         MirInstKind::LoadArg { .. }
         | MirInstKind::MakeArray { .. }
-        | MirInstKind::MakeMap { .. }
         | MirInstKind::MakeTable { .. } => {}
         MirInstKind::LoadConst { constant, .. } => {
             check_constant_in_range(module, function_id, block, *constant)?;

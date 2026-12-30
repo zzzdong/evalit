@@ -156,14 +156,18 @@ impl<T: ?Sized> Gc<T> {
 impl Gc<Object> {
     /// 借用内部值（不可变）。
     pub fn borrow(&self) -> std::cell::Ref<'_, Object> {
-        let borrowed: std::cell::Ref<'_, Box<Object>> = self.slot().cell.borrow();
-        std::cell::Ref::map(borrowed, |boxed| boxed.as_ref())
+        let borrowed: std::cell::Ref<'_, Option<Box<Object>>> = self.slot().cell.borrow();
+        std::cell::Ref::map(borrowed, |boxed| {
+            boxed.as_deref().expect("live slot has object")
+        })
     }
 
     /// 借用内部值（可变）。
     pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Object> {
-        let borrowed: std::cell::RefMut<'_, Box<Object>> = self.slot().cell.borrow_mut();
-        std::cell::RefMut::map(borrowed, |boxed| boxed.as_mut())
+        let borrowed: std::cell::RefMut<'_, Option<Box<Object>>> = self.slot().cell.borrow_mut();
+        std::cell::RefMut::map(borrowed, |boxed| {
+            boxed.as_deref_mut().expect("live slot has object")
+        })
     }
 
     /// 仅在对象仍存活时借用；用于内存计费等只读遍历（不 panic）。
@@ -173,7 +177,12 @@ impl Gc<Object> {
             return None;
         }
         let borrowed = slot.cell.try_borrow().ok()?;
-        Some(std::cell::Ref::map(borrowed, |boxed| boxed.as_ref()))
+        if borrowed.is_none() {
+            return None;
+        }
+        Some(std::cell::Ref::map(borrowed, |boxed| {
+            boxed.as_deref().expect("live slot has object")
+        }))
     }
 }
 
@@ -190,7 +199,8 @@ enum SlotState {
 pub(crate) struct Slot {
     state: Cell<SlotState>,
     generation: Cell<u16>,
-    cell: RefCell<Box<Object>>,
+    /// 只有存活槽位持有对象；`None` 避免每个新 chunk 预分配 4096 个占位对象。
+    cell: RefCell<Option<Box<Object>>>,
 }
 
 /// 每个存活对象占用一个 `Slot`；内存计费把它计入对象自身成本。
@@ -208,7 +218,7 @@ impl Slot {
     fn reuse(&self, obj: Object, generation: u16) {
         self.state.set(SlotState::Live);
         self.generation.set(generation);
-        **self.cell.borrow_mut() = obj;
+        *self.cell.borrow_mut() = Some(Box::new(obj));
     }
 
     fn is_live(&self) -> bool {
@@ -228,12 +238,12 @@ struct Chunk {
 impl Chunk {
     fn new() -> Self {
         let mut slots: Vec<Slot> = Vec::with_capacity(CHUNK_CAPACITY);
-        // 占位槽位初始为 Free、generation 0；首次分配由 `Slot::reuse` 递增到 1。
+        // 空槽位不预分配对象（惰性）——新 chunk 只初始化 4096 个空 RefCell。
         for _ in 0..CHUNK_CAPACITY {
             slots.push(Slot {
                 state: Cell::new(SlotState::Free),
                 generation: Cell::new(0),
-                cell: RefCell::new(Box::new(Object::Ordinary(Default::default()))),
+                cell: RefCell::new(None),
             });
         }
         let slots = slots.into_boxed_slice().try_into().unwrap();
@@ -418,7 +428,9 @@ impl Heap {
                 slot.state.set(SlotState::Marked);
                 // 此处只借用当前对象的 cell；子引用只会被推入 worklist，
                 // 不会在这里借它们的 cell，因此不存在嵌套借用冲突。
-                slot.cell.borrow().trace(&mut self.worklist);
+                if let Some(object) = slot.cell.borrow().as_deref() {
+                    object.trace(&mut self.worklist);
+                }
             }
         }
 
@@ -437,7 +449,7 @@ impl Heap {
                         // 未被标记：释放
                         slot.state.set(SlotState::Free);
                         slot.generation.set(slot.generation.get().wrapping_add(1));
-                        **slot.cell.borrow_mut() = Object::Ordinary(Default::default());
+                        *slot.cell.borrow_mut() = None;
                         chunk.free_list.push(idx);
                         chunk.allocated -= 1;
                     }
@@ -550,7 +562,10 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.try_slot() {
-            Some(slot) => write!(f, "Gc({:?})", slot.cell.borrow()),
+            Some(slot) => match slot.cell.borrow().as_deref() {
+                Some(object) => write!(f, "Gc({object:?})"),
+                None => write!(f, "Gc(<freed>)"),
+            },
             None => write!(f, "Gc(<freed>)"),
         }
     }

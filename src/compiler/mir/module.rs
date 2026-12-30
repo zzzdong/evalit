@@ -1,10 +1,10 @@
-//! MIR 的模块级数据结构：MirModule、MirFunction、MirBlock、MirConstant、MirType 等。
+//! MIR 的模块级数据结构：MirModule、MirFunction、MirBlock、MirConstant 等。
 //!
 //! MIR 不出现 bytecode::Opcode / Operand / Register / Rsp / Rbp 等后端概念；
 //! AST lowering 期间 `MirBuilder` 可临时用同一 `MirValueId` 表示可重复赋值的
 //! 变量，经 `mir::ssa` 版本化后即为最终 SSA 形式（函数参数、块参数、指令结果）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::bytecode::Constant;
@@ -17,8 +17,6 @@ use super::ids::{MirBlockId, MirConstantId, MirFunctionId, MirValueId};
 pub enum MirConstant {
     Null,
     Bool(bool),
-    #[allow(dead_code)]
-    Byte(u8),
     Int(i64),
     Float(u64),
     Char(char),
@@ -30,7 +28,6 @@ impl fmt::Display for MirConstant {
         match self {
             MirConstant::Null => write!(f, "null"),
             MirConstant::Bool(b) => write!(f, "{b}"),
-            MirConstant::Byte(b) => write!(f, "b{b}"),
             MirConstant::Int(i) => write!(f, "{i}"),
             MirConstant::Float(bits) => write!(f, "{}", f64::from_bits(*bits)),
             MirConstant::Char(c) => write!(f, "{c}"),
@@ -48,28 +45,6 @@ impl From<&Constant> for MirConstant {
     }
 }
 
-/// MIR 值的静态类型。v0 保守：只有明确可知的字面量给具体类型，
-/// 其余用 `Dynamic` / `Unknown`。
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MirType {
-    Unit,
-    Never,
-    Bool,
-    Int,
-    Float,
-    Char,
-    String,
-    Array,
-    Map,
-    Table,
-    Struct(String),
-    Enum(String),
-    Function,
-    Dynamic,
-    Unknown,
-}
-
 impl fmt::Display for MirSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "fn({})", self.param_count)?;
@@ -77,28 +52,6 @@ impl fmt::Display for MirSignature {
             write!(f, " {name}")?;
         }
         Ok(())
-    }
-}
-
-impl fmt::Display for MirType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MirType::Unit => write!(f, "()"),
-            MirType::Never => write!(f, "!"),
-            MirType::Bool => write!(f, "bool"),
-            MirType::Int => write!(f, "int"),
-            MirType::Float => write!(f, "float"),
-            MirType::Char => write!(f, "char"),
-            MirType::String => write!(f, "string"),
-            MirType::Array => write!(f, "array"),
-            MirType::Map => write!(f, "map"),
-            MirType::Table => write!(f, "table"),
-            MirType::Struct(name) => write!(f, "struct {name}"),
-            MirType::Enum(name) => write!(f, "enum {name}"),
-            MirType::Function => write!(f, "fn"),
-            MirType::Dynamic => write!(f, "dynamic"),
-            MirType::Unknown => write!(f, "?"),
-        }
     }
 }
 
@@ -169,8 +122,6 @@ pub struct MirModule {
     pub functions: Vec<MirFunction>,
     pub constants: Vec<MirConstant>,
     pub main: MirFunctionId,
-    /// 命名函数的稳定映射（便于错误信息与宿主按名调用）。
-    pub function_symbols: BTreeMap<MirFunctionId, String>,
     /// 本模块实际引用的环境变量名；`LoadEnv` 的 `slot` 即此表下标。
     /// 按 lowering 首次遇到的名字顺序分配，跨进程确定。
     pub env_names: Vec<String>,
@@ -187,7 +138,6 @@ impl MirModule {
             functions: Vec::new(),
             constants: Vec::new(),
             main: MirFunctionId::new(0),
-            function_symbols: BTreeMap::new(),
             env_names: Vec::new(),
             struct_layouts: Vec::new(),
             closure_functions: BTreeSet::new(),

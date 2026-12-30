@@ -376,8 +376,6 @@ pub enum Opcode {
     MakeArray,
     /// array_push dst, src
     ArrayPush,
-    /// make_map dst
-    MakeMap,
     /// make_table dst
     MakeTable,
     /// index_get dst, obj, idx
@@ -467,7 +465,6 @@ impl fmt::Display for Opcode {
             Opcode::IterNext => write!(f, "iter_next"),
             Opcode::MakeArray => write!(f, "make_array"),
             Opcode::ArrayPush => write!(f, "array_push"),
-            Opcode::MakeMap => write!(f, "make_map"),
             Opcode::MakeTable => write!(f, "make_table"),
             Opcode::IndexGet => write!(f, "index_get"),
             Opcode::IndexSet => write!(f, "index_set"),

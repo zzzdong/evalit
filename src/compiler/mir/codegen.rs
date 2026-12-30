@@ -52,7 +52,6 @@ fn mir_constant_to_primitive(constant: &MirConstant) -> Result<Primitive, String
     match constant {
         MirConstant::Null => Ok(Primitive::Null),
         MirConstant::Bool(b) => Ok(Primitive::Boolean(*b)),
-        MirConstant::Byte(b) => Ok(Primitive::Byte(*b)),
         MirConstant::Int(i) => Ok(Primitive::Integer(*i)),
         MirConstant::Float(bits) => Ok(Primitive::Float(f64::from_bits(*bits))),
         MirConstant::Char(c) => Ok(Primitive::Char(*c)),
@@ -560,10 +559,6 @@ impl MirCodegen {
                 let value_op = self.gen_operand(value, ctx)?;
                 self.codes
                     .push(Bytecode::double(Opcode::ArrayPush, array_op, value_op));
-            }
-            MirInstKind::MakeMap { dst } => {
-                let dst_op = self.gen_value_operand(*dst)?;
-                self.codes.push(Bytecode::single(Opcode::MakeMap, dst_op));
             }
             MirInstKind::MakeTable { dst } => {
                 let dst_op = self.gen_value_operand(*dst)?;

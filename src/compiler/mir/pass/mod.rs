@@ -44,12 +44,7 @@ pub trait MirPass {
     /// `func` 是当前函数的可变引用；`constants` 是模块常量池的可变引用，
     /// 供常量折叠等 pass 插入新常量。两者分别来自 `module` 的不同字段，
     /// 因此 PassManager 可通过字段级借用同时传入，避免借用冲突。
-    fn run_fn(
-        &mut self,
-        func_index: usize,
-        func: &mut MirFunction,
-        constants: &mut Vec<MirConstant>,
-    ) -> PassResult;
+    fn run_fn(&mut self, func: &mut MirFunction, constants: &mut Vec<MirConstant>) -> PassResult;
 
     /// 可选：在函数级 pass 全部完成后，对整个模块做一次性优化。
     fn run_module(&mut self, _module: &mut MirModule) -> PassResult {
@@ -110,7 +105,7 @@ impl PassManager {
             for i in 0..module.functions.len() {
                 let func = &mut module.functions[i];
                 let constants = &mut module.constants;
-                let result = pass.run_fn(i, func, constants);
+                let result = pass.run_fn(func, constants);
                 if result.changed() {
                     pass_changed = PassResult::Changed;
                 }

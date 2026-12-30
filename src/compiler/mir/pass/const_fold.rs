@@ -59,12 +59,7 @@ impl MirPass for ConstFold {
         "const_fold"
     }
 
-    fn run_fn(
-        &mut self,
-        _func_index: usize,
-        func: &mut MirFunction,
-        constants: &mut Vec<MirConstant>,
-    ) -> PassResult {
+    fn run_fn(&mut self, func: &mut MirFunction, constants: &mut Vec<MirConstant>) -> PassResult {
         let mut changed = PassResult::Unchanged;
 
         for block in func.blocks.iter_mut() {
@@ -226,7 +221,6 @@ fn fold_binary(op: MirBinaryOp, lhs: &MirConstant, rhs: &MirConstant) -> Option<
             (Null, Null) => Some(Bool(matches!(op, Equal))),
             (Bool(a), Bool(b)) => Some(Bool((a == b) == matches!(op, Equal))),
             (Int(a), Int(b)) => Some(Bool((a == b) == matches!(op, Equal))),
-            (Byte(a), Byte(b)) => Some(Bool((a == b) == matches!(op, Equal))),
             (Float(ab), Float(bb)) => {
                 let fa = f64::from_bits(*ab);
                 let fb = f64::from_bits(*bb);
@@ -429,7 +423,7 @@ mod tests {
         module.functions[0].blocks.push(block);
 
         let mut fold = ConstFold::new();
-        let result = fold.run_fn(0, &mut module.functions[0], &mut module.constants);
+        let result = fold.run_fn(&mut module.functions[0], &mut module.constants);
         assert!(result.changed());
 
         let inst = &module.functions[0].blocks[0].insts[2];

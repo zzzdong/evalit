@@ -1815,14 +1815,6 @@ impl VM {
                 }
             }
 
-            Opcode::MakeMap => {
-                let map = self
-                    .heap
-                    .alloc(Object::Map(super::object::MapObject::new()));
-                self.set_value(operands[0], Value::Object(map))?;
-                self.gc_safepoint();
-            }
-
             Opcode::MakeTable => {
                 let table = self
                     .heap

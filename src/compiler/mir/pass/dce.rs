@@ -34,12 +34,7 @@ impl MirPass for Dce {
         "dce"
     }
 
-    fn run_fn(
-        &mut self,
-        _func_index: usize,
-        func: &mut MirFunction,
-        _constants: &mut Vec<MirConstant>,
-    ) -> PassResult {
+    fn run_fn(&mut self, func: &mut MirFunction, _constants: &mut Vec<MirConstant>) -> PassResult {
         let mut changed = PassResult::Unchanged;
         // 有界固定点；每轮重新收集使用集合，避免删除链式无用定义遗漏。
         let max_rounds = func.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 1;
@@ -171,7 +166,7 @@ mod tests {
             .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
-        let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);
+        let result = dce.run_fn(&mut module.functions[0], &mut module.constants);
         assert!(result.changed());
         assert_eq!(module.functions[0].blocks[0].insts.len(), 2);
         match &module.functions[0].blocks[0].insts[0].kind {
@@ -199,7 +194,7 @@ mod tests {
             .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
-        let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);
+        let result = dce.run_fn(&mut module.functions[0], &mut module.constants);
         assert!(!result.changed());
         assert_eq!(module.functions[0].blocks[0].insts.len(), 1);
     }
@@ -227,7 +222,7 @@ mod tests {
             .push(make_function_with_blocks(vec![block]));
 
         let mut dce = Dce::new();
-        let result = dce.run_fn(0, &mut module.functions[0], &mut module.constants);
+        let result = dce.run_fn(&mut module.functions[0], &mut module.constants);
         assert!(!result.changed());
         assert_eq!(module.functions[0].blocks[0].insts.len(), 1);
     }
