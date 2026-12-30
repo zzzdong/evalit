@@ -128,9 +128,18 @@ return a * 10 + b;
 | H9 `pcall` 作为值/回调查无 stub | 已处理 | `502aebd` | `NativeSpec` 的 pcall 入口改调 `VM::pcall_host_sync`，覆盖 `pcall(pcall, f)`、`[...].map(pcall)`；脚本直接 pcall 仍走续体；新增回归测试 |
 | H10 GC 标记 panic 留下 `Marked` | 已处理 | `8186fd3` | `Heap::collect` 预检存活槽位 `RefCell` 可变借用，命中时保持 `gc_pending` 直接延后；`try_borrow_live` 改 `try_borrow`；新增借用中回收测试 |
 
-验证基线更新：上述提交后 `cargo test --all-targets` 共 587 条通过（lib 182 / smoke 38 /
-feature 155 / correctness 24（+2 ignored）/ regression 40 / performance 13 / system 135），
-`clippy -D warnings`、`fmt --check` 通过。
+验证基线更新：上述提交后 `cargo test --all-targets` 共 595 条通过（lib 183 / smoke 38 /
+feature 157 / correctness 24（+2 ignored）/ regression 40 / performance 13 / system 140），
+`clippy -D warnings`、`fmt --check` 通过；`cargo test --no-default-features --lib` 也通过。
+
+### 2.2 中优先级后续修复（本轮续做）
+
+| 提交 | 主题与内容 |
+|---|---|
+| `6a7c917` | 类型检查补口：数组/Map 字面量、切片边界、Any 被调者实参；算术收紧为同型数值 + `String + String`；重复函数/参数/for 绑定报错；块内嵌套 `fn` 明确拒绝；or-pattern 1024 候选预算；AST 深度 off-by-one 修正 |
+| `a843992` | MIR 操作数遍历统一（`visit_operand` 访问全部操作数，ssa 函数引用收集复用统一遍历）；删除重复 CFG 实现并修复 `cfg::compute_reachable/compute_dominators` 非稠密块 id 假设；MIR verifier 拒绝 function.params 与指令/块参数别名；ConstFold 只传播纯 Move；PassManager 每 pass 整模块验证一次；`invoke_script_sync` 预检栈空间；`with_limits` 全量替换 + reset 阈值 |
+| `3a437c0` | `json_to_value/value_to_json` 无条件公开并补 128 层深度检查；导出 `NativeSpec`/`NativeCall`/`EnvVariable`/`Gc`/`Callable`/`Root`，修正 `register_native!` 公开路径；serde `u64/u128` 与 JSON 超 `i64` 整数显式报错；`Script` 文档同步真实 `Send`/消费语义；`make_field` 去 debug panic |
+| `b0293fa` | `Tuple` 在 `Value::as_array`/迭代/serde 序列化与反序列化/JSON 导出统一按序列处理；异步宿主函数宏补齐 15 参，与同步 `Callable` 对齐 |
 
 ---
 
