@@ -1,0 +1,13 @@
+[book]
+title = "evalit"
+authors = ["zzzdong"]
+description = "可嵌入字节码脚本引擎文档"
+language = "zh-CN"
+src = "src"
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/zzzdong/evalit"
+edit-url-template = "https://github.com/zzzdong/evalit/edit/main/{path}"
+site-url = "/evalit/"

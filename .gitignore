@@ -25,3 +25,7 @@ target/
 artifact.jsonl
 baseline.jsonl
 current.jsonl
+
+# GitHub Pages / mdBook 生成产物
+book/src/generated/
+site/

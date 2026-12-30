@@ -40,7 +40,7 @@ pub(crate) struct Slot {
 **不变量 INV-1**：`Slot` 的所有可变字段都是 `Cell`/`RefCell`；状态、代次与对象的写入都只经过
 共享引用 `&Slot`，**整个 `Heap` 不持有 `&mut Slot`**（见 INV-6）。
 
-### 2.2 Gc<T> (Copy 句柄)
+### 2.2 `Gc<T>` (Copy 句柄)
 
 ```rust
 pub struct Gc<T> {
