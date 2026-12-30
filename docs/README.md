@@ -5,6 +5,7 @@
 | 文档 | 用途 | 何时读 |
 |---|---|---|
 | `AGENTS.md`（仓库根目录） | 命令、架构、不变量、仓库约定；**唯一总入口** | 接手项目 / 改代码前 |
+| `CHANGELOG.md`（仓库根目录） | 版本发布说明与已知边界 | 发版 / 升级依赖时 |
 | `TESTING.md` | 测试组件划分、各组件职责、运行方式、推荐工作顺序 | 改代码后决定跑哪些测试 |
 | `GC-DESIGN.md` | GC 数据结构、不变量、契约、Trace 协议、调试手段 | 改运行时 / 堆 / 根守卫 |
 | `ASYNC-DESIGN.md` | Async 现行契约：HostAwaitable / Resolver / `poll_run`（P0-B 已实施；P1-D/E 待办） | 评估 / 改造 async 时 |
