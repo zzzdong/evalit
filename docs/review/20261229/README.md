@@ -140,6 +140,10 @@ feature 157 / correctness 24（+2 ignored）/ regression 40 / performance 13 / s
 | `a843992` | MIR 操作数遍历统一（`visit_operand` 访问全部操作数，ssa 函数引用收集复用统一遍历）；删除重复 CFG 实现并修复 `cfg::compute_reachable/compute_dominators` 非稠密块 id 假设；MIR verifier 拒绝 function.params 与指令/块参数别名；ConstFold 只传播纯 Move；PassManager 每 pass 整模块验证一次；`invoke_script_sync` 预检栈空间；`with_limits` 全量替换 + reset 阈值 |
 | `3a437c0` | `json_to_value/value_to_json` 无条件公开并补 128 层深度检查；导出 `NativeSpec`/`NativeCall`/`EnvVariable`/`Gc`/`Callable`/`Root`，修正 `register_native!` 公开路径；serde `u64/u128` 与 JSON 超 `i64` 整数显式报错；`Script` 文档同步真实 `Send`/消费语义；`make_field` 去 debug panic |
 | `b0293fa` | `Tuple` 在 `Value::as_array`/迭代/serde 序列化与反序列化/JSON 导出统一按序列处理；异步宿主函数宏补齐 15 参，与同步 `Callable` 对齐 |
+| `7dc5025`、`4d6947c` | 删除死代码 `MirType`/`MirConstant::Byte`/`MakeMap`/`function_symbols`；`MirPass::run_fn` 移除未用 `func_index`；GC `Slot` 对象改 `RefCell<Option<Box<Object>>>` 惰性分配/释放 |
+| `54d24c3` | GC 独立 `mark_epoch` + `catch_unwind` panic guard（panic 时保持 `gc_pending`、清空 worklist、重算存活计数，槽位不落 `Marked`）；清除阶段改用 `try_borrow`/`try_borrow_mut`；新增 MIR `ConstCompact` 常量池压缩 pass（死常量与未引用字符串不再进入字节码池）；`Script` 全部 `run*` 改为 `&self` 并可重复执行（异步入口内部克隆返回 `Send + 'static` future） |
+
+验证基线更新（`54d24c3` 后）：`./tools/run-tests.sh lib,smoke,feature,system,correctness,regression,performance` 共 600 条通过（lib 187 / smoke 13 / feature 157 / system 141 / correctness 38 / regression 40 / performance 24 执行，另有 2 条 ignored），`docs/test-baseline.jsonl` 已刷新；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo test --no-default-features --lib` 均通过。
 
 ---
 
@@ -388,11 +392,16 @@ feature 157 / correctness 24（+2 ignored）/ regression 40 / performance 13 / s
 
 ### 阶段 A（P0：Soundness 与静默错误，建议立即排期）
 
-> 状态：A1–A6 对应的 H1–H10 已在 §2.1 的提交中完成，相关回归测试已落地。后续可在这些契约上继续
-> 深化设计（例如 `Root` 引入 lifetime/heap token、`StoreEnv` 的多 VM/宿主隔离语义、SSA 部分定义
-> 的 undef/Null 版本策略），但下一阶段可直接进入 B/C。
+> 状态：A1–A6 的实质修复已完成（`8186fd3`/`b980d84`/`28ace8b`/`fc8cc3d`/`cf612b8`/`bde09fa`/`502aebd`/`54d24c3`）：
+> A1 保留 Arc 守卫与跨线程 drop 契约（未引入 `Root<'vm>` lifetime）；A6 在 `54d24c3` 补上
+> 独立 mark epoch 与 `catch_unwind` panic guard（`invoke_script_sync` 栈预检 + 失败恢复已在
+> `a843992` 完成）；A5 的同名重载诊断由语义层重复函数名拒绝提供（`MirModule::declare_function`
+> 本身仍按同名同参去重）。后续可在这些契约上继续深化设计（例如 `Root` 引入 lifetime/heap token、
+> `StoreEnv` 的多 VM/宿主隔离语义、SSA 部分定义的 undef/Null 版本策略），但下一阶段可直接进入 B/C。
 
-1. **A1 收紧 `Root`/`Value`/`Gc` 生命周期边界**（H1、H4）
+1. **A1 收紧 `Root`/`Value`/`Gc` 生命周期边界**（H1、H4）——**部分完成**：已删除
+   `FromValue/ToValue for Value` 与 `Root::value()`，`eval` 返回 `OwnedValue`；保留无生命周期的
+   Arc 守卫（可跨线程 drop，仅保活不提供取值）。`Root<'vm>`/`RootToken` 属可选深化项。
    - 引入 `Root<'vm>`/`RootToken`、禁止跨线程读取；移除 `FromValue/ToValue for Value`，
      `eval` 返回 `OwnedValue`；更新文档、测试与 examples。
    - 验收：`cargo test --all-targets`（按新 API 修测试）；Miri `--lib` + `gc_roots`。
@@ -413,30 +422,34 @@ feature 157 / correctness 24（+2 ignored）/ regression 40 / performance 13 / s
 
 ### 阶段 B（P1：编译器前端与 MIR 清理）
 
-1. **B1 类型检查补口**（§4.1）：数组/Map/切片/call args/算术规则；与语言裁决同步更新
-   `README`/`AGENTS`/type_system 测试。注意这会拒绝一批以前漏检的程序（breaking）。
-2. **B2 声明与模式诊断**：重复函数/参数/for 绑定、嵌套函数策略、or-pattern 预算、AST 深度
-   off-by-one、统一 `Type` Display 与错误变体/span。
-3. **B3 SSA 部分定义与 MIR verifier 参数别名**（H7、§4.2）：前端明确诊断或生成确定版本；
-   管住 `function.params` 定义位置。
-4. **B4 去重 MIR 基础设施**：统一 operand 遍历/CFG 分析，删 `ssa` 手工 match 与
-   `cfg_simplify` 复制；修 `collect_function_operand_refs` 遗漏 `FieldGet/FieldSet`。
-5. **B5 pass 管线整理**：去掉 `_func_index`、减少每函数全模块 verify、固定点收敛处理、
-   ConstFold effects 过滤与常量池压缩。
-6. **B6 死代码清理**：`MirType`/`MakeMap`/`MirConstant::Byte`/未用 flags/`function_symbols`
-   或接入；parser/grammar/lowering 死分支删除；同步 golden 若字节码变化。
+1. **B1 类型检查补口**（§4.1）——**已完成**（`6a7c917`）：数组/Map/切片/call args/算术规则；
+   与语言裁决同步更新 `README`/`AGENTS`/type_system 测试。注意这会拒绝一批以前漏检的程序（breaking）。
+2. **B2 声明与模式诊断**——**部分完成**（`6a7c917`）：重复函数/参数/for 绑定、嵌套函数策略、
+   or-pattern 预算、AST 深度 off-by-one 已做；`Type` 错误文案仍用 `{:?}`，统一 Display 与
+   错误变体/span 未做。
+3. **B3 SSA 部分定义与 MIR verifier 参数别名**（H7、§4.2）——**已完成**（`bde09fa`、`a843992`）。
+4. **B4 去重 MIR 基础设施**——**已完成**（`a843992`）：统一 operand 遍历/CFG 分析，删 `ssa`
+   手工 match 与 `cfg_simplify` 复制；`mir_inst_constants_mut` 在 `54d24c3` 补齐常量引用遍历。
+5. **B5 pass 管线整理**——**已完成**：`func_index` 已删、每 pass 整模块 verify、ConstFold 只传播
+   纯 Move；`const_compact`（`54d24c3`）回收死常量并重编号（MIR 常量池压缩；字节码池在 codegen
+   按实际 String 常量构建）。固定点收敛已由 `run_to_fixed_point` 提供。
+6. **B6 死代码清理**——**部分完成**（`7dc5025`/`4d6947c`）：`MirType`/`MakeMap`/`MirConstant::Byte`/
+   `function_symbols` 已删；`uses_host`/`uses_environment_lookup` flags 仍只写不用，parser/grammar/
+   lowering 死分支（如 `lowering.rs` 的 `unimplemented!` 分支、未消费 grammar 规则）未清理。
 
 ### 阶段 C（P2：API 表面与性能）
 
-1. **C1 公共 API 整理**：导出/内部化 `NativeSpec`/`EnvVariable`/`Gc` 等；修
-   `register_native!` 路径；`Script` 真正共享执行或改文档/API；async 宿主 15 参；Tuple 统一；
-   `OwnedValue` 长度/空语义；`u64` 溢出策略。
-2. **C2 GC/栈扫描性能**：惰性槽对象、空闲 chunk 复用/截断、合并栈窗口扫描、复用
-   visited/worklist（配合 benchmark `vm_benchmark` 与 treap 不做劣化断言）。
-3. **C3 `pcall` 一等化**（H9）与剩余标准库边界（`to_precision`、`-0.0` 键、错误类别）；
-   清理 `global_object`/`Continuation::Pcall` 无用字段等。
-4. **C4 文档与基线**：刷新 `TODO.md`/`README`/`test-baseline.jsonl`；重构完成后更新
-   `docs/REVIEW` 历史归档说明。
+1. **C1 公共 API 整理**——**已完成**：导出/内部化、`register_native!` 路径（`3a437c0`）、
+   `Script` 真正共享执行 / `&self` 可重复执行（`54d24c3`）、async 宿主 15 参、Tuple 统一、
+   `OwnedValue` 长度/空语义、`u64` 溢出策略（`b0293fa`）。
+2. **C2 GC/栈扫描性能**——**部分完成**：惰性槽对象（`7dc5025`）已完成；空闲 chunk 复用/截断、
+   合并栈窗口扫描、复用 visited/worklist 仍未做（配合 benchmark `vm_benchmark` 与 treap 做
+   劣化断言）。
+3. **C3 `pcall` 一等化**（H9）与剩余标准库边界——**部分完成**：`pcall` 已完成（`502aebd`）；
+   `to_precision` 语义（当前为定点小数位格式化而非有效数字）、`-0.0` 键区分、错误类别统一、
+   `global_object`/`Continuation::Pcall` 无用字段清理仍未做。
+4. **C4 文档与基线**——**已完成**：`docs/test-baseline.jsonl`、`README` 通过率（600 条）、
+   `docs/TODO.md`、`docs/TESTING.md` 已刷新；`AGENTS.md` 已同步 GC/常量压缩/Script 契约。
 
 ---
 

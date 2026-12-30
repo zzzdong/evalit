@@ -25,6 +25,7 @@
 | Miri/Stacked Borrows GC 修复 | 2026-12-22 | `Gc` 指针标记改用 `addr()`/`map_addr` 保留 provenance；槽位分配/GC 只经共享 `&Slot` + `Cell`/`RefCell`；`Heap.chunks` 改为 `Vec<Box<Chunk>>` 固定槽位地址；新增多 chunk 回归；本地 Miri 全 lib 与 ASan `gc_roots` 通过 |
 | await-only yield（移除 `PollBudget`） | 2026-12-22 | 删除 `PollBudget`/每指令预算检查/预算 self-wake；`VM::poll_run(cx)` 与 `Session::poll(cx)` 仅在等待未完成 host awaitable 时 `Pending`，无 await 的 CPU 脚本一次 poll 跑完；CPU 密集脚本改由 `run_blocking` + `spawn_blocking` 或 VM `with_timeout`/`with_step_limit` 控制；预算测试改为 await-only 回归 |
 | GC 操作点优化（分配驱动 + 安全点） | 2026-12-22 | `Heap::alloc` 越过阈值只置 `gc_pending`；主循环正常路径不再每指令查 GC 阈值；基本块/循环回边、分配指令结果入根、调用/续体、`Await`、1024 步检查点作为安全点；`gc_stress` 用 const 泛型保留每指令慢路径；新增 pending/直线分配/回边测试，lib 176、system 129、总数 573 |
+| 全项目审查修复与重构（2026-12-29/30） | 2026-12-30 | 修复切片/内建缺参 panic、并行复制与 `BrIf` 双分支写槽、`StoreEnv`、闭包捕获调用、`Root::value()` 移除、serde/JSON 环与深度、验证器栈窗口、SSA 必定义；类型检查补口/重复声明诊断/or-pattern 预算；统一 MIR 操作数/CFG 遍历、删除死代码；GC 惰性槽 + 独立 mark epoch/panic guard；MIR 常量池压缩；`Script` `&self` 可重复执行；`pcall` 一等化、Tuple 统一、JSON 无条件导出；基线刷新为 600 条全部通过（细节见 `docs/review/20261229/README.md`） |
 
 ## 开放项
 

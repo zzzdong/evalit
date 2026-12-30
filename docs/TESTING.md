@@ -257,7 +257,7 @@ EVALIT_ARTIFACT=1 ./tools/run-tests.sh
 
 脚本在发现回退（基线通过 → 当前失败/跳过）时返回非零退出码；新增用例
 （基线中不存在）不视为回退。`docs/test-baseline.jsonl` 会随用例扩充刷新（当前为
-2026-12-22 P2 + Miri GC 修复 + await-only + GC 安全点快照，573 条全部通过）。
+2026-12-30 审查修复 + GC epoch/常量压缩 + Script 共享执行快照，600 条全部通过）。
 
 ## 共享支撑代码
 
