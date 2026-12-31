@@ -411,6 +411,10 @@ impl RegAlloc {
     /// 溢出实参在 `[rbp - 1 - (arg - ARG_REGISTER_COUNT)]` 的栈偏移；
     /// 仅 `arg >= ARG_REGISTER_COUNT` 时使用（前 8 个走实参寄存器）。
     pub fn load_arg(&mut self, arg: usize) -> isize {
+        assert!(
+            arg >= ARG_REGISTER_COUNT,
+            "arg {arg} is served by an argument register (R1..R8), not the overflow stack"
+        );
         0 - (((arg - ARG_REGISTER_COUNT) as isize) + 1)
     }
 
