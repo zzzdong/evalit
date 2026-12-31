@@ -555,8 +555,9 @@ impl<'a> Verifier<'a> {
     ///
     /// - 每个 pc 的入边高度必须一致；
     /// - 寄存器状态按边取**交集**（数据流不动点）：块入口/函数入口不继承寄存器；
-    /// - 调用指令破坏全部通用寄存器（callee 可自由写 R0..R15）；调用方必须用
-    ///   `Push`/`Pop` 备份恢复，返回值由 R0 带回，因此调用后只有 R0 是已定义寄存器。
+    /// - 调用指令破坏全部通用寄存器（callee 可自由写 R0..R31）；调用点由
+    ///   codegen 把调用后仍活跃的绑定落回栈槽（寄存器 ABI），返回值由 R0 带回，
+    ///   因此调用后只有 R0 是已定义寄存器。
     fn traverse(&self) -> VerifyResult {
         let len = self.module.instructions.len();
         if len == 0 {
@@ -644,8 +645,8 @@ impl<'a> Verifier<'a> {
                     next_written.insert(reg);
                 }
             }
-            // 调用约定：callee 可以改写任意通用寄存器；调用方必须自行备份/恢复
-            // 活跃寄存器，返回值由 callee 写进 R0。
+            // 调用约定：callee 可以改写任意通用寄存器；调用点由 codegen 把调用后
+            // 仍活跃的绑定落回固定栈槽，返回值由 callee 写进 R0。
             if matches!(
                 opcode,
                 Opcode::Call | Opcode::CallEx | Opcode::CallNative | Opcode::CallMethod
