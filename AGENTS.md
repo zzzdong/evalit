@@ -40,7 +40,7 @@
 |---|---|
 | `VM::with_gc_stress(true)` / `Limits::with_gc_stress(true)` | 每条指令边界触发 GC，炸 rooting bug；确定性回归在 `tests/system/gc_roots.rs`。 |
 | `EVALIT_UPDATE_GOLDEN=1 cargo test --test regression bytecode_golden` | 重新生成字节码 golden 快照。 |
-| `EVALIT_ARTIFACT=1 ./tools/run-tests.sh` | 跑全部组件并生成 `artifact.jsonl`。 |
+| `EVALIT_ARTIFACT=1 ./tools/run-tests.sh all,lib` | 跑全部集成组件 + lib 单测并生成 `artifact.jsonl`（与 CI 一致；不带 `all,lib` 时脚本默认只跑 6 个集成组件，artifact 会缺 lib 用例导致基线误报）。 |
 | `python3 tools/compare_artifacts.py docs/test-baseline.jsonl artifact.jsonl` | 逐 test ID 基线比较。 |
 | `./tools/gen_doc_numbers.sh` | 从 artifact 更新 README 通过率。 |
 
